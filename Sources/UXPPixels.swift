@@ -10,7 +10,7 @@ struct UXPPixels {
     let width: Int
     let height: Int
     let rgba: Data
-    private let dpiWidth: Double
+    let dpiWidth: Double
     private let dpiHeight: Double
 
     init(input: URL) throws {

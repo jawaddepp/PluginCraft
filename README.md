@@ -4,11 +4,11 @@ PluginCraft runs supported Photoshop UXP commands and HTML panels directly from 
 
 ## Quick start on macOS
 
-1. Download and unzip [the PluginCraft patcher](https://github.com/jawaddepp/PluginCraft/releases/download/v0.4.3/PluginCraft-v0.4.3-PhotoCraft-Patch-arm64.zip) on an Apple silicon Mac with macOS 13 or newer. The patcher supports the official PhotoCraft 0.23.1 macOS build.
+1. Download the asset ending in `PhotoCraft-Patch-arm64.zip` from the [latest PluginCraft release](https://github.com/jawaddepp/PluginCraft/releases/latest) and unzip it on an Apple silicon Mac with macOS 13 or newer. The patcher supports the official PhotoCraft 0.23.1 macOS build.
 2. Save your work and quit **PhotoCraft**. Open **PhotoCraft PluginCraft Patcher** and click **Apply Patch**. The patcher uses the installed `/Applications/PhotoCraft.app` by default. Use **Choose App…** to select another copy in a folder you can write to.
 3. Open **PhotoCraft** at its usual location. Its icon, bundle ID, and settings are preserved. If **Allow Agent Control** is disabled in PhotoCraft under **Preferences → Integrations**, enable it and relaunch PhotoCraft to use PluginCraft.
 
-The patcher includes a binary delta and the PluginCraft files. It verifies the official app and keeps the original bundle in a hidden backup folder next to it. To undo the patch, quit PhotoCraft, open the patcher again, select the same app, and click **Restore**. Restore before applying an official PhotoCraft update. Patching a newer PhotoCraft build requires a matching patch.
+The patcher includes a binary delta and the PluginCraft files. It verifies the official app and keeps the original bundle in a hidden backup folder next to it. To undo the patch, quit PhotoCraft, open the patcher again, select the same app, and click **Restore**. To update PluginCraft, restore the official app, then reopen the new patcher and click **Apply Patch**. Restore before applying an official PhotoCraft update. Patching a newer PhotoCraft build requires a matching patch.
 
 To update an existing PluginCraft installation, quit PhotoCraft and open the new patcher. Click **Restore** and **Done**. Open the new patcher again and click **Apply Patch** to install the update.
 
@@ -17,7 +17,7 @@ Terminal, Xcode, and Rust are unnecessary for the graphical patcher. The patcher
 ### Build a separate app from source
 
 1. Use macOS 13 or newer and install Xcode or the Xcode Command Line Tools with Swift 6. Run `xcode-select --install` if the tools are missing. Install Rust 1.95 or newer and confirm that `cargo --version` works in Terminal. [Install Rust](https://rustup.rs/)
-2. Download and extract `PluginCraft-v0.4.3-source.zip` from [GitHub Releases](https://github.com/jawaddepp/PluginCraft/releases/tag/v0.4.3), then open Terminal in the extracted folder. To get the same source with Git, run:
+2. Download and extract the PluginCraft source ZIP from [GitHub Releases](https://github.com/jawaddepp/PluginCraft/releases/latest), then open Terminal in the extracted folder. To get the source with Git, run:
 
    ```sh
    git clone --branch v0.4.3 --depth 1 https://github.com/jawaddepp/PluginCraft.git
@@ -36,7 +36,7 @@ Terminal, Xcode, and Rust are unnecessary for the graphical patcher. The patcher
 1. Open an image in the patched **PhotoCraft**. Select one visible, top-level pixel layer. Use Normal blending and full opacity and fill, with no active canvas selection, layer masks, clipping, or styles. Multichannel documents use their full composite.
 2. Choose **Filter → Plug-ins → Open Photoshop CCX…** and select your original `Filter-Archive.ccx` directly. The panel opens on the right. Sign in to SesoHQ if prompted.
 3. Click the diagonal arrows in the dock header for the wide layout. If the preview, filters, and settings are stacked, widen the PhotoCraft window. The filter catalog’s grid button switches to two columns. In **Rim Light**, drag the light handle in the preview to change its direction.
-4. Click **Apply to new layer**. RGB, Grayscale, CMYK, and Lab documents receive a result layer in the document's colour mode and bit depth. PluginCraft preserves the source pixels and hides the source layer. Bitmap, Indexed Color, Duotone, and Multichannel open the result in a separate RGB document. Save the document as a PhotoCraft project to keep the layers.
+4. Click **Apply to new layer**. RGB, Grayscale, CMYK, and Lab documents receive a result layer in the document's colour mode and bit depth. Each Apply is one undo step. PluginCraft keeps the source and earlier results from the same session as hidden layers to preserve transparency. Bitmap, Indexed Color, Duotone, and Multichannel open the result in a separate unsaved RGB document. Save the document as a PhotoCraft project to keep the layers.
 
 Plugins process a temporary 8-bit RGB copy. The filtered result has the input precision of that copy, even when the destination uses 16 or 32 bits per channel. The embedded panel processes up to 24 megapixels at full resolution. For larger canvases, choose **Open at Reduced Resolution** to let PhotoCraft resize a temporary copy and return a result at the original canvas dimensions. Fine detail in the resized result may differ. PhotoCraft's own resampling memory budget also applies.
 

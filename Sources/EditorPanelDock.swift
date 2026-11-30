@@ -9,6 +9,7 @@ final class EditorPanelDock: NSVisualEffectView {
     private let allocatedRect: URL
     private let webView: WKWebView
     private let onClose: () -> Void
+    private let onVisibilityChange: (Bool) -> Void
     private let heading: NSTextField
     private let widthButton = NSButton()
     private let toggle = NSButton()
@@ -21,11 +22,13 @@ final class EditorPanelDock: NSVisualEffectView {
     private var collapsed = false
     private var usesWideLayout = false
     private var onFirstLayout: (() -> Void)?
+    private var panelVisible = false
 
     private var expandedWidth: CGFloat { usesWideLayout ? wideWidth : compactWidth }
     private var widthButtonLabel: String { usesWideLayout ? "Use compact panel layout" : "Use wide panel layout" }
 
-    init(webView: WKWebView, title: String, onFirstLayout: @escaping () -> Void, onClose: @escaping () -> Void) throws {
+    init(webView: WKWebView, title: String, onFirstLayout: @escaping () -> Void,
+         onVisibilityChange: @escaping (Bool) -> Void, onClose: @escaping () -> Void) throws {
         let env = ProcessInfo.processInfo.environment
         guard let width = env["PLUGINCRAFT_HOST_DOCK_FILE"], let rect = env["PLUGINCRAFT_HOST_DOCK_RECT_FILE"] else {
             throw DockError("Open the updated PhotoCraft with PluginCraft app to use its dock.")
@@ -35,6 +38,7 @@ final class EditorPanelDock: NSVisualEffectView {
         self.webView = webView
         self.onClose = onClose
         self.onFirstLayout = onFirstLayout
+        self.onVisibilityChange = onVisibilityChange
         heading = NSTextField(labelWithString: title)
         super.init(frame: .zero)
         material = .sidebar
@@ -132,6 +136,7 @@ final class EditorPanelDock: NSVisualEffectView {
               let rect = DockGeometry(value), let adjusted = rect.frame(in: content.bounds, flipped: content.isFlipped),
               adjusted.width >= 24 else {
             isHidden = true
+            updatePanelVisibility()
             return
         }
         if frame != adjusted {
@@ -145,6 +150,14 @@ final class EditorPanelDock: NSVisualEffectView {
             layoutSubtreeIfNeeded()
             onFirstLayout()
         }
+        updatePanelVisibility()
+    }
+
+    private func updatePanelVisibility() {
+        let visible = !isHidden && !collapsed && bounds.width >= 180
+        guard visible != panelVisible else { return }
+        panelVisible = visible
+        onVisibilityChange(visible)
     }
 
     private func request(width: CGFloat) throws {
@@ -169,6 +182,7 @@ final class EditorPanelDock: NSVisualEffectView {
         collapsed = next
         configureToggle()
         needsLayout = true
+        updatePanelVisibility()
     }
 
     private func configureToggle() {

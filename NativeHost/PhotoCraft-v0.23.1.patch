@@ -34,6 +34,92 @@ index aea0057..22d9348 100644
 +                }
 +                continue;
 +            }
+diff --git a/apps/photocraft/src/main.rs b/apps/photocraft/src/main.rs
+index b7622e2..adf2364 100644
+--- a/apps/photocraft/src/main.rs
++++ b/apps/photocraft/src/main.rs
+@@ -285 +285,2 @@ fn linux_display_session() -> linux_libs::DisplaySession {
+-/// The control server's port, token and workspace, when it is on (exits 2 on a bad configuration).
++/// The control listener, token and workspace when enabled. A failed optional PluginCraft
++/// connection leaves the editor available; an explicit control launch still reports exit 2.
+@@ -296,6 +297,4 @@ fn control_setup(
+-    let listener = match std::net::TcpListener::bind(("127.0.0.1", port)) {
+-        Ok(listener) => listener,
+-        Err(error) => {
+-            eprintln!("photocraft: control server failed to bind 127.0.0.1:{port}: {error}");
+-            std::process::exit(2);
+-        }
++    let plugincraft_port_file = if cfg!(all(target_os = "macos", feature = "plugincraft")) && cli_port == Some(0) {
++        std::env::var_os("PLUGINCRAFT_HOST_PORT_FILE").map(std::path::PathBuf::from)
++    } else {
++        None
+@@ -303,6 +302,24 @@ fn control_setup(
+-    let (supplied, token_file) = (auth.control_token, auth.control_token_file);
+-    let token = match photocraft_automation::security::server_token(supplied.as_deref(), token_file.as_deref()) {
+-        Ok(token) => token,
+-        Err(e) => {
+-            eprintln!("photocraft: cannot configure control authentication: {e}");
+-            std::process::exit(2);
++    let setup = || -> Result<_, String> {
++        let listener = std::net::TcpListener::bind(("127.0.0.1", port))
++            .map_err(|error| format!("control server failed to bind 127.0.0.1:{port}: {error}"))?;
++        let supplied = auth.control_token.as_deref();
++        let token_file = auth.control_token_file.as_deref();
++        if let Some(path) = &plugincraft_port_file
++            && (!path.is_absolute()
++                || path.file_name().and_then(|name| name.to_str()) != Some("control-port")
++                || token_file != Some(path.with_file_name("control.token").as_path()))
++        {
++            return Err("the PluginCraft control files are not in the expected location".into());
++        }
++        let token = photocraft_automation::security::server_token(supplied, token_file)
++            .map_err(|error| format!("cannot configure control authentication: {error}"))?;
++        let workspace = automation.workspace().map_err(|error| format!("cannot configure automation workspace: {error}"))?;
++        if let Some(path) = &plugincraft_port_file {
++            publish_plugin_craft_port(&listener, path).map_err(|error| format!("could not record the PluginCraft control port: {error}"))?;
++        }
++        if let Some(path) = token_file {
++            eprintln!("photocraft: control token file: {}", path.display());
++        } else if supplied.is_none() {
++            eprintln!("photocraft: control token: {token}");
++        } else {
++            eprintln!("photocraft: using supplied control token");
+@@ -309,0 +327 @@ fn control_setup(
++        Ok((listener, token, workspace))
+@@ -311,9 +329,2 @@ fn control_setup(
+-    if let Some(path) = token_file {
+-        eprintln!("photocraft: control token file: {}", path.display());
+-    } else if supplied.is_none() {
+-        eprintln!("photocraft: control token: {token}");
+-    } else {
+-        eprintln!("photocraft: using supplied control token");
+-    }
+-    let workspace = match automation.workspace() {
+-        Ok(workspace) => workspace,
++    match setup() {
++        Ok(control) => Some(control),
+@@ -321 +332,4 @@ fn control_setup(
+-            eprintln!("photocraft: cannot configure automation workspace: {error}");
++            eprintln!("photocraft: {error}");
++            if plugincraft_port_file.is_some() {
++                return None;
++            }
+@@ -324,2 +338,13 @@ fn control_setup(
+-    };
+-    Some((listener, token, workspace))
++    }
++}
++
++/// Publish the bound loopback port before the app's PluginCraft menu can open.
++/// The launcher gives every process its own private directory for these files.
++fn publish_plugin_craft_port(listener: &std::net::TcpListener, path: &std::path::Path) -> std::io::Result<()> {
++    use std::io::Write;
++    let port = listener.local_addr()?.port();
++    let directory = path.parent().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "port file directory is missing"))?;
++    let mut pending = tempfile::NamedTempFile::new_in(directory)?;
++    writeln!(pending, "{port}")?;
++    // Publish the complete file without overwriting an existing path or following a symlink.
++    pending.persist_noclobber(path).map(|_| ()).map_err(|failure| failure.error)
 diff --git a/crates/automation/src/workspace.rs b/crates/automation/src/workspace.rs
 index a08715e..dac8986 100644
 --- a/crates/automation/src/workspace.rs
@@ -64,6 +150,57 @@ index 59bd768..7b703a1 100644
 +    }
 +}
 +
+diff --git a/crates/engine/src/cmd/layer_copy_cmds.rs b/crates/engine/src/cmd/layer_copy_cmds.rs
+index f8a4f06..0988a63 100644
+--- a/crates/engine/src/cmd/layer_copy_cmds.rs
++++ b/crates/engine/src/cmd/layer_copy_cmds.rs
+@@ -213,0 +214,25 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
++    copy_layers_to_document(s, p, &[])
++}
++
++impl Session {
++    /// Insert an already-processed PluginCraft result and hide the replaced pixel layers in one
++    /// destination history step. The control caller must verify its document guard first.
++    pub fn copy_plugincraft_result(&mut self, params: &Value, hide: &[LayerId]) -> Result<Value> {
++        if !matches!(hide.len(), 1 | 2) || (hide.len() == 2 && hide.first() == hide.last()) {
++            return Err(bad("expected one or two distinct destination layers to hide"));
++        }
++        if let Some(authorize) = self.authorize {
++            authorize(CMD, params)?;
++            for id in hide {
++                authorize("layer.setProps", &json!({"layer": id.0, "visible": false}))?;
++            }
++        }
++        self.precheck(CMD, params)?;
++        let before = self.active_layer_stamp();
++        let result = copy_layers_to_document(self, params, hide);
++        self.note_layer_change(before);
++        result
++    }
++}
++
++fn copy_layers_to_document(s: &mut Session, p: &Value, hide: &[LayerId]) -> Result<Value> {
+@@ -252,0 +278,8 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
++    if !hide.is_empty()
++        && (selection_only
++            || ids.len() != 1
++            || !ids.first().and_then(|id| sdoc.layer(*id)).is_some_and(|layer| matches!(layer.content, LayerContent::Raster(_)))
++            || hide.iter().any(|id| !ddoc.layers.iter().any(|layer| layer.id == *id && matches!(layer.content, LayerContent::Raster(_)))))
++    {
++        return Err(bad("PluginCraft needs one pixel result and top-level destination pixel layers"));
++    }
+@@ -318,0 +352,6 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
++        // The result and visibility changes commit together. If adapting or inserting the result
++        // fails, the original content and visibility survive.
++        for id in hide {
++            let layer = doc.layer_mut(*id).ok_or(EngineError::NoLayer(*id))?;
++            layer.visible = false;
++        }
+@@ -321 +360,3 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+-        let mut above = *active;
++        // A destination selection can change without editing the document. Keep the result at
++        // the replaced layer's stack location even if a different layer is now selected there.
++        let mut above = hide.last().copied().or(*active);
 diff --git a/crates/engine/src/doc_state.rs b/crates/engine/src/doc_state.rs
 index 5137fa8..d004c7f 100644
 --- a/crates/engine/src/doc_state.rs
@@ -221,23 +358,83 @@ index 0000000..a665b39
 +        ctx.data_mut(|data| data.insert_temp(id, geometry));
 +    }
 +}
+diff --git a/crates/ui-egui/src/control.rs b/crates/ui-egui/src/control.rs
+index a86f3de..027d54e 100644
+--- a/crates/ui-egui/src/control.rs
++++ b/crates/ui-egui/src/control.rs
+@@ -48,0 +49 @@ mod params;
++mod plugincraft;
+diff --git a/crates/ui-egui/src/control/dispatch.rs b/crates/ui-egui/src/control/dispatch.rs
+index d4e90ff..375a10c 100644
+--- a/crates/ui-egui/src/control/dispatch.rs
++++ b/crates/ui-egui/src/control/dispatch.rs
+@@ -6,0 +7 @@ use super::params::{
++use super::plugincraft::{self, Guard};
+@@ -96 +96,0 @@ fn execute_command(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRe
+-    let params = p.get("params").cloned().unwrap_or(json!({}));
+@@ -97,0 +98,4 @@ fn execute_command(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRe
++    let mut params = p.get("params").cloned().unwrap_or(json!({}));
++    if let Some(outcome) = plugincraft::execute(app, ctx, req, id, &mut params, wait) {
++        return outcome;
++    }
+@@ -1581,8 +1585,21 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+-        "app.open" => match str_param(p, "path") {
+-            Some(path) => match p.get("approveHighMemory") {
+-                None | Some(Value::Null) => app_open(app, path, false),
+-                Some(Value::Bool(approved)) => app_open(app, path, *approved),
+-                Some(_) => err("expected boolean for `approveHighMemory`"),
+-            },
+-            None => err("missing `path`"),
+-        },
++        "app.open" => {
++            let guard = match Guard::read(ctx, p) {
++                Ok(guard) => guard,
++                Err(error) => return Some(err(error)),
++            };
++            if let Some(guard) = &guard {
++                crate::type_box_preview::end_drag(app);
++                if let Err(error) = guard.verify(app, ctx).and_then(|()| guard.covers_active(app)) {
++                    return Some(err(error));
++                }
++            }
++            let outcome = match str_param(p, "path") {
++                Some(path) => match p.get("approveHighMemory") {
++                    None | Some(Value::Null) => app_open(app, path, false),
++                    Some(Value::Bool(approved)) => app_open(app, path, *approved),
++                    Some(_) => err("expected boolean for `approveHighMemory`"),
++                },
++                None => err("missing `path`"),
++            };
++            if guard.is_some() { plugincraft::reply_state(app, ctx, outcome) } else { outcome }
++        }
+@@ -1590,0 +1608,4 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
++                let guard = match Guard::read(ctx, p) {
++                    Ok(guard) => guard,
++                    Err(error) => return Some(err(error)),
++                };
+@@ -1594,0 +1616,4 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
++                    if let Some(guard) = guard {
++                        guard.verify(app, ctx)?;
++                        guard.covers_active(app)?;
++                    }
 diff --git a/crates/ui-egui/src/control/inspect.rs b/crates/ui-egui/src/control/inspect.rs
-index 5d73b00..7d3bd9e 100644
+index 5d73b00..a370e76 100644
 --- a/crates/ui-egui/src/control/inspect.rs
 +++ b/crates/ui-egui/src/control/inspect.rs
 @@ -35 +35 @@ pub fn inspect(app: &PhotocraftApp, ctx: &egui::Context) -> Value {
 -    json!({
 +    let mut inspection = json!({
-@@ -138,0 +139,44 @@ pub fn inspect(app: &PhotocraftApp, ctx: &egui::Context) -> Value {
+@@ -138,0 +139,42 @@ pub fn inspect(app: &PhotocraftApp, ctx: &egui::Context) -> Value {
 +    });
-+    if std::env::var_os("PLUGINCRAFT_HOST_COMMAND_FILE").is_some() {
++    if super::plugincraft::enabled(ctx) {
++        inspection["pluginCraftGuardVersion"] = json!(1);
 +        inspection["pluginCraftOpenStamps"] = json!(app.session.documents().iter().map(photocraft_engine::DocState::open_stamp).collect::<Vec<_>>());
 +        inspection["pluginCraftContentStamps"] = json!(plugincraft_content_stamps(app, ctx));
 +    }
 +    inspection
 +}
 +
-+fn plugincraft_content_stamps(app: &PhotocraftApp, ctx: &egui::Context) -> Vec<u64> {
++pub(super) fn plugincraft_content_stamps(app: &PhotocraftApp, ctx: &egui::Context) -> Vec<u64> {
 +    use std::collections::HashMap;
 +    use std::sync::{Arc, Weak};
 +
@@ -259,17 +456,457 @@ index 5d73b00..7d3bd9e 100644
 +                // A selection can advance the revision without changing the document. A weak
 +                // reference detects copy-on-write and reopens without retaining any image data.
 +                let document = Arc::downgrade(&state.doc);
-+                let stamp = previous
-+                    .remove(&state.doc.id)
-+                    .filter(|(before, _)| before.ptr_eq(&document))
-+                    .map_or_else(
-+                        || {
-+                            stamps.last += 1;
-+                            stamps.last
-+                        },
-+                        |(_, existing)| existing,
-+                    );
++                let stamp = previous.remove(&state.doc.id).filter(|(before, _)| before.ptr_eq(&document)).map_or_else(
++                    || {
++                        stamps.last += 1;
++                        stamps.last
++                    },
++                    |(_, existing)| existing,
++                );
 +                stamps.documents.insert(state.doc.id, (document, stamp));
 +                stamp
 +            })
 +            .collect()
+diff --git a/crates/ui-egui/src/control/plugincraft.rs b/crates/ui-egui/src/control/plugincraft.rs
+new file mode 100644
+index 0000000..d0e3c47
+--- /dev/null
++++ b/crates/ui-egui/src/control/plugincraft.rs
+@@ -0,0 +1,289 @@
++//! Atomic compare-and-edit handoff for the embedded PluginCraft host.
++
++use super::inspect::plugincraft_content_stamps;
++use super::{ControlRequest, Outcome, PhotocraftApp, Value, err, json, run_waiting};
++use photocraft_doc::LayerId;
++use serde::Deserialize;
++use std::collections::VecDeque;
++
++// A reply can be lost after the final editor mutation committed. Keep a small per-session
++// replay log so the host can retry that same mutation without adding a second result.
++#[derive(Clone)]
++struct Commit {
++    id: String,
++    request: Value,
++    reply: Value,
++}
++
++fn commits_id() -> egui::Id {
++    egui::Id::unique("plugincraft-commit-replies")
++}
++
++fn commit_id(params: &Value) -> Result<Option<&str>, String> {
++    let Some(value) = params.get("pluginCraftCommitID") else { return Ok(None) };
++    let id = value
++        .as_str()
++        .filter(|id| id.len() == 36 && id.bytes().enumerate().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() }));
++    id.map(Some).ok_or_else(|| "Invalid PluginCraft commit ID.".into())
++}
++
++fn replay(ctx: &egui::Context, id: &str, request: &Value) -> Result<Option<Outcome>, String> {
++    ctx.data_mut(|data| {
++        let commits = data.get_temp_mut_or_default::<VecDeque<Commit>>(commits_id());
++        match commits.iter().find(|entry| entry.id == id) {
++            Some(entry) if &entry.request == request => Ok(Some(Outcome::Done(entry.reply.clone()))),
++            Some(_) => Err("A different PluginCraft operation already used this commit ID.".into()),
++            None => Ok(None),
++        }
++    })
++}
++
++fn remember(ctx: &egui::Context, id: &str, request: &Value, outcome: &Outcome) {
++    const MAX_COMMITS: usize = 4;
++    if let Outcome::Done(reply) = outcome
++        && reply.get("ok").and_then(Value::as_bool) == Some(true)
++    {
++        ctx.data_mut(|data| {
++            let commits = data.get_temp_mut_or_default::<VecDeque<Commit>>(commits_id());
++            if commits.len() >= MAX_COMMITS {
++                commits.pop_front();
++            }
++            commits.push_back(Commit { id: id.to_owned(), request: request.clone(), reply: reply.clone() });
++        });
++    }
++}
++
++pub(super) fn execute(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRequest, id: &str, params: &mut Value, wait: bool) -> Option<Outcome> {
++    let hide = params.as_object_mut().and_then(|fields| fields.remove("pluginCraftHideLayers"));
++    let unsaved = params.as_object_mut().and_then(|fields| fields.remove("pluginCraftUnsaved"));
++    let guard = match Guard::read(ctx, &req.params) {
++        Ok(Some(guard)) if req.method == "engine.execute" => guard,
++        Ok(Some(_)) => return Some(err("PluginCraft command guards require engine.execute.")),
++        Ok(None) if hide.is_none() && unsaved.is_none() && req.params.get("pluginCraftCommitID").is_none() => return None,
++        Ok(None) => return Some(err("This PluginCraft operation requires a document guard.")),
++        Err(error) => return Some(err(error)),
++    };
++    if hide.is_some() && id != "layer.copyToDocument" {
++        return Some(err("Hiding replaced PluginCraft layers requires a guarded layer copy."));
++    }
++    if unsaved.as_ref().is_some_and(|v| id != "image.duplicate" || v.as_bool() != Some(true)) {
++        return Some(err("An unsaved PluginCraft result requires a guarded image duplicate."));
++    }
++    let commit_id = match commit_id(&req.params) {
++        Ok(commit_id) => commit_id,
++        Err(error) => return Some(err(error)),
++    };
++    if let Some(commit_id) = commit_id {
++        if hide.is_none() && unsaved.is_none() {
++            return Some(err("A PluginCraft commit ID requires a final result copy or duplicate."));
++        }
++        match replay(ctx, commit_id, &req.params) {
++            Ok(Some(reply)) => return Some(reply),
++            Ok(None) => {}
++            Err(error) => return Some(err(error)),
++        }
++    }
++    let hide = match hide.map(serde_json::from_value::<Vec<u64>>).transpose() {
++        Ok(ids) => ids.map(|ids| ids.into_iter().map(LayerId).collect::<Vec<_>>()),
++        Err(_) => return Some(err("Invalid PluginCraft layers to hide.")),
++    };
++    if let Some(authorize) = app.services.automation_command.as_ref()
++        && let Err(error) = authorize(id, params)
++    {
++        return Some(err(error));
++    }
++    let outcome = run_waiting(app, wait, |app| {
++        crate::type_box_preview::end_drag(app);
++        guard.verify(app, ctx)?;
++        guard.covers_command(app, id, params)?;
++        if let Some(hide) = hide {
++            let result = app.session.copy_plugincraft_result(params, &hide).map_err(|e| e.to_string())?;
++            app.sync_views();
++            return Ok(result_state(app, ctx, result));
++        }
++        let previous = std::mem::replace(&mut app.programmatic_playback, true);
++        // Guarded handoffs need the committed stamp before another UI event can run.
++        let background = std::mem::replace(&mut app.background_jobs, false);
++        let result = app.run(id, std::mem::take(params));
++        app.background_jobs = background;
++        app.programmatic_playback = previous;
++        let result = result?;
++        if unsaved.is_some()
++            && result.get("document").and_then(Value::as_u64) == app.session.active_index().map(|index| index as u64)
++            && let Some(doc) = app.session.active_mut()
++        {
++            // An untitled result needs a save prompt even before its first user edit.
++            doc.saved_revision = u64::MAX;
++        }
++        Ok(result_state(app, ctx, result))
++    });
++    if let Some(id) = commit_id {
++        remember(ctx, id, &req.params, &outcome);
++    }
++    Some(outcome)
++}
++
++pub(super) fn enabled(ctx: &egui::Context) -> bool {
++    #[cfg(test)]
++    if ctx.data(|data| data.get_temp::<bool>(test_id())) == Some(true) {
++        return true;
++    }
++    #[cfg(not(test))]
++    let _ = ctx;
++    std::env::var_os("PLUGINCRAFT_HOST_COMMAND_FILE").is_some()
++}
++
++#[cfg(test)]
++fn test_id() -> egui::Id {
++    egui::Id::unique("plugincraft-guard-enabled-for-test")
++}
++
++#[cfg(test)]
++pub(super) fn enable_for_test(ctx: &egui::Context) {
++    ctx.data_mut(|data| data.insert_temp(test_id(), true));
++}
++
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++struct DocumentGuard {
++    index: usize,
++    open_stamp: u64,
++    revision: u64,
++    content_stamp: u64,
++}
++
++pub(super) struct Guard {
++    documents: Vec<DocumentGuard>,
++    active: Option<usize>,
++    layer: Option<Option<LayerId>>,
++}
++
++impl Guard {
++    pub(super) fn read(ctx: &egui::Context, params: &Value) -> Result<Option<Self>, String> {
++        let Some(guard) = params.get("pluginCraftGuard") else { return Ok(None) };
++        if !enabled(ctx) {
++            return Err("This PhotoCraft session does not support PluginCraft document guards.".into());
++        }
++        let malformed = || "Invalid PluginCraft document guard.".to_owned();
++        let fields = guard.as_object().ok_or_else(malformed)?;
++        if fields.keys().any(|k| !matches!(k.as_str(), "documents" | "active" | "activeLayer")) {
++            return Err(malformed());
++        }
++        let documents: Vec<DocumentGuard> = serde_json::from_value(fields.get("documents").cloned().ok_or_else(malformed)?).map_err(|_| malformed())?;
++        if documents.is_empty() {
++            return Err(malformed());
++        }
++        let active = fields.get("active").map(|v| index(v).ok_or_else(malformed)).transpose()?;
++        let layer =
++            fields.get("activeLayer").map(|v| if v.is_null() { Ok(None) } else { v.as_u64().map(|n| Some(LayerId(n))).ok_or_else(malformed) }).transpose()?;
++        Ok(Some(Self { documents, active, layer }))
++    }
++
++    pub(super) fn verify(&self, app: &PhotocraftApp, ctx: &egui::Context) -> Result<(), String> {
++        // A pending edit can be applied by a command before it changes the document. Do not let a
++        // guarded operation implicitly commit that edit after comparing the document revisions.
++        if modal(app) || app.ui.transform.is_some() || app.ui.text_edit.is_some() || app.drag.is_some() || app.jobs.focus.is_some() {
++            return Err("Finish the open PhotoCraft edit or dialog before using PluginCraft.".into());
++        }
++        if app.session.actions.recording.is_some() || app.session.actions.playing != 0 {
++            return Err("Stop recording or playing the PhotoCraft Action before using PluginCraft.".into());
++        }
++        let current = app.session.active_index();
++        let layer = app.session.active().and_then(|st| st.active_layer);
++        let changed = || "The PhotoCraft document or selection changed during the PluginCraft handoff.".to_owned();
++        if self.active.is_some_and(|i| Some(i) != current) || self.layer.is_some_and(|id| id != layer) {
++            return Err(changed());
++        }
++        let documents = app.session.documents();
++        let stamps = plugincraft_content_stamps(app, ctx);
++        let jobs = app.session.jobs();
++        for expected in &self.documents {
++            let doc = documents.get(expected.index).ok_or_else(changed)?;
++            if doc.open_stamp() != expected.open_stamp || doc.revision != expected.revision || stamps.get(expected.index) != Some(&expected.content_stamp) {
++                return Err(changed());
++            }
++            if photocraft_engine::float_cmds::floating(doc).is_some() {
++                return Err("Apply or dismiss the floating selection before using PluginCraft.".into());
++            }
++            if jobs.iter().any(|job| job.state == "running" && job.document == Some(doc.doc.id)) {
++                return Err("Wait for the PhotoCraft operation on this document to finish before using PluginCraft.".into());
++            }
++        }
++        Ok(())
++    }
++
++    /// Compare the actual command's target, not only any document the caller listed.
++    pub(super) fn covers_command(&self, app: &PhotocraftApp, command: &str, params: &Value) -> Result<(), String> {
++        let target = |field| params.get(field).and_then(index);
++        let active = app.session.active_index();
++        match command {
++            "file.close" | "document.activate" => self.covers(target("document")),
++            "layer.copyToDocument" => {
++                self.covers(target("source"))?;
++                self.covers(target("document"))
++            }
++            "layer.duplicate" if params.get("document").and_then(Value::as_str) == Some("new") => self.covers_active(app),
++            "image.duplicate"
++            | "image.imageSize"
++            | "image.mode.bits8"
++            | "image.mode.bits16"
++            | "image.mode.bits32"
++            | "image.mode.rgb"
++            | "image.mode.grayscale"
++            | "image.mode.cmyk"
++            | "image.mode.lab"
++            | "layer.setProps"
++            | "layer.new.backgroundFromLayer" => self.covers_active(app),
++            _ if active.is_none() => Err("Open a PhotoCraft document before using PluginCraft.".into()),
++            _ => Err("This command does not support PluginCraft document guards.".into()),
++        }
++    }
++
++    pub(super) fn covers_active(&self, app: &PhotocraftApp) -> Result<(), String> {
++        if self.active.is_none() {
++            return Err("The PluginCraft guard must identify the active command document.".into());
++        }
++        self.covers(app.session.active_index())
++    }
++
++    fn covers(&self, index: Option<usize>) -> Result<(), String> {
++        if index.is_some_and(|i| self.documents.iter().any(|doc| doc.index == i)) {
++            Ok(())
++        } else {
++            Err("The PluginCraft guard does not cover the command's document.".into())
++        }
++    }
++}
++
++fn index(value: &Value) -> Option<usize> {
++    value.as_u64().and_then(|n| usize::try_from(n).ok())
++}
++
++fn modal(app: &PhotocraftApp) -> bool {
++    app.ui.shell.dialog.is_some() || !crate::menus::modal_allows(app, "layer.copyToDocument")
++}
++
++fn result_state(app: &PhotocraftApp, ctx: &egui::Context, result: Value) -> Value {
++    let mut object = if let Value::Object(fields) = result { fields } else { serde_json::Map::new() };
++    object.insert(
++        "pluginCraftState".into(),
++        json!({
++            "session": photocraft_engine::inspect::session(&app.session),
++            "document": app.session.active().map(photocraft_engine::inspect::document),
++            "dialogs": if modal(app) { vec![Value::Bool(true)] } else { Vec::new() },
++            "pluginCraftGuardVersion": 1,
++            "pluginCraftOpenStamps": app.session.documents().iter().map(photocraft_engine::DocState::open_stamp).collect::<Vec<_>>(),
++            "pluginCraftContentStamps": plugincraft_content_stamps(app, ctx)
++        }),
++    );
++    Value::Object(object)
++}
++
++pub(super) fn reply_state(app: &PhotocraftApp, ctx: &egui::Context, mut outcome: Outcome) -> Outcome {
++    if let Outcome::Done(reply) = &mut outcome
++        && let Some(result) = reply.get_mut("result")
++    {
++        *result = result_state(app, ctx, result.take());
++    }
++    outcome
++}
+diff --git a/crates/ui-egui/src/control/tests.rs b/crates/ui-egui/src/control/tests.rs
+index e6191dc..8a5d9f0 100644
+--- a/crates/ui-egui/src/control/tests.rs
++++ b/crates/ui-egui/src/control/tests.rs
+@@ -10,0 +11,143 @@ fn call(app: &mut PhotocraftApp, ctx: &egui::Context, method: &str, params: Valu
++fn plugincraft_guard(app: &mut PhotocraftApp, ctx: &egui::Context) -> Value {
++    let inspected = call(app, ctx, "ui.inspect", json!({}));
++    let state = &inspected["result"];
++    assert_eq!(state["pluginCraftGuardVersion"], 1);
++    let docs = state["session"]["documents"].as_array().unwrap();
++    let documents = docs
++        .iter()
++        .enumerate()
++        .map(|(i, doc)| {
++            json!({
++                "index": i, "revision": doc["revision"],
++                "openStamp": state["pluginCraftOpenStamps"][i],
++                "contentStamp": state["pluginCraftContentStamps"][i]
++            })
++        })
++        .collect::<Vec<_>>();
++    json!({"documents": documents, "active": state["session"]["active"], "activeLayer": state["document"]["activeLayer"]})
++}
++
++#[test]
++fn plugincraft_guard_rejects_replaced_tab_and_late_selection_changes() {
++    let ctx = egui::Context::default();
++    super::plugincraft::enable_for_test(&ctx);
++    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
++    app.run("file.new", json!({"name": "Same Name", "width": 16, "height": 16})).unwrap();
++    let same_tab = plugincraft_guard(&mut app, &ctx);
++    app.run("file.close", json!({"document": 0, "save": "discard"})).unwrap();
++    app.run("file.new", json!({"name": "Same Name", "width": 16, "height": 16})).unwrap();
++    let resize = |guard| json!({"command": "image.imageSize", "params": {"width": 8, "height": 8}, "pluginCraftGuard": guard});
++    let reply = call(&mut app, &ctx, "engine.execute", resize(same_tab));
++    assert_eq!(reply["ok"], false, "{reply}");
++    assert!(reply["error"].as_str().unwrap().contains("changed"));
++    assert_eq!(app.session.active().unwrap().doc.size.width, 16);
++
++    app.run("layer.new.layer", json!({"name": "Another layer"})).unwrap();
++    let guard = plugincraft_guard(&mut app, &ctx);
++    let before = app.session.active().unwrap().doc.layers[0].id;
++    app.session.set_active_layer(Some(before));
++    for (method, params) in [
++        ("engine.execute", resize(guard.clone())),
++        ("app.save", json!({"path": "wrong.png", "pluginCraftGuard": guard.clone()})),
++        ("app.open", json!({"path": "wrong.png", "pluginCraftGuard": guard.clone()})),
++    ] {
++        let reply = call(&mut app, &ctx, method, params);
++        assert_eq!(reply["ok"], false, "{reply}");
++        assert!(reply["error"].as_str().unwrap().contains("changed"), "{reply}");
++    }
++    assert_eq!(app.session.active().unwrap().doc.size.width, 16);
++    let guard = plugincraft_guard(&mut app, &ctx);
++    let reply = call(&mut app, &ctx, "engine.execute", resize(guard));
++    assert_eq!(reply["ok"], true, "{reply}");
++    let state = &reply["result"]["pluginCraftState"];
++    assert_eq!(state["document"]["width"], 8);
++    assert_eq!(state["pluginCraftOpenStamps"][0], plugincraft_guard(&mut app, &ctx)["documents"][0]["openStamp"]);
++}
++
++#[test]
++fn plugincraft_copy_hides_two_layers_and_undo_restores_them() {
++    let ctx = egui::Context::default();
++    super::plugincraft::enable_for_test(&ctx);
++    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
++    app.run("file.new", json!({"width": 16, "height": 16})).unwrap();
++    let original = app.session.active().unwrap().active_layer.unwrap();
++    let previous = photocraft_doc::LayerId(app.run("layer.new.layer", json!({"name": "Previous"})).unwrap()["layer"].as_u64().unwrap());
++    let above = photocraft_doc::LayerId(app.run("layer.new.layer", json!({"name": "Above"})).unwrap()["layer"].as_u64().unwrap());
++    app.run("file.new", json!({"width": 16, "height": 16})).unwrap();
++    let source = app.session.active().unwrap().active_layer.unwrap();
++    let request = |guard: Option<Value>, hide: Value| {
++        let mut args = json!({"command": "layer.copyToDocument", "params": {"source": 1, "document": 0, "layers": [source.0], "pluginCraftHideLayers": hide}});
++        if let Some(guard) = guard {
++            args["pluginCraftGuard"] = guard;
++            args["pluginCraftCommitID"] = json!("33017B49-13C1-4DE1-B34F-E53D6A3942B1");
++        }
++        args
++    };
++    let revision = app.session.documents()[0].revision;
++    let guard = plugincraft_guard(&mut app, &ctx);
++    for bad in [
++        request(None, json!([original.0])),
++        request(Some(guard.clone()), json!([original.0, original.0])),
++        request(Some(guard.clone()), json!([original.0, u64::MAX])),
++    ] {
++        assert_eq!(call(&mut app, &ctx, "engine.execute", bad)["ok"], false);
++        assert_eq!(app.session.active_index(), Some(1));
++        assert_eq!(app.session.documents()[0].revision, revision);
++        assert!(app.session.documents()[0].doc.layer(original).unwrap().visible);
++    }
++
++    let commit = request(Some(guard.clone()), json!([original.0, previous.0]));
++    let reply = call(&mut app, &ctx, "engine.execute", commit.clone());
++    assert_eq!(reply["ok"], true, "{reply}");
++    let result = photocraft_doc::LayerId(reply["result"]["layers"][0].as_u64().unwrap());
++    let state = &reply["result"]["pluginCraftState"];
++    assert_eq!(state["session"]["active"], 0);
++    assert_eq!(state["document"]["activeLayer"], result.0);
++    let target = app.session.active().unwrap();
++    assert_eq!(target.revision, revision + 1);
++    assert!(!target.doc.layer(original).unwrap().visible);
++    assert!(!target.doc.layer(previous).unwrap().visible);
++    assert!(target.doc.layer(result).unwrap().visible);
++    assert_eq!(target.doc.layers.iter().map(|layer| layer.id).collect::<Vec<_>>(), [original, previous, result, above]);
++    // The active tab and destination revision now differ from the original guard; the caller
++    // recovering from a lost reply still gets the original committed result without another edit.
++    assert_eq!(call(&mut app, &ctx, "engine.execute", commit), reply);
++    let different = call(&mut app, &ctx, "engine.execute", request(Some(guard), json!([original.0])));
++    assert_eq!(different["ok"], false);
++    assert!(different["error"].as_str().unwrap().contains("already used"));
++    assert_eq!(app.session.active().unwrap().revision, revision + 1);
++    assert!(app.session.undo());
++    let restored = app.session.active().unwrap();
++    assert!(restored.doc.layer(original).unwrap().visible);
++    assert!(restored.doc.layer(previous).unwrap().visible);
++    assert!(restored.doc.layer(result).is_none());
++
++    let mut guard = plugincraft_guard(&mut app, &ctx);
++    guard.as_object_mut().unwrap().remove("active");
++    guard.as_object_mut().unwrap().remove("activeLayer");
++    guard["documents"].as_array_mut().unwrap().remove(0);
++    let closed =
++        call(&mut app, &ctx, "engine.execute", json!({"command": "file.close", "params": {"document": 1, "save": "discard"}, "pluginCraftGuard": guard}));
++    assert_eq!(closed["ok"], true, "{closed}");
++    assert_eq!(closed["result"]["pluginCraftState"]["session"]["active"], 0);
++    assert_eq!(app.session.documents().len(), 1);
++}
++
++#[test]
++fn plugincraft_duplicate_result_prompts_to_save() {
++    let ctx = egui::Context::default();
++    super::plugincraft::enable_for_test(&ctx);
++    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
++    app.run("file.new", json!({"width": 16, "height": 16})).unwrap();
++    let guard = plugincraft_guard(&mut app, &ctx);
++    let reply = call(
++        &mut app,
++        &ctx,
++        "engine.execute",
++        json!({"command": "image.duplicate", "params": {"name": "Filtered result", "pluginCraftUnsaved": true}, "pluginCraftGuard": guard}),
++    );
++    assert_eq!(reply["ok"], true, "{reply}");
++    assert_eq!(reply["result"]["pluginCraftState"]["session"]["documents"][1]["dirty"], true);
++    assert_eq!(call(&mut app, &ctx, "engine.execute", json!({"command": "file.close", "params": {"document": 1, "save": "ask"}}))["ok"], false);
++}
++

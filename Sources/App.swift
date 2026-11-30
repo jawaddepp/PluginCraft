@@ -275,7 +275,8 @@ private final class PluginCraftApp: NSObject, NSApplicationDelegate {
                 guard FileManager.default.isReadableFile(atPath: location.token.path) else {
                     throw SetupError("Open PhotoCraft from the PluginCraft menu to enable the local connection.")
                 }
-                let bridge = PhotoCraftBridge(port: port, tokenFile: location.token, workspace: location.workspace)
+                let bridge = PhotoCraftBridge(port: port, tokenFile: location.token, workspace: location.workspace,
+                                             allowsLegacyControl: true)
                 return try bridge.processLayer(filterName: name, maxPixels: maxPixels, filter: apply)
             }
             DispatchQueue.main.async {

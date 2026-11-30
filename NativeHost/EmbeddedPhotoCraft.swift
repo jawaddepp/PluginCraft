@@ -28,7 +28,29 @@ private final class EmbeddedPhotoCraft: NSObject {
     }
 
     @objc private func openCCX() {
-        guard !running, let window = NSApp.keyWindow ?? NSApp.mainWindow else { return }
+        guard let window = NSApp.keyWindow ?? NSApp.mainWindow, window.attachedSheet == nil else { return }
+        guard !running else {
+            let alert = NSAlert()
+            alert.messageText = "A PluginCraft panel is already open."
+            alert.informativeText = "Use the PluginCraft dock on the right to expand it or close it before opening another panel."
+            alert.beginSheetModal(for: window)
+            return
+        }
+        let environment = ProcessInfo.processInfo.environment
+        let portText = if let portFile = environment["PLUGINCRAFT_HOST_PORT_FILE"] {
+            try? String(contentsOfFile: portFile, encoding: .utf8)
+        } else {
+            environment["PLUGINCRAFT_HOST_PORT"]
+        }
+        guard let port = portText.flatMap({ UInt16($0.trimmingCharacters(in: .whitespacesAndNewlines)) }), port != 0,
+              let token = environment["PLUGINCRAFT_HOST_TOKEN_FILE"],
+              let exchange = environment["PLUGINCRAFT_HOST_EXCHANGE"] else {
+            let alert = NSAlert(error: HostConfigurationError())
+            alert.beginSheetModal(for: window)
+            return
+        }
+        let bridge = PhotoCraftBridge(port: port, tokenFile: URL(fileURLWithPath: token),
+                                     workspace: URL(fileURLWithPath: exchange))
         let windowNumber = window.windowNumber
         let picker = NSOpenPanel()
         picker.title = "Open Photoshop CCX"
@@ -36,30 +58,24 @@ private final class EmbeddedPhotoCraft: NSObject {
         picker.allowedContentTypes = [UTType(filenameExtension: "ccx") ?? .data]
         running = true
         guard picker.runModal() == .OK, let file = picker.url else { running = false; return }
-        openPanel(file, in: windowNumber)
+        openPanel(file, bridge: bridge, in: windowNumber)
     }
 
-    private func openPanel(_ file: URL, in windowNumber: Int, approvedReduction: ReducedFilterResolution? = nil) {
+    private func openPanel(_ file: URL, bridge: PhotoCraftBridge, in windowNumber: Int,
+                           approvedReduction: ReducedFilterResolution? = nil) {
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             do {
                 let panel = try CCXPackage.loadPanel(file)
-                let environment = ProcessInfo.processInfo.environment
-                guard let port = environment["PLUGINCRAFT_HOST_PORT"].flatMap(UInt16.init),
-                      let token = environment["PLUGINCRAFT_HOST_TOKEN_FILE"],
-                      let exchange = environment["PLUGINCRAFT_HOST_EXCHANGE"] else {
-                    throw HostConfigurationError()
-                }
-                let bridge = PhotoCraftBridge(port: port, tokenFile: URL(fileURLWithPath: token),
-                                             workspace: URL(fileURLWithPath: exchange))
                 let host = UXPPanelHost(panel: panel)
                 let session = try bridge.prepareLayer(filterName: panel.name, maxPixels: UXPPanelHost.maxPixels,
                                                       approvedReduction: approvedReduction)
-                try host.openEmbedded(input: session.input, output: session.output, editorWindowNumber: windowNumber,
+                try host.openEmbedded(input: session.input, output: session.output, resolution: session.resolution,
+                                      editorWindowNumber: windowNumber,
                                       apply: { try session.apply() }) { [weak self] error in
                     self?.panelClosed(in: windowNumber, error: error)
                 }
             } catch let resolution as ReducedFilterResolution {
-                DispatchQueue.main.async { self.confirmReducedResolution(resolution, file: file, in: windowNumber) }
+                DispatchQueue.main.async { self.confirmReducedResolution(resolution, file: file, bridge: bridge, in: windowNumber) }
             } catch {
                 DispatchQueue.main.async {
                     self.panelClosed(in: windowNumber, error: error)
@@ -68,7 +84,8 @@ private final class EmbeddedPhotoCraft: NSObject {
         }
     }
 
-    private func confirmReducedResolution(_ resolution: ReducedFilterResolution, file: URL, in windowNumber: Int) {
+    private func confirmReducedResolution(_ resolution: ReducedFilterResolution, file: URL,
+                                          bridge: PhotoCraftBridge, in windowNumber: Int) {
         guard let editor = NSApp.window(withWindowNumber: windowNumber) else {
             running = false
             return
@@ -80,7 +97,7 @@ private final class EmbeddedPhotoCraft: NSObject {
         alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: editor) { response in
             if response == .alertFirstButtonReturn {
-                self.openPanel(file, in: windowNumber, approvedReduction: resolution)
+                self.openPanel(file, bridge: bridge, in: windowNumber, approvedReduction: resolution)
             } else {
                 self.running = false
             }
@@ -96,5 +113,5 @@ private final class EmbeddedPhotoCraft: NSObject {
 }
 
 private struct HostConfigurationError: LocalizedError {
-    let errorDescription: String? = "Open this build through the PhotoCraft with PluginCraft app bundle."
+    let errorDescription: String? = "PluginCraft needs PhotoCraft’s local control connection. Enable Allow agent control in PhotoCraft’s integration preferences, then quit and reopen PhotoCraft."
 }

@@ -20,6 +20,7 @@ private struct PatchManifest: Decodable, Sendable {
 private struct InPlacePatch: Sendable {
     private static let bundleID = "ai.storyteller.photocraft"
     private static let marker = "PluginCraftInPlacePatch"
+    private static let transactionMarker = ".plugincraft-transaction"
     private static let originalRequirement =
         #"=anchor apple generic and identifier "ai.storyteller.photocraft" and certificate leaf[subject.OU] = "DJ6XS33FX8""#
     private let resources: URL
@@ -40,6 +41,8 @@ private struct InPlacePatch: Sendable {
     }
 
     private var backupApp: URL { backupFolder.appendingPathComponent(app.lastPathComponent) }
+    private var parent: URL { app.deletingLastPathComponent() }
+    private var stagePrefix: String { ".\(app.lastPathComponent).plugincraft-stage-" }
 
     func isPatched() throws -> Bool {
         let activeInfo = try info(at: app)
@@ -50,20 +53,28 @@ private struct InPlacePatch: Sendable {
     }
 
     func apply() throws {
-        try requireWritableDestination()
+        try withDestinationLock {
+            try applyLocked()
+        }
+    }
+
+    private func applyLocked() throws {
         try validateOriginal(app)
+        try recoverInterruptedBackup()
+        cleanAbandonedStages()
 
         let fileManager = FileManager.default
-        guard !fileManager.fileExists(atPath: backupFolder.path) else {
-            throw PatchFailure("A PluginCraft backup already exists beside this app. Keep the backup and use Restore if this copy is patched.")
-        }
-        try fileManager.createDirectory(at: backupFolder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        var swapped = false
-        defer { if !swapped { try? fileManager.removeItem(at: backupFolder) } }
-        try run("/usr/bin/ditto", [app.path, backupApp.path])
-        try validateOriginal(backupApp)
+        // A tool may still be running when the patcher is killed. Each attempt writes to its
+        // own directory so an orphaned tool cannot write into the next attempt or the backup.
+        let stage = parent.appendingPathComponent(stagePrefix + UUID().uuidString)
+        try fileManager.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fileManager.removeItem(at: stage) }
+        try markTransaction(stage)
+        let stagedApp = stage.appendingPathComponent(app.lastPathComponent)
+        try run("/usr/bin/ditto", [app.path, stagedApp.path])
+        try validateOriginal(stagedApp)
 
-        let executable = executable(at: backupApp)
+        let executable = executable(at: stagedApp)
         let newExecutable = executable.deletingLastPathComponent().appendingPathComponent("PhotoCraft-patched")
         try run("/usr/bin/bspatch", [executable.path, newExecutable.path, resources.appendingPathComponent("PhotoCraft.bsdiff").path])
         guard try sha256(newExecutable) == manifest.patchedExecutableSHA256 else {
@@ -73,42 +84,154 @@ private struct InPlacePatch: Sendable {
         try fileManager.removeItem(at: executable)
         try fileManager.moveItem(at: newExecutable, to: executable)
 
-        let frameworks = backupApp.appendingPathComponent("Contents/Frameworks")
+        let frameworks = stagedApp.appendingPathComponent("Contents/Frameworks")
         try fileManager.createDirectory(at: frameworks, withIntermediateDirectories: true)
         let library = frameworks.appendingPathComponent("libPluginCraftHost.dylib")
-        let bundleResources = backupApp.appendingPathComponent("Contents/Resources")
+        let bundleResources = stagedApp.appendingPathComponent("Contents/Resources")
         try copyResource("libPluginCraftHost.dylib", to: library)
         try copyResource("PanelRuntime", to: bundleResources.appendingPathComponent("PanelRuntime"))
         try copyResource("LICENSE-PluginCraft", to: bundleResources.appendingPathComponent("LICENSE-PluginCraft"))
         let launcher = executable.deletingLastPathComponent().appendingPathComponent("PluginCraftLaunch")
         try copyResource("PluginCraftLaunch", to: launcher)
         try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launcher.path)
-        var editedInfo = try info(at: backupApp)
+        var editedInfo = try info(at: stagedApp)
         editedInfo["CFBundleExecutable"] = "PluginCraftLaunch"
         editedInfo["LSMinimumSystemVersion"] = "13.0"
         editedInfo[Self.marker] = 1
         let serialized = try PropertyListSerialization.data(fromPropertyList: editedInfo, format: .xml, options: 0)
-        try serialized.write(to: backupApp.appendingPathComponent("Contents/Info.plist"), options: .atomic)
+        try serialized.write(to: stagedApp.appendingPathComponent("Contents/Info.plist"), options: .atomic)
 
-        for component in [library, executable, backupApp] {
+        for component in [library, executable, stagedApp] {
             try run("/usr/bin/codesign", ["--force", "--sign", "-", component.path])
         }
-        try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", backupApp.path])
+        try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", stagedApp.path])
         try validateOriginal(app)
+        try rename(stage, to: backupFolder, flags: UInt32(RENAME_EXCL))
+        #if PATCHER_TESTING
+        pauseForTest("before-apply-swap")
+        #endif
         try exchange()
-        swapped = true
     }
 
     func restore() throws {
-        try requireWritableDestination()
-        guard try isPatched(), FileManager.default.fileExists(atPath: backupApp.path) else {
+        try withDestinationLock {
+            try restoreLocked()
+        }
+    }
+
+    private func restoreLocked() throws {
+        if try !isPatched() {
+            try validateOriginal(app)
+            try recoverInterruptedBackup()
+            return
+        }
+        guard let entries = try transactionEntries(backupFolder),
+              entries.contains(app.lastPathComponent),
+              entries.isSubset(of: [app.lastPathComponent, Self.transactionMarker]),
+              try isDirectoryWithoutFollowingLinks(backupApp) else {
             throw PatchFailure("The original PhotoCraft backup for this copy is unavailable.")
         }
         try validateOriginal(backupApp)
+        // Mark older backups before swapping so a retry can clean up if Restore is interrupted.
+        try markTransaction(backupFolder)
         try exchange()
+        #if PATCHER_TESTING
+        pauseForTest("after-restore-swap")
+        #endif
         // The original bundle is active after the exchange. The remaining copy is the patch.
         try? FileManager.default.removeItem(at: backupFolder)
     }
+
+    private func withDestinationLock(_ operation: () throws -> Void) throws {
+        try requireWritableDestination()
+        let lockPath = parent.appendingPathComponent(".\(app.lastPathComponent).plugincraft-lock").path
+        let fd = Darwin.open(lockPath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_EXLOCK | O_NONBLOCK, mode_t(0o600))
+        guard fd >= 0 else {
+            if errno == EWOULDBLOCK {
+                throw PatchFailure("PluginCraft is already patching or restoring this copy of PhotoCraft.")
+            }
+            throw currentPOSIXError()
+        }
+        defer { Darwin.close(fd) }
+        var details = stat()
+        guard fstat(fd, &details) == 0,
+              details.st_mode & S_IFMT == S_IFREG, details.st_uid == geteuid(), details.st_nlink == 1 else {
+            throw PatchFailure("PluginCraft could not verify the transaction lock beside this app.")
+        }
+        // Leave the lock file in place. Unlinking it would allow another process to lock a
+        // different inode even while a process still holds the original lock.
+        try operation()
+    }
+
+    private func transactionEntries(_ directory: URL) throws -> Set<String>? {
+        guard let details = try fileStatus(directory) else { return nil }
+        guard details.st_mode & S_IFMT == S_IFDIR, details.st_uid == geteuid(), details.st_mode & 0o077 == 0 else {
+            throw PatchFailure("PluginCraft could not verify the backup or staging directory beside this app.")
+        }
+        return Set(try FileManager.default.contentsOfDirectory(atPath: directory.path))
+    }
+
+    private func markTransaction(_ directory: URL) throws {
+        let marker = directory.appendingPathComponent(Self.transactionMarker)
+        if try isMarkedTransaction(directory) { return }
+        let fd = Darwin.open(marker.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard fd >= 0 else { throw currentPOSIXError() }
+        Darwin.close(fd)
+    }
+
+    private func isMarkedTransaction(_ directory: URL) throws -> Bool {
+        let marker = directory.appendingPathComponent(Self.transactionMarker)
+        guard let details = try fileStatus(marker) else { return false }
+        return details.st_mode & S_IFMT == S_IFREG && details.st_uid == geteuid()
+            && details.st_nlink == 1 && details.st_size == 0 && details.st_mode & 0o077 == 0
+    }
+
+    private func recoverInterruptedBackup() throws {
+        // Call only after the live app has passed exact stock verification. A marked folder
+        // here contains a patch that never swapped in, or one left after a successful Restore.
+        guard let entries = try transactionEntries(backupFolder) else { return }
+        guard entries.isSubset(of: [app.lastPathComponent, Self.transactionMarker]),
+              try entries.isEmpty || isMarkedTransaction(backupFolder) else {
+            throw PatchFailure("An unrecognized PluginCraft backup already exists beside this app. Keep it and move it to a safe location before continuing.")
+        }
+        try FileManager.default.removeItem(at: backupFolder)
+    }
+
+    private func cleanAbandonedStages() {
+        let fileManager = FileManager.default
+        guard let names = try? fileManager.contentsOfDirectory(atPath: parent.path) else { return }
+        for name in names where name.hasPrefix(stagePrefix) && UUID(uuidString: String(name.dropFirst(stagePrefix.count))) != nil {
+            let stage = parent.appendingPathComponent(name)
+            guard let entries = try? transactionEntries(stage),
+                  entries.isSubset(of: [app.lastPathComponent, Self.transactionMarker]),
+                  (entries.isEmpty || (try? isMarkedTransaction(stage)) == true) else { continue }
+            try? fileManager.removeItem(at: stage)
+        }
+    }
+
+    private func fileStatus(_ file: URL) throws -> stat? {
+        var details = stat()
+        if Darwin.lstat(file.path, &details) == 0 { return details }
+        if errno == ENOENT { return nil }
+        throw currentPOSIXError()
+    }
+
+    private func isDirectoryWithoutFollowingLinks(_ file: URL) throws -> Bool {
+        guard let details = try fileStatus(file) else { return false }
+        return details.st_mode & S_IFMT == S_IFDIR
+    }
+
+    private func currentPOSIXError() -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+
+    #if PATCHER_TESTING
+    private func pauseForTest(_ point: String) {
+        if ProcessInfo.processInfo.environment["PLUGINCRAFT_TEST_PAUSE"] == point {
+            Darwin.raise(SIGSTOP)
+        }
+    }
+    #endif
 
     func checkNotRunning() throws {
         let running = NSWorkspace.shared.runningApplications.contains {
@@ -119,12 +242,16 @@ private struct InPlacePatch: Sendable {
 
     private func exchange() throws {
         try checkNotRunning()
-        let result = app.withUnsafeFileSystemRepresentation { target in
-            backupApp.withUnsafeFileSystemRepresentation { backup in
-                renameatx_np(AT_FDCWD, target, AT_FDCWD, backup, UInt32(RENAME_SWAP))
+        try rename(app, to: backupApp, flags: UInt32(RENAME_SWAP))
+    }
+
+    private func rename(_ from: URL, to: URL, flags: UInt32) throws {
+        let result = from.withUnsafeFileSystemRepresentation { source in
+            to.withUnsafeFileSystemRepresentation { target in
+                renameatx_np(AT_FDCWD, source, AT_FDCWD, target, flags)
             }
         }
-        guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard result == 0 else { throw currentPOSIXError() }
     }
 
     private func requireWritableDestination() throws {

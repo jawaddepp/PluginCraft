@@ -69,6 +69,7 @@
         for (const child of layer.children.slice()) removeLayer(child);
         detach(id);
         records.delete(id);
+        if (!transaction) handles.delete(id);
         selection = selection.filter(selected => selected !== id);
         if (!selection.length && roots.length) selection = [roots[0]];
     }
@@ -387,7 +388,10 @@
             if (options.replace === false || options.imageData?.components !== 1 || (options.kind && options.kind !== 'user')) {
                 throw new Error('Expected replacement grayscale pixel mask data.');
             }
-            state(options.layerID).mask = tileFrom(options.imageData, options.targetBounds);
+            const layer = state(options.layerID);
+            layer.mask = tileFrom(options.imageData, options.targetBounds);
+            layer.preview = transaction.preview;
+            transaction.wrote = true;
         }
     });
 
@@ -448,6 +452,9 @@
                 throw error;
             } finally {
                 transaction = null;
+                for (const id of handles.keys()) {
+                    if (!records.has(id)) handles.delete(id);
+                }
             }
         }
     });

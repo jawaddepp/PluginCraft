@@ -21,13 +21,13 @@ struct UXPPanelHost {
         return true
     }
 
-    func openEmbedded(input: URL, output: URL, editorWindowNumber: Int,
+    func openEmbedded(input: URL, output: URL, resolution: Double?, editorWindowNumber: Int,
                       apply: @escaping @Sendable () throws -> Void,
                       onClose: @escaping @MainActor (Error?) -> Void) throws {
         let image = try UXPPixels(input: input)
         let panel = panel
         DispatchQueue.main.async {
-            PanelWindow(panel: panel, image: image, editorWindowNumber: editorWindowNumber, apply: { rgba in
+            PanelWindow(panel: panel, image: image, resolution: resolution, editorWindowNumber: editorWindowNumber, apply: { rgba in
                 defer { try? FileManager.default.removeItem(at: output) }
                 try image.save(rgba: rgba, output: output)
                 try apply()
@@ -67,10 +67,11 @@ private final class PanelResult: @unchecked Sendable {
 private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHandlerWithReply {
     private static let scheme = "plugincraft"
     private static let chunkLimit = 256 * 1_024
-    private static let textLimit = 2 * 1_024 * 1_024
+    nonisolated private static let textLimit = 2 * 1_024 * 1_024
     private let panel: CCXPackage.Panel
     private let width: Int
     private let height: Int
+    private let dpi: Double
     private let pixels: Data
     private let editorWindowNumber: Int?
     private let apply: (@Sendable (Data) throws -> Void)?
@@ -78,6 +79,11 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private var window: NSWindow?
     private var embeddedView: EditorPanelDock?
     private var webView: WKWebView?
+    private var loadedNavigation: WKNavigation?
+    private var desiredVisibility: Bool
+    private var deliveredVisibility: Bool?
+    private var visibilityInFlight = false
+    private var networkTasks: [UUID: Task<Void, Never>] = [:]
     private var subjectMaskWork: Task<Data, Error>?
     private var subjectMaskWaiters = 0
     private var commitBuffer: Data?
@@ -85,16 +91,18 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private var pendingFinish: Result<Data?, Error>?
     private var finished = false
 
-    init(panel: CCXPackage.Panel, image: UXPPixels, editorWindowNumber: Int? = nil,
+    init(panel: CCXPackage.Panel, image: UXPPixels, resolution: Double? = nil, editorWindowNumber: Int? = nil,
          apply: (@Sendable (Data) throws -> Void)? = nil,
          onFinish: @escaping @MainActor (Result<Data?, Error>) -> Void) {
         self.panel = panel
         self.width = image.width
         self.height = image.height
+        self.dpi = resolution ?? image.dpiWidth
         self.pixels = image.rgba
         self.editorWindowNumber = editorWindowNumber
         self.apply = apply
         self.onFinish = onFinish
+        desiredVisibility = editorWindowNumber == nil
     }
 
     func open() {
@@ -119,13 +127,14 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         struct Configuration: Encodable {
             let width: Int
             let height: Int
+            let dpi: Double
             let layerName: String
             let panelID: String
             let assets: [String]
             let permissions: [String: JSONValue]
             let persistentApply: Bool
         }
-        let config = Configuration(width: width, height: height, layerName: "PhotoCraft layer", panelID: panel.panelID,
+        let config = Configuration(width: width, height: height, dpi: dpi, layerName: "PhotoCraft layer", panelID: panel.panelID,
                                    assets: panel.assets.keys.sorted(), permissions: panel.permissions, persistentApply: apply != nil)
         let json = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
         controller.addUserScript(WKUserScript(source: "globalThis.pluginCraftConfig = \(json);", injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -171,6 +180,9 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             NSApp.activate(ignoringOtherApps: true)
             editor?.makeKeyAndOrderFront(nil)
             webView?.load(URLRequest(url: url))
+        }, onVisibilityChange: { [weak self] visible in
+            self?.desiredVisibility = visible
+            self?.syncPanelVisibility()
         }) { [weak self] in
             self?.end(.success(nil))
         }
@@ -184,10 +196,25 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
 
     func windowWillClose(_ notification: Notification) { end(.success(nil), close: false) }
 
+    func windowDidMiniaturize(_ notification: Notification) {
+        desiredVisibility = false
+        syncPanelVisibility()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        desiredVisibility = true
+        syncPanelVisibility()
+    }
+
     private func end(_ outcome: Result<Data?, Error>, close: Bool = true) {
         guard !finished else { return }
         finished = true
         NotificationCenter.default.removeObserver(self)
+        if let webView, loadedNavigation != nil {
+            // Hide is best effort on close; a panel's async callback must not block teardown.
+            webView.evaluateJavaScript("void globalThis.pluginCraftHidePanel()", completionHandler: nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { withExtendedLifetime(webView) {} }
+        }
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "pluginCraft", contentWorld: .page)
         embeddedView?.detach()
         embeddedView = nil
@@ -196,6 +223,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         window = nil
         subjectMaskWork?.cancel()
         subjectMaskWork = nil
+        cancelNetworkTasks()
         commitBuffer = nil
         if applyInFlight {
             // The dock can disappear immediately while its current transaction retains the session.
@@ -215,10 +243,34 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         end(.failure(error))
     }
 
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        loadedNavigation = nil
+        deliveredVisibility = nil
+        visibilityInFlight = false
+        cancelNetworkTasks()
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        Task { @MainActor in
-            do { _ = try await webView.callAsyncJavaScript("return await globalThis.pluginCraftShowPanel()", arguments: [:], in: nil, contentWorld: .page) }
-            catch { if !self.finished { self.end(.failure(error)) } }
+        loadedNavigation = navigation
+        syncPanelVisibility()
+    }
+
+    private func syncPanelVisibility() {
+        guard !finished, !visibilityInFlight, deliveredVisibility != desiredVisibility,
+              let navigation = loadedNavigation, let webView else { return }
+        visibilityInFlight = true
+        let visible = desiredVisibility
+        let script = "return await (visible ? globalThis.pluginCraftShowPanel() : globalThis.pluginCraftHidePanel())"
+        webView.callAsyncJavaScript(script, arguments: ["visible": visible], in: nil, in: .page) { [weak self] result in
+            guard let self, !self.finished, self.loadedNavigation === navigation else { return }
+            self.visibilityInFlight = false
+            switch result {
+            case .success:
+                self.deliveredVisibility = visible
+                self.syncPanelVisibility()
+            case .failure(let error):
+                self.end(.failure(error))
+            }
         }
     }
 
@@ -235,13 +287,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             return
         }
         if operation == "network" {
-            do {
-                let request = try networkRequest(parameters)
-                Task { @MainActor in
-                    do { replyHandler(try await self.fetch(request), nil) }
-                    catch { replyHandler(nil, error.localizedDescription) }
-                }
-            } catch { replyHandler(nil, error.localizedDescription) }
+            requestNetwork(parameters, replyHandler: replyHandler)
             return
         }
         if operation == "finishCommit" {
@@ -429,7 +475,35 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         return request
     }
 
-    private func fetch(_ request: URLRequest) async throws -> [String: Any] {
+    private func requestNetwork(_ parameters: [String: Any],
+                                replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
+        do {
+            guard networkTasks.count < 8 else { throw PanelError("Too many pending panel network requests.") }
+            let request = try networkRequest(parameters)
+            let id = UUID()
+            networkTasks[id] = Task { @MainActor [weak self] in
+                defer { self?.networkTasks.removeValue(forKey: id) }
+                do {
+                    let response = try await Self.fetch(request)
+                    try Task.checkCancellation()
+                    replyHandler(["status": response.status, "headers": response.headers, "base64": response.base64], nil)
+                } catch { replyHandler(nil, error.localizedDescription) }
+            }
+        } catch { replyHandler(nil, error.localizedDescription) }
+    }
+
+    private func cancelNetworkTasks() {
+        for task in networkTasks.values { task.cancel() }
+        networkTasks.removeAll()
+    }
+
+    private struct NetworkReply: Sendable {
+        let status: Int
+        let headers: [String: String]
+        let base64: String
+    }
+
+    nonisolated private static func fetch(_ request: URLRequest) async throws -> NetworkReply {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
@@ -447,7 +521,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             data.append(byte)
         }
         let headers = response.value(forHTTPHeaderField: "Content-Type").map { ["content-type": $0] } ?? [:]
-        return ["status": response.statusCode, "headers": headers, "base64": data.base64EncodedString()]
+        return NetworkReply(status: response.statusCode, headers: headers, base64: data.base64EncodedString())
     }
 }
 

@@ -20,10 +20,12 @@ from pathlib import Path
 import secrets
 import select
 import socket
+import socketserver
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zlib
 
@@ -40,7 +42,12 @@ do {
     } else {
         let bridge = PhotoCraftBridge(port: UInt16(args[1])!, tokenFile: URL(fileURLWithPath: args[2]),
                                       workspace: URL(fileURLWithPath: args[3]))
-        if args.count > 4, ["--formats", "--reduced"].contains(args[4]) {
+        if args.count > 4, args[4] == "--capture-input" {
+            let session = try bridge.prepareLayer(filterName: "Bridge Smoke Test")
+            let image = try UXPPixels(input: session.input)
+            print("\(image.width)x\(image.height)")
+            print(image.rgba.map(String.init).joined(separator: ","))
+        } else if args.count > 4, ["--formats", "--reduced"].contains(args[4]) {
             let session: PhotoCraftBridge.LayerSession
             if args[4] == "--reduced" {
                 do {
@@ -69,11 +76,11 @@ do {
             let session = try bridge.prepareLayer(filterName: "Bridge Smoke Test")
             let image = try UXPPixels(input: session.input)
             precondition(image.width == 1 && image.height == 1)
-            try image.save(rgba: Data([213, 100, 200, 255]), output: session.output)
+            try image.save(rgba: Data([213, 100, 200, 128]), output: session.output)
             try session.apply()
             FileHandle.standardOutput.write(Data("applied\n".utf8))
             guard readLine() == "apply" else { exit(3) }
-            try image.save(rgba: Data([37, 181, 62, 255]), output: session.output)
+            try image.save(rgba: Data([37, 181, 62, 128]), output: session.output)
             try session.apply()
         } else {
             let applied = try bridge.processLayer(filterName: "Bridge Smoke Test") { input, output in
@@ -97,12 +104,31 @@ def png_chunk(kind, data):
     return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
 
-def fixture(path):
+def fixture(path, pixels=((40, 100, 200, 255),)):
+    row = bytes([0] + [channel for pixel in pixels for channel in pixel])
     path.write_bytes(b"\x89PNG\r\n\x1a\n"
-                     + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+                     + png_chunk(b"IHDR", struct.pack(">IIBBBBB", len(pixels), 1, 8, 6, 0, 0, 0))
                      + png_chunk(b"sRGB", b"\0")
-                     + png_chunk(b"IDAT", zlib.compress(bytes([0, 40, 100, 200, 255])))
+                     + png_chunk(b"IDAT", zlib.compress(row))
                      + png_chunk(b"IEND", b""))
+
+
+class LostCommitReply(socketserver.StreamRequestHandler):
+    def handle(self):
+        with socket.create_connection(("127.0.0.1", self.server.editor_port), timeout=40) as editor, editor.makefile("rwb") as wire:
+            while request := self.rfile.readline():
+                wire.write(request)
+                wire.flush()
+                reply = wire.readline()
+                if not reply:
+                    return
+                commit = json.loads(request)["params"].get("pluginCraftCommitID")
+                if commit:
+                    self.server.commits.append((json.loads(request)["params"], json.loads(reply)))
+                    if len(self.server.commits) == 1:
+                        # The editor sent success, but pretend the client lost this reply.
+                        return
+                self.wfile.write(reply)
 
 
 def control(port, token, method, params=None):
@@ -248,36 +274,49 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
         source = document()["activeLayer"]
         unrelated = command("layer.duplicate", {"layer": source, "name": "Unrelated"})["layer"]
         command("layer.select", {"layer": source})
-        with subprocess.Popen([runner, str(port), token_file, exchange, "--persistent"],
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              text=True) as run:
+        with socketserver.ThreadingTCPServer(("127.0.0.1", 0), LostCommitReply) as proxy:
+            proxy.editor_port = port
+            proxy.commits = []
+            thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+            thread.start()
             try:
-                assert select.select([run.stdout], [], [], 40)[0], "First persistent Apply did not finish."
-                assert run.stdout.readline() == "applied\n", run.stderr.read()
-                first = document()
-                other, first_result, original = first["layers"]
-                assert other["id"] == unrelated and other["visible"], first
-                assert first_result["id"] == first["activeLayer"] and first_result["visible"], first
-                assert original["id"] == source and not original["visible"], first
-                command("layer.setProps", {"layer": unrelated, "visible": False})
-                changed = document()
-                assert changed["revision"] > first["revision"] and not changed["layers"][0]["visible"], changed
-                _, error = run.communicate("apply\n", timeout=40)
+                with subprocess.Popen([runner, str(proxy.server_address[1]), token_file, exchange, "--persistent"],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      text=True) as run:
+                    try:
+                        assert select.select([run.stdout], [], [], 40)[0], "First persistent Apply did not finish."
+                        assert run.stdout.readline() == "applied\n", run.stderr.read()
+                        first = document()
+                        other, first_result, original = first["layers"]
+                        assert other["id"] == unrelated and other["visible"], first
+                        assert first_result["id"] == first["activeLayer"] and first_result["visible"], first
+                        assert original["id"] == source and not original["visible"], first
+                        command("layer.setProps", {"layer": unrelated, "visible": False})
+                        changed = document()
+                        assert changed["revision"] > first["revision"] and not changed["layers"][0]["visible"], changed
+                        _, error = run.communicate("apply\n", timeout=40)
+                    finally:
+                        if run.poll() is None:
+                            run.kill()
             finally:
-                if run.poll() is None:
-                    run.kill()
+                proxy.shutdown()
+                thread.join()
+            first_commit, replay, second_commit = proxy.commits
+            assert first_commit[0] == replay[0] and first_commit[1]["result"] == replay[1]["result"], proxy.commits
+            assert second_commit[0]["pluginCraftCommitID"] != first_commit[0]["pluginCraftCommitID"]
         assert run.returncode == 0, error
         after = document()
         other, second_result, previous_result, original = after["layers"]
         assert other["id"] == unrelated and not other["visible"], after
-        assert previous_result["id"] == first_result["id"], after
+        assert previous_result["id"] == first_result["id"] and not previous_result["visible"], after
         assert original["id"] == source and not original["visible"], after
         assert second_result["id"] == after["activeLayer"] and second_result["id"] != first_result["id"], after
         assert second_result["name"] == first_result["name"] and second_result["visible"], after
         verified = "Verified-" + persistent
         control(port, token, "app.save", {"path": verified})
         actual = subprocess.check_output([runner, "--read-result", exchange / verified], text=True)
-        assert actual.strip() == "37,181,62,255", actual
+        *colors, alpha = map(int, actual.strip().split(","))
+        assert alpha == 128 and all(abs(a - b) <= 1 for a, b in zip(colors, (37, 181, 62), strict=True)), actual
 
         def run_format(name, mode, depth, makes_rgb_document=False):
             if makes_rgb_document:
@@ -293,8 +332,19 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
             after = document()
             if makes_rgb_document:
                 assert (after["mode"], after["depth"], after["path"]) == ("Rgb", 8, None), after
-                original = next(row for row in control(port, token, "ui.inspect")["session"]["documents"] if row["name"] == name)
+                state = control(port, token, "ui.inspect")
+                original = next(row for row in state["session"]["documents"] if row["name"] == name)
                 assert original["revision"] == before["revision"], original
+                result_index = state["session"]["active"]
+                assert state["session"]["documents"][result_index]["dirty"], state
+                control(port, token, "ui.menu.invoke", {"id": "file.close"})
+                assert any(dialog["id"] == "discard" for dialog in control(port, token, "ui.inspect")["dialogs"])
+                control(port, token, "ui.dialog.cancel", {"dialog": "discard"})
+                assert document() == after
+                verified = "Verified-" + name + ".png"
+                control(port, token, "app.save", {"path": verified})
+                actual = subprocess.check_output([runner, "--read-result", exchange / verified], text=True)
+                assert actual.strip() == "128,128,128,255", actual
             else:
                 assert (after["mode"], after["depth"]) == (mode, depth), after
                 assert after["layers"][-1]["id"] == before["activeLayer"], after
@@ -332,6 +382,30 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
                 run_format(name, mode, 8, True)
             print("Indexed Color, Bitmap, Duotone and Multichannel got separate RGB documents.")
 
+            # Each pixel has ink in exactly one plate. With the custom display colours, a
+            # rendered composite can never be mistaken for RGB's three-plane reinterpretation.
+            plates = exchange / "SpotPlates.png"
+            fixture(plates, ((0, 255, 255, 255), (255, 0, 255, 255), (255, 255, 0, 255)))
+            for depth in (8, 16):
+                name = f"CustomSpots{depth}.psd"
+                operations = ["--cmd", "image.mode.multichannel"]
+                if depth == 16:
+                    operations += ["--cmd", "image.mode.bits16"]
+                for index, color in enumerate(("#e42e9a", "#12f164", "#375dcb")):
+                    operations += ["--cmd", "channel.options", "--params",
+                                   json.dumps({"channel": index, "color": color, "solidity": 100})]
+                subprocess.run([cli, "run", plates, "--no-gpu", *operations, "--out", exchange / name],
+                               check=True, capture_output=True, text=True)
+                control(port, token, "app.open", {"path": name})
+                before = document()
+                assert (before["mode"], before["depth"]) == ("Multichannel", depth), before
+                result = subprocess.run([runner, str(port), token_file, exchange, "--capture-input"],
+                                        capture_output=True, text=True, timeout=90)
+                assert result.returncode == 0, (name, result.stderr)
+                assert result.stdout.splitlines() == ["3x1", "228,46,154,255,18,241,100,255,55,93,203,255"], result.stdout
+                assert document() == before
+            print("Multichannel filter input kept the exact rendered custom spot colours at 8 and 16 bits.")
+
         fixture(exchange / "Reduced.png")
         control(port, token, "app.open", {"path": "Reduced.png"})
         command("image.imageSize", {"width": 20, "height": 12})
@@ -347,7 +421,7 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
         assert not any(r["name"].startswith("PluginCraft Input ") or r["name"] == "result.png" for r in rows), rows
 
         print("PhotoCraft applied exact RGBA after reselecting or hiding another layer, and rejected stale output after editing the source or reopening the file.")
-        print("Two Applies in one session retained both results and the source, with the second result visible after another layer changed.")
+        print("Two Applies preserved alpha, retained both results, and replayed a lost commit reply without a duplicate.")
         print("Layered modes retained their canvas and format, and RGB/Gray HDR results retained their midtones.")
         print("A reduced-resolution filter result was scaled back to the original canvas and temporary documents were closed.")
     except Exception:
