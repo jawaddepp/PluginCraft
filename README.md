@@ -109,7 +109,7 @@ Panel defaults use the system font and colors and compact scrollbars. Small hori
 
 Panel scripts can also use CommonJS `require` for JavaScript and JSON files bundled in the same CCX. The synchronous loader preloads up to 16 MiB of UTF-8 module sources. Regular HTML script tags can load from the package’s full asset budget. `localStorage` is scoped to the package and persists up to 256 KiB of settings across panel launches.
 
-The UXP storage bridge supports bundled folder enumeration and lazy binary reads of PSD and RAW templates. Texturelabs Retratone 1.0.6 opens to its license form, and PhotoCraft can open its PSD templates as editable documents. In a Verify test, the activation service replied, and the panel then stopped while reading a missing folder value. License activation, Apply, and editable results remain unverified.
+The UXP storage bridge supports `getEntryWithUrl` inside `plugin:/` and `plugin-data:/`, bundled folder enumeration, and lazy binary reads of PSD and RAW templates. Texturelabs Retratone 1.0.6 opens to its license form, and PhotoCraft can open its PSD templates as editable documents. An earlier Verify test stopped while reading a missing folder value after the activation service replied. Verification with the scoped URL support, Apply, and editable results are pending.
 
 Open a panel with a local PNG to test outside PhotoCraft. Exit status 3 means the panel was closed without applying.
 

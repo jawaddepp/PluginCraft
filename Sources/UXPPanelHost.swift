@@ -580,17 +580,44 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             commitBuffer = nil
         case "webStorageUpdate":
             try updateWebStorage(p)
+        case "storageEntry":
+            if p["path"] as? String == "" { return "folder" }
+            let kind: String? = try withPanelDataParent(p) { directory, name in
+                var info = stat()
+                guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                    if errno == ENOENT { return nil }
+                    throw PanelError("Panel data could not be inspected.")
+                }
+                switch info.st_mode & S_IFMT {
+                case S_IFREG: return "file"
+                case S_IFDIR: return "folder"
+                default: return nil
+                }
+            } ?? nil
+            return kind as Any? ?? NSNull()
         case "storageRead":
-            let path = try storagePath(p)
-            guard let data = try readPanelData(at: path, limit: Self.textLimit) else { return NSNull() }
-            guard let value = String(data: data, encoding: .utf8) else { throw PanelError("Invalid panel data.") }
-            return value
+            let value: String? = try withPanelDataParent(p) { directory, name in
+                let fd = openat(directory, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+                guard fd >= 0 else {
+                    if errno == ENOENT { return nil }
+                    throw PanelError("Panel data could not be read.")
+                }
+                let data = try readPanelData(fileDescriptor: fd, limit: Self.textLimit)
+                guard let value = String(data: data, encoding: .utf8) else { throw PanelError("Invalid panel data.") }
+                return value
+            } ?? nil
+            return value as Any? ?? NSNull()
         case "storageWrite":
             guard let value = p["value"] as? String, value.utf8.count <= Self.textLimit else { throw PanelError("Panel data is too large.") }
-            try Data(value.utf8).write(to: storagePath(p), options: .atomic)
+            guard try withPanelDataParent(p, { directory, name in
+                try writePanelData(Data(value.utf8), in: directory, name: name)
+            }) != nil else { throw PanelError("The panel data folder was not found.") }
         case "storageRemove":
-            let path = try storagePath(p)
-            if FileManager.default.fileExists(atPath: path.path) { try FileManager.default.removeItem(at: path) }
+            _ = try withPanelDataParent(p) { directory, name in
+                guard unlinkat(directory, name, 0) == 0 || errno == ENOENT else {
+                    throw PanelError("Panel data could not be removed.")
+                }
+            }
         case "saveFile":
             guard let name = p["suggestedName"] as? String, let data = p["data"] as? String,
                   data.utf8.count <= Self.textLimit,
@@ -618,6 +645,10 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         if !FileManager.default.fileExists(atPath: path.path) { return nil }
         let fd = Darwin.open(path.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw PanelError("Panel data could not be read.") }
+        return try readPanelData(fileDescriptor: fd, limit: limit)
+    }
+
+    private func readPanelData(fileDescriptor fd: Int32, limit: Int) throws -> Data {
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         var info = stat()
@@ -626,6 +657,46 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         let data = try handle.read(upToCount: limit + 1) ?? Data()
         guard data.count <= limit else { throw PanelError("Invalid panel data.") }
         return data
+    }
+
+    private func writePanelData(_ data: Data, in directory: Int32, name: String) throws {
+        let temporary = ".plugincraft-\(UUID().uuidString).tmp"
+        let fd = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw PanelError("Panel data could not be written.") }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { _ = unlinkat(directory, temporary, 0) }
+        try handle.write(contentsOf: data)
+        try handle.close()
+        guard renameat(directory, temporary, directory, name) == 0 else { throw PanelError("Panel data could not be saved.") }
+    }
+
+    private func withPanelDataParent<T>(_ parameters: [String: Any], _ perform: (Int32, String) throws -> T) throws -> T? {
+        guard let path = parameters["path"] as? String, path.utf8.count <= 1_024 else {
+            throw PanelError("Invalid panel data path.")
+        }
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard let first = parts.first, let leaf = parts.last, parts.count <= 24,
+              parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && $0.utf8.count <= 120 &&
+                  $0.rangeOfCharacter(from: .controlCharacters) == nil && !$0.contains(":") && !$0.contains("\\") }),
+              first.lowercased() != Self.webStorageFile && first.lowercased() != ".browser-local-storage.lock" else {
+            throw PanelError("Invalid panel data path.")
+        }
+        let root = try panelStorageRoot()
+        var directory = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else { throw PanelError("The panel data folder could not be opened.") }
+        defer { Darwin.close(directory) }
+        // Resolve every component relative to an open directory. A symlink or a rename
+        // during traversal cannot redirect the request through a different path.
+        for part in parts.dropLast() {
+            let next = openat(directory, String(part), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard next >= 0 else {
+                if errno == ENOENT { return nil }
+                throw PanelError("The panel data folder could not be opened.")
+            }
+            Darwin.close(directory)
+            directory = next
+        }
+        return try perform(directory, String(leaf))
     }
 
     private func readWebStorage() throws -> [[String]] {
@@ -678,11 +749,15 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
               name != ".", name != "..", name.utf8.allSatisfy({
                   (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45, 46, 95].contains($0)
               }) else { throw PanelError("Invalid panel data filename.") }
+        return try panelStorageRoot().appendingPathComponent(name)
+    }
+
+    private func panelStorageRoot() throws -> URL {
         let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         let dir = support.appendingPathComponent("PluginCraft/Panels/\(panel.fingerprint)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard dir.resolvingSymlinksInPath().path == dir.path else { throw PanelError("Invalid panel storage directory.") }
-        return dir.appendingPathComponent(name)
+        return dir
     }
 
     private func chunk(_ data: Data, _ parameters: [String: Any]) throws -> [String: Any] {

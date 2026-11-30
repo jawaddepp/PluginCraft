@@ -3,11 +3,14 @@ set -eu
 cd "$(dirname "$0")/.."
 
 python3 - <<'PY'
+import hashlib
 import json
 import pathlib
+import shutil
 import struct
 import subprocess
 import tempfile
+import uuid
 import zipfile
 import zlib
 
@@ -71,6 +74,42 @@ entrypoints.setup({ panels: { test: { async show() {
         await imaging.putPixels({layerID, imageData: changed});
     }, {commandName: 'Apply Test'});
 }} }});
+'''
+
+storage_url_script = '''
+const {entrypoints,storage:{localFileSystem:fs}} = require('uxp');
+const {app,core,imaging} = require('photoshop');
+async function mustReject(operation) {
+    try { await operation(); } catch { return; }
+    throw new Error('An out-of-scope or missing storage entry resolved.');
+}
+entrypoints.setup({ panels:{ test:{async show() {
+    const asset = await fs.getEntryWithUrl('plugin:/defaults/base%20palette.txt');
+    if (!asset.isFile || await asset.read() !== 'bundled palette' ||
+        asset.url !== 'plugin:/defaults/base%20palette.txt') throw new Error('Incorrect bundle entry URL.');
+    const root = await fs.getEntryWithUrl('plugin-data:/');
+    const nested = await root.getEntry('Nested');
+    if (!nested.isFolder || (await fs.getEntryWithUrl(nested.url + '/')).url !== nested.url) {
+        throw new Error('A data directory did not round-trip through its URL.');
+    }
+    const file = await fs.getEntryWithUrl(nested.url + '/draft%20palette.txt');
+    if (!file.isFile || await file.read() !== 'original') throw new Error('Incorrect data entry URL.');
+    await file.write('updated');
+    if (await (await nested.getEntry('draft palette.txt')).read() !== 'updated') throw new Error('The URL and folder resolved different files.');
+    await file.delete();
+    await mustReject(() => fs.getEntryWithUrl(file.url));
+    await mustReject(() => root.createFile('Nested', {overwrite:true}));
+    await mustReject(() => fs.getEntryWithUrl('plugin-data:/%2E%2e/notice.txt'));
+    await mustReject(() => fs.getEntryWithUrl('file:/tmp/notice.txt'));
+    await mustReject(() => fs.getEntryWithUrl('plugin-data:/External/notice.txt'));
+    await mustReject(() => fs.getEntryWithUrl('plugin-data:/.Browser-Local-Storage.json'));
+    await core.executeAsModal(async () => {
+        const layerID = app.activeDocument.activeLayers[0].id;
+        const imageData = await imaging.createImageDataFromBuffer(new Uint8Array([213,100,89,128]),
+            {width:1,height:1,components:4,colorSpace:'RGB'});
+        await imaging.putPixels({layerID,imageData});
+    }, {commandName:'Verify scoped entries'});
+}}}});
 '''
 
 presentation_html = '''<!doctype html><style>
@@ -417,6 +456,39 @@ guard pixels.width == Int(CommandLine.arguments[2]), pixels.height == Int(Comman
     subprocess.run([check, output, '1', '1'], check=True)
     output.unlink()
     print('Shared panel styling fit the document width, preserved nested scrolling, and respected authored styles.')
+
+    storage_archive = root / 'StorageURL.ccx'
+    storage_assets = {
+        'manifest.json': json.dumps({**manifest, 'id': f'org.plugincraft.storage-test.{uuid.uuid4().hex}'}).encode(),
+        'index.html': b'<!doctype html><script src="panel.js"></script>',
+        'panel.js': storage_url_script.encode(),
+        'defaults/base palette.txt': b'bundled palette',
+    }
+    with zipfile.ZipFile(storage_archive, 'w', zipfile.ZIP_DEFLATED) as package:
+        for name, contents in storage_assets.items():
+            package.writestr(name, contents)
+    digest = hashlib.sha256()
+    for name, contents in sorted(storage_assets.items()):
+        digest.update(f'{len(name.encode())}:{name}:{len(contents)}:'.encode())
+        digest.update(contents)
+    data_root = pathlib.Path.home() / 'Library' / 'Application Support' / 'PluginCraft' / 'Panels' / digest.hexdigest()
+    data_root.mkdir(mode=0o700, parents=True)
+    try:
+        (data_root / '.browser-local-storage.json').write_text('[]')
+        nested = data_root / 'Nested'
+        nested.mkdir()
+        (nested / 'draft palette.txt').write_text('original')
+        elsewhere = root / 'Elsewhere'
+        elsewhere.mkdir()
+        (elsewhere / 'notice.txt').write_text('outside')
+        (data_root / 'External').symlink_to(elsewhere, target_is_directory=True)
+        result = subprocess.run([app, '--open-ccx-panel', storage_archive, source, output], capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0 and output.is_file(), result.stderr
+        subprocess.run([check, output, '1', '1'], check=True)
+        output.unlink()
+    finally:
+        shutil.rmtree(data_root)
+    print('The CCX storage bridge resolved scoped bundle and data URLs and rejected directory traversal.')
 
     lifecycle = root / 'Lifecycle.ccx'
     with zipfile.ZipFile(lifecycle, 'w', zipfile.ZIP_DEFLATED) as package:

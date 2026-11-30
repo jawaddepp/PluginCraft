@@ -19,6 +19,10 @@
         return path.split('/').pop();
     }
 
+    function entryUrl(scheme, path) {
+        return scheme + ':/' + path.split('/').map(encodeURIComponent).join('/');
+    }
+
     function textValue(value, options) {
         if (typeof value !== 'string' || options?.format === formats.binary || options?.append) {
             throw new Error('This UXP host supports replacing text data.');
@@ -30,6 +34,7 @@
         return Object.freeze({
             name: basename(path), isEntry: true, isFile: true, isFolder: false,
             nativePath: `plugin-data:/${path}`,
+            get url() { return entryUrl('plugin-data', path); },
             async read(options) {
                 const value = await request('storageRead', { path });
                 if (typeof value !== 'string') throw new Error('Plugin data file was not found.');
@@ -50,16 +55,19 @@
         return Object.freeze({
             name: basename(path), isEntry: true, isFolder: true, isFile: false,
             nativePath: `plugin-data:/${path}`,
+            get url() { return entryUrl('plugin-data', path); },
             async getEntry(name) {
                 const child = pathFor(path, name);
-                if (typeof await request('storageRead', { path: child }) !== 'string') {
-                    throw new Error('Plugin data file was not found.');
-                }
-                return fileInData(child);
+                const kind = await request('storageEntry', { path: child });
+                if (kind === 'file') return fileInData(child);
+                if (kind === 'folder') return folderInData(child);
+                throw new Error('Plugin data entry was not found.');
             },
             async createFile(name, options) {
                 const child = pathFor(path, name);
-                if (!options?.overwrite && typeof await request('storageRead', { path: child }) === 'string') {
+                const kind = await request('storageEntry', { path: child });
+                if (kind === 'folder') throw new Error('Plugin data entry is a folder.');
+                if (kind === 'file' && !options?.overwrite) {
                     throw new Error('Plugin data file already exists.');
                 }
                 return fileInData(child);
@@ -70,7 +78,8 @@
     function pluginEntry(path = '', folder = true) {
         const entry = {
             name: basename(path), isEntry: true, isFolder: folder, isFile: !folder,
-            nativePath: `plugin:/${path}`
+            nativePath: `plugin:/${path}`,
+            get url() { return entryUrl('plugin', path); }
         };
         if (folder) {
             entry.getEntries = async () => {
@@ -108,6 +117,24 @@
     const localFileSystem = Object.freeze({
         async getDataFolder() { return folderInData(); },
         async getPluginFolder() { return pluginEntry(); },
+        async getEntryWithUrl(url) {
+            const prefix = typeof url === 'string' && /^(plugin|plugin-data):\//.exec(url);
+            if (!prefix) throw new Error('Only plugin:/ and plugin-data:/ URLs are supported.');
+            const root = prefix[1] === 'plugin' ? pluginEntry() : folderInData();
+            const path = url.slice(prefix[0].length);
+            if (!path) return root;
+            if (path.startsWith('/') || /[?#]/.test(path)) throw new Error('Invalid plugin file URL.');
+            // Validate the original segments before any URL parser can normalize dot segments.
+            const folderOnly = path.endsWith('/');
+            const segments = (folderOnly ? path.slice(0, -1) : path).split('/').map(segment => {
+                const name = decodeURIComponent(segment);
+                if (name.includes('/')) throw new Error('Invalid plugin file URL.');
+                return name;
+            });
+            const entry = await root.getEntry(segments.join('/'));
+            if (folderOnly && !entry.isFolder) throw new Error('Plugin entry is not a folder.');
+            return entry;
+        },
         async getFileForSaving(suggestedName) {
             const permission = job.permissions?.localFileSystem;
             if (permission !== 'request' && permission !== 'fullAccess') {
