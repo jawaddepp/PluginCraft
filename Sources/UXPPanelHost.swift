@@ -580,6 +580,11 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             commitBuffer = nil
         case "webStorageUpdate":
             try updateWebStorage(p)
+        case "storagePrepareHome":
+            try createPanelDataFolder(["path": "Library"], allowExisting: true)
+            try createPanelDataFolder(["path": "Library/Application Support"], allowExisting: true)
+        case "storageCreateFolder":
+            try createPanelDataFolder(p, allowExisting: false)
         case "storageEntry":
             if p["path"] as? String == "" { return "folder" }
             let kind: String? = try withPanelDataParent(p) { directory, name in
@@ -668,6 +673,18 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         try handle.write(contentsOf: data)
         try handle.close()
         guard renameat(directory, temporary, directory, name) == 0 else { throw PanelError("Panel data could not be saved.") }
+    }
+
+    private func createPanelDataFolder(_ parameters: [String: Any], allowExisting: Bool) throws {
+        guard try withPanelDataParent(parameters, { directory, name in
+            if mkdirat(directory, name, 0o700) == 0 { return }
+            if errno == EEXIST, allowExisting {
+                var info = stat()
+                if fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                   info.st_mode & S_IFMT == S_IFDIR { return }
+            }
+            throw PanelError("The panel data folder could not be created.")
+        }) != nil else { throw PanelError("The parent panel data folder was not found.") }
     }
 
     private func withPanelDataParent<T>(_ parameters: [String: Any], _ perform: (Int32, String) throws -> T) throws -> T? {

@@ -6,6 +6,10 @@
     const formats = Object.freeze({ utf8: Symbol('utf8'), binary: Symbol('binary') });
     const types = Object.freeze({ file: Symbol('file'), folder: Symbol('folder') });
     const assets = new Set(job.assets);
+    // This macOS host projects each plugin's own data directory as a virtual home.
+    const virtualHome = '/Users/PluginCraft';
+    const homeUrl = 'file://' + virtualHome;
+    const os = Object.freeze({ platform: () => 'darwin', homedir: () => virtualHome });
 
     function pathFor(folder, name) {
         if (typeof name !== 'string' || !name || /[\x00-\x1f\x7f:\\]/.test(name) ||
@@ -30,11 +34,19 @@
         return value;
     }
 
-    function fileInData(path) {
+    function dataLocation(path, inHome) {
+        if (!inHome) return { nativePath: 'plugin-data:/' + path, url: entryUrl('plugin-data', path) };
+        const suffix = path ? '/' + path : '';
+        return {
+            nativePath: virtualHome + suffix,
+            url: homeUrl + suffix.split('/').map(encodeURIComponent).join('/')
+        };
+    }
+
+    function fileInData(path, inHome) {
         return Object.freeze({
             name: basename(path), isEntry: true, isFile: true, isFolder: false,
-            nativePath: `plugin-data:/${path}`,
-            get url() { return entryUrl('plugin-data', path); },
+            ...dataLocation(path, inHome),
             async read(options) {
                 const value = await request('storageRead', { path });
                 if (typeof value !== 'string') throw new Error('Plugin data file was not found.');
@@ -51,17 +63,21 @@
         });
     }
 
-    function folderInData(path = '') {
+    function folderInData(path = '', inHome = false) {
         return Object.freeze({
-            name: basename(path), isEntry: true, isFolder: true, isFile: false,
-            nativePath: `plugin-data:/${path}`,
-            get url() { return entryUrl('plugin-data', path); },
+            name: basename(path || (inHome ? virtualHome : '')), isEntry: true, isFolder: true, isFile: false,
+            ...dataLocation(path, inHome),
             async getEntry(name) {
                 const child = pathFor(path, name);
                 const kind = await request('storageEntry', { path: child });
-                if (kind === 'file') return fileInData(child);
-                if (kind === 'folder') return folderInData(child);
+                if (kind === 'file') return fileInData(child, inHome);
+                if (kind === 'folder') return folderInData(child, inHome);
                 throw new Error('Plugin data entry was not found.');
+            },
+            async createFolder(name) {
+                const child = pathFor(path, name);
+                await request('storageCreateFolder', { path: child });
+                return folderInData(child, inHome);
             },
             async createFile(name, options) {
                 const child = pathFor(path, name);
@@ -70,7 +86,7 @@
                 if (kind === 'file' && !options?.overwrite) {
                     throw new Error('Plugin data file already exists.');
                 }
-                return fileInData(child);
+                return fileInData(child, inHome);
             }
         });
     }
@@ -114,15 +130,39 @@
         return Object.freeze(entry);
     }
 
+    let homePreparation;
+    function prepareHome() {
+        homePreparation ??= request('storagePrepareHome', {}).catch(error => {
+            homePreparation = undefined;
+            throw error;
+        });
+        return homePreparation;
+    }
+
     const localFileSystem = Object.freeze({
         async getDataFolder() { return folderInData(); },
         async getPluginFolder() { return pluginEntry(); },
         async getEntryWithUrl(url) {
-            const prefix = typeof url === 'string' && /^(plugin|plugin-data):\//.exec(url);
-            if (!prefix) throw new Error('Only plugin:/ and plugin-data:/ URLs are supported.');
-            const root = prefix[1] === 'plugin' ? pluginEntry() : folderInData();
-            const path = url.slice(prefix[0].length);
-            if (!path) return root;
+            if (typeof url !== 'string') throw new Error('Invalid plugin file URL.');
+            const inHome = url.startsWith('file:');
+            let path, root;
+            if (inHome) {
+                const base = url.startsWith('file:///') ? homeUrl : 'file:' + virtualHome;
+                if (url !== base && !url.startsWith(base + '/')) {
+                    throw new Error('File URL is outside the virtual plugin home.');
+                }
+                path = url.slice(base.length + 1);
+                root = folderInData('', true);
+            } else {
+                const prefix = /^(plugin|plugin-data):\//.exec(url);
+                if (!prefix) throw new Error('Unsupported plugin file URL.');
+                path = url.slice(prefix[0].length);
+                root = prefix[1] === 'plugin' ? pluginEntry() : folderInData();
+            }
+            if (!path) {
+                if (inHome) await prepareHome();
+                return root;
+            }
             if (path.startsWith('/') || /[?#]/.test(path)) throw new Error('Invalid plugin file URL.');
             // Validate the original segments before any URL parser can normalize dot segments.
             const folderOnly = path.endsWith('/');
@@ -131,7 +171,9 @@
                 if (name.includes('/')) throw new Error('Invalid plugin file URL.');
                 return name;
             });
-            const entry = await root.getEntry(segments.join('/'));
+            const relativePath = pathFor('', segments.join('/'));
+            if (inHome) await prepareHome();
+            const entry = await root.getEntry(relativePath);
             if (folderOnly && !entry.isFolder) throw new Error('Plugin entry is not a folder.');
             return entry;
         },
@@ -485,6 +527,7 @@
     }
 
     function requireModule(name, caller) {
+        if (name === 'os') return os;
         if (name === 'uxp') return uxp;
         if (name === 'photoshop') return globalThis.pluginCraftPhotoshop;
         if (typeof name !== 'string') throw new TypeError('A UXP module name must be a string.');

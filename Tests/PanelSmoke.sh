@@ -103,6 +103,40 @@ entrypoints.setup({ panels:{ test:{async show() {
     await mustReject(() => fs.getEntryWithUrl('file:/tmp/notice.txt'));
     await mustReject(() => fs.getEntryWithUrl('plugin-data:/External/notice.txt'));
     await mustReject(() => fs.getEntryWithUrl('plugin-data:/.Browser-Local-Storage.json'));
+
+    const os = require('os');
+    const home = os.homedir();
+    if (os.platform() !== 'darwin' || home !== '/Users/PluginCraft') {
+        throw new Error('The os module did not supply a virtual macOS home.');
+    }
+    await mustReject(() => fs.getEntryWithUrl('file:///Users'));
+    await mustReject(() => fs.getEntryWithUrl('file://' + home + '/Library/%2e%2e/Nested'));
+    await mustReject(() => root.getEntry('Library'));
+    const supportPath = home + '/Library/Application Support';
+    const supportURL = 'file://' + home + '/Library/Application%20Support';
+    const [support, equivalent] = await Promise.all([
+        fs.getEntryWithUrl('file:' + supportPath),
+        fs.getEntryWithUrl(supportURL + '/'),
+    ]);
+    if (!support.isFolder || support.nativePath !== supportPath ||
+        support.url !== supportURL || equivalent.url !== supportURL) {
+        throw new Error('The virtual Application Support folder did not resolve through both URL forms.');
+    }
+    const folder = await support.createFolder('Panel smoke');
+    if ((await fs.getEntryWithUrl(folder.url)).nativePath !== supportPath + '/Panel smoke') {
+        throw new Error('A newly created virtual home folder did not round-trip.');
+    }
+    await mustReject(() => support.createFolder('Panel smoke'));
+    const homeFile = await folder.createFile('saved palette.txt');
+    await homeFile.write('saved through virtual home');
+    const persisted = await fs.getEntryWithUrl(homeFile.url);
+    const dataAlias = await fs.getEntryWithUrl('plugin-data:/Library/Application%20Support/Panel%20smoke/saved%20palette.txt');
+    if (!persisted.isFile || persisted.nativePath !== folder.nativePath + '/saved palette.txt' ||
+        await persisted.read() !== 'saved through virtual home' || await dataAlias.read() !== 'saved through virtual home') {
+        throw new Error('The virtual home and data URLs did not refer to the same file.');
+    }
+    const virtualRoot = await fs.getEntryWithUrl('file://' + home);
+    await mustReject(() => virtualRoot.createFolder('External/Escaped'));
     await core.executeAsModal(async () => {
         const layerID = app.activeDocument.activeLayers[0].id;
         const imageData = await imaging.createImageDataFromBuffer(new Uint8Array([213,100,89,128]),
@@ -485,10 +519,13 @@ guard pixels.width == Int(CommandLine.arguments[2]), pixels.height == Int(Comman
         result = subprocess.run([app, '--open-ccx-panel', storage_archive, source, output], capture_output=True, text=True, timeout=30)
         assert result.returncode == 0 and output.is_file(), result.stderr
         subprocess.run([check, output, '1', '1'], check=True)
+        assert (data_root / 'Library' / 'Application Support' / 'Panel smoke' / 'saved palette.txt').read_text() == 'saved through virtual home'
+        assert not (elsewhere / 'Escaped').exists()
         output.unlink()
     finally:
         shutil.rmtree(data_root)
     print('The CCX storage bridge resolved scoped bundle and data URLs and rejected directory traversal.')
+    print('The UXP os module provisioned a virtual home and persisted a file inside the scoped data folder.')
 
     lifecycle = root / 'Lifecycle.ccx'
     with zipfile.ZipFile(lifecycle, 'w', zipfile.ZIP_DEFLATED) as package:
