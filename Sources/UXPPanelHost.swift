@@ -6,11 +6,11 @@ import Vision
 import WebKit
 
 struct UXPPanelHost {
-    static let maxPixels = 4_000_000
+    static let maxPixels = UXPPixels.maxPixelCount
     let panel: CCXPackage.Panel
 
     func apply(input: URL, output: URL) throws -> Bool {
-        let image = try readInput(input)
+        let image = try UXPPixels(input: input)
         let result = PanelResult()
         let panel = panel
         DispatchQueue.main.async {
@@ -24,7 +24,7 @@ struct UXPPanelHost {
     func openEmbedded(input: URL, output: URL, editorWindowNumber: Int,
                       apply: @escaping @Sendable () throws -> Void,
                       onClose: @escaping @MainActor (Error?) -> Void) throws {
-        let image = try readInput(input)
+        let image = try UXPPixels(input: input)
         let panel = panel
         DispatchQueue.main.async {
             PanelWindow(panel: panel, image: image, editorWindowNumber: editorWindowNumber, apply: { rgba in
@@ -38,14 +38,6 @@ struct UXPPanelHost {
                 }
             }.open()
         }
-    }
-
-    private func readInput(_ input: URL) throws -> UXPPixels {
-        let image = try UXPPixels(input: input)
-        guard image.height <= Self.maxPixels / image.width else {
-            throw PanelError("HTML panels currently support canvases up to 4 megapixels.")
-        }
-        return image
     }
 }
 

@@ -30,6 +30,7 @@ entrypoints.setup({ panels: { test: { async show() {
         const {imageData} = await imaging.getPixels({layerID});
         const pixels = await imageData.getData();
         pixels[0] = value;
+        pixels[pixels.length - 2] = 89;
         const changed = await imaging.createImageDataFromBuffer(pixels, {
             width: imageData.width, height: imageData.height, components: 4, colorSpace: 'RGB'
         });
@@ -41,6 +42,15 @@ entrypoints.setup({ panels: { test: { async show() {
 def make_chunk(name, content):
     return struct.pack('>I', len(content)) + name + content + struct.pack('>I', zlib.crc32(name + content))
 
+def write_input(path, width, height):
+    row = b'\0' + bytes([40, 100, 200, 128]) * width
+    compressor = zlib.compressobj(1)
+    compressed = b''.join(compressor.compress(row) for _ in range(height)) + compressor.flush()
+    path.write_bytes(b'\x89PNG\r\n\x1a\n'
+        + make_chunk(b'IHDR', struct.pack('>2I5B', width, height, 8, 6, 0, 0, 0))
+        + make_chunk(b'sRGB', b'\0') + make_chunk(b'IDAT', compressed)
+        + make_chunk(b'IEND', b''))
+
 with tempfile.TemporaryDirectory(prefix='plugincraft-panel-') as directory:
     root = pathlib.Path(directory)
     archive = root / 'Panel.ccx'
@@ -50,19 +60,27 @@ with tempfile.TemporaryDirectory(prefix='plugincraft-panel-') as directory:
         package.writestr('main.js', script)
         package.writestr('pattern.txt', '213')
     source, output = root / 'source.png', root / 'result.png'
-    source.write_bytes(b'\x89PNG\r\n\x1a\n'
-        + make_chunk(b'IHDR', struct.pack('>2I5B', 1, 1, 8, 6, 0, 0, 0))
-        + make_chunk(b'sRGB', b'\0') + make_chunk(b'IDAT', zlib.compress(bytes([0, 40, 100, 200, 128])))
-        + make_chunk(b'IEND', b''))
-    result = subprocess.run([app, '--open-ccx-panel', archive, source, output], capture_output=True, text=True, timeout=30)
-    assert result.returncode == 0 and output.is_file(), result.stderr
     (root / 'main.swift').write_text('''
 import Foundation
 let pixels = try UXPPixels(input: URL(fileURLWithPath: CommandLine.arguments[1]))
-guard pixels.width == 1, pixels.height == 1, pixels.rgba == Data([213, 100, 200, 128]) else { exit(1) }
+let single = pixels.rgba.count == 4
+let first = Data([213, 100, single ? 89 : 200, 128])
+let last = Data([single ? 213 : 40, 100, 89, 128])
+guard pixels.width == Int(CommandLine.arguments[2]), pixels.height == Int(CommandLine.arguments[3]),
+      pixels.rgba.prefix(4) == first, pixels.rgba.suffix(4) == last else { exit(1) }
 ''')
     check = root / 'check'
     subprocess.run(['xcrun', 'swiftc', '-O', '-swift-version', '6', 'Sources/UXPPixels.swift', 'Shared/UXPWire.swift', root / 'main.swift', '-o', check], check=True)
-    subprocess.run([check, output], check=True)
-print('HTML CCX panel loaded bundled assets and applied exact RGBA output.')
+    for width, height in [(1, 1), (6000, 4000)]:
+        write_input(source, width, height)
+        result = subprocess.run([app, '--open-ccx-panel', archive, source, output], capture_output=True, text=True, timeout=120)
+        assert result.returncode == 0 and output.is_file(), result.stderr
+        subprocess.run([check, output, str(width), str(height)], check=True)
+        output.unlink()
+        print(f'HTML CCX panel applied exact RGBA output at {width}×{height}.')
+
+    write_input(source, 6001, 4000)
+    result = subprocess.run([app, '--open-ccx-panel', archive, source, output], capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0 and not output.exists() and 'at most' in result.stderr, result.stderr
+    print('The HTML CCX host rejected a canvas above the 24-megapixel limit.')
 PY

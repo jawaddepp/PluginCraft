@@ -4,21 +4,23 @@ PluginCraft runs supported Photoshop UXP commands and HTML panels directly from 
 
 ## Quick start on macOS
 
-1. Download and unzip [the PluginCraft patcher](https://github.com/jawaddepp/PluginCraft/releases/download/v0.4.1/PluginCraft-v0.4.1-PhotoCraft-Patch-arm64.zip) on an Apple silicon Mac with macOS 13 or newer. The patcher supports the official PhotoCraft 0.23.1 macOS build.
+1. Download and unzip [the PluginCraft patcher](https://github.com/jawaddepp/PluginCraft/releases/download/v0.4.2/PluginCraft-v0.4.2-PhotoCraft-Patch-arm64.zip) on an Apple silicon Mac with macOS 13 or newer. The patcher supports the official PhotoCraft 0.23.1 macOS build.
 2. Save your work and quit **PhotoCraft**. Open **PhotoCraft PluginCraft Patcher** and click **Apply Patch**. The patcher uses the installed `/Applications/PhotoCraft.app` by default. Use **Choose App…** to select another copy in a folder you can write to.
 3. Open **PhotoCraft** at its usual location. Its icon, bundle ID, and settings are preserved. If **Allow Agent Control** is disabled in PhotoCraft under **Preferences → Integrations**, enable it and relaunch PhotoCraft to use PluginCraft.
 
 The patcher includes a binary delta and the PluginCraft files. It verifies the official app and keeps the original bundle in a hidden backup folder next to it. To undo the patch, quit PhotoCraft, open the patcher again, select the same app, and click **Restore**. Restore before applying an official PhotoCraft update. Patching a newer PhotoCraft build requires a matching patch.
+
+To update from PluginCraft 0.4.1, quit PhotoCraft and open the new patcher. Click **Restore** and **Done**. Open the new patcher again and click **Apply Patch** to install the update.
 
 Terminal, Xcode, and Rust are unnecessary for the graphical patcher. The patcher and modified app use local signatures. If macOS blocks either one and you trust the download, use **System Settings → Privacy & Security → Open Anyway** after the initial open attempt. Restoring puts the original Developer ID–signed app back in place. The release page includes `SHA256SUMS.txt`. [Apple’s first-open instructions](https://support.apple.com/en-us/102445)
 
 ### Build a separate app from source
 
 1. Use macOS 13 or newer and install Xcode or the Xcode Command Line Tools with Swift 6. Run `xcode-select --install` if the tools are missing. Install Rust 1.95 or newer and confirm that `cargo --version` works in Terminal. [Install Rust](https://rustup.rs/)
-2. Download and extract `PluginCraft-v0.4.1-source.zip` from [GitHub Releases](https://github.com/jawaddepp/PluginCraft/releases/tag/v0.4.1), then open Terminal in the extracted folder. To get the same source with Git, run:
+2. Download and extract `PluginCraft-v0.4.2-source.zip` from [GitHub Releases](https://github.com/jawaddepp/PluginCraft/releases/tag/v0.4.2), then open Terminal in the extracted folder. To get the same source with Git, run:
 
    ```sh
-   git clone --branch v0.4.1 --depth 1 https://github.com/jawaddepp/PluginCraft.git
+   git clone --branch v0.4.2 --depth 1 https://github.com/jawaddepp/PluginCraft.git
    cd PluginCraft
    ```
 
@@ -31,7 +33,7 @@ Terminal, Xcode, and Rust are unnecessary for the graphical patcher. The patcher
 
 ### Use Filter Archive inside PhotoCraft
 
-1. Open an image in the patched **PhotoCraft**. Select one visible, top-level pixel layer in an 8-bit RGB document with a canvas up to 4 megapixels. Use Normal blending and full opacity and fill, with no active canvas selection, layer masks, clipping, or styles.
+1. Open an image in the patched **PhotoCraft**. Select one visible, top-level pixel layer in an 8-bit RGB document with a canvas up to 24 megapixels (width × height). Use Normal blending and full opacity and fill, with no active canvas selection, layer masks, clipping, or styles.
 2. Choose **Filter → Plug-ins → Open Photoshop CCX…** and select your original `Filter-Archive.ccx` directly. The panel opens on the right. Sign in to SesoHQ if prompted.
 3. Click the diagonal arrows in the dock header for the wide layout. If the preview, filters, and settings are stacked, widen the PhotoCraft window. The filter catalog’s grid button switches to two columns. In **Rim Light**, drag the light handle in the preview to change its direction.
 4. Click **Apply to new layer**. The result appears as a new PhotoCraft layer and the original layer is kept with its visibility turned off. Leave the panel open to adjust the filter and apply it again. Toggle the visibility of earlier result layers to compare passes. Save your work as a PhotoCraft project to keep the layers.
@@ -95,7 +97,7 @@ The command line can run the same CCX on an 8-bit RGB PNG, with an optional fina
 
 Choose **Run Filter Archive…** or **PhotoCraft → Services → PluginCraft: Filter Archive**, then select the original `Filter-Archive.ccx` from your purchase once. PluginCraft opens the original HTML, scripts, and bundled assets in a local WebKit window. Sign in through the panel’s original SesoHQ flow. Apply returns the panel’s result as one PhotoCraft layer. The Affinity package remains available through **Run Filter Archive (Affinity ZIP)…**.
 
-The HTML host supports one non-native panel per CCX, a 4-megapixel RGBA8 canvas, virtual Photoshop layers and preview writes, and plugin-private settings scoped to the package contents. SesoHQ sign-in uses the manifest-declared vendor HTTPS service through the host. Filter Archive’s Rim Light direction controls and repeated layer output were verified in the embedded panel. For an opaque source image, the host uses Apple Vision on macOS 14 or newer for Rim Light’s subject mask. Compatibility with other licensed effects and nested vendor webviews is unverified.
+The HTML host supports one non-native panel per CCX, a 24-megapixel RGBA8 canvas, virtual Photoshop layers and preview writes, and plugin-private settings scoped to the package contents. SesoHQ sign-in uses the manifest-declared vendor HTTPS service through the host. Filter Archive’s Rim Light direction controls and repeated layer output were verified in the embedded panel. For an opaque source image, the host uses Apple Vision on macOS 14 or newer for Rim Light’s subject mask. Compatibility with other licensed effects and nested vendor webviews is unverified.
 
 Open a panel with a local PNG to test outside PhotoCraft. Exit status 3 means the panel was closed without applying.
 

@@ -22,7 +22,7 @@ struct UXPPixels {
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
               let height = properties[kCGImagePropertyPixelHeight] as? Int,
               width > 0, height > 0, height <= Self.maxPixelCount / width else {
-            throw UXPPixelError("CCX commands need a single PNG of at most \(Self.maxPixelCount.formatted()) pixels.")
+            throw UXPPixelError("CCX filters need a single PNG of at most \(Self.maxPixelCount.formatted()) pixels.")
         }
         guard let bitmap = NSBitmapImageRep(data: data), bitmap.bitsPerSample == 8,
               bitmap.colorSpace.colorSpaceModel == .rgb else {
