@@ -4,13 +4,13 @@ cd "$(dirname "$0")"
 
 editor=$(CDPATH= cd -- "${1:-../PhotoCraft-PluginCraft}" && pwd)
 work="$PWD/.build/native-host"
-bundle="$PWD/.build/PhotoCraft with PluginCraft.app"
+bundle="${PLUGINCRAFT_NATIVE_BUNDLE:-$PWD/.build/PhotoCraft with PluginCraft.app}"
 mkdir -p "$work" "$bundle/Contents/MacOS" "$bundle/Contents/Frameworks" "$bundle/Contents/Resources/PanelRuntime"
 target="$(uname -m)-apple-macos13.0"
 library="$work/libPluginCraftHost.dylib"
 /usr/bin/xcrun clang -arch "$(uname -m)" -mmacosx-version-min=13.0 -c NativeHost/install.c -o "$work/install.o"
 /usr/bin/xcrun swiftc -O -swift-version 6 -parse-as-library -emit-library -target "$target" \
-  Shared/UXPWire.swift Sources/CCXPackage.swift Sources/PhotoCraftBridge.swift Sources/UXPPanelHost.swift \
+  Shared/UXPWire.swift Sources/CCXPackage.swift Sources/PhotoCraftBridge.swift Sources/UXPPanelHost.swift Sources/EditorPanelDock.swift \
   Sources/UXPPixels.swift NativeHost/EmbeddedPhotoCraft.swift "$work/install.o" -o "$library" \
   -Xlinker -install_name -Xlinker @rpath/libPluginCraftHost.dylib
 

@@ -1,0 +1,245 @@
+import AppKit
+import WebKit
+
+@MainActor
+final class EditorPanelDock: NSVisualEffectView {
+    private static let collapsedWidth: CGFloat = 48
+    private let requestedWidth: URL
+    private let allocatedRect: URL
+    private let webView: WKWebView
+    private let onClose: () -> Void
+    private let heading: NSTextField
+    private let toggle = NSButton()
+    private let close = NSButton()
+    private let divider = DockDivider()
+    private var frameTimer: Timer?
+    private var width: CGFloat = 360
+    private var dragWidth: CGFloat = 360
+    private var collapsed = false
+    private var onFirstLayout: (() -> Void)?
+
+    init(webView: WKWebView, title: String, onFirstLayout: @escaping () -> Void, onClose: @escaping () -> Void) throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let width = env["PLUGINCRAFT_HOST_DOCK_FILE"], let rect = env["PLUGINCRAFT_HOST_DOCK_RECT_FILE"] else {
+            throw DockError("Open the updated PhotoCraft with PluginCraft app to use its dock.")
+        }
+        requestedWidth = URL(fileURLWithPath: width)
+        allocatedRect = URL(fileURLWithPath: rect)
+        self.webView = webView
+        self.onClose = onClose
+        self.onFirstLayout = onFirstLayout
+        heading = NSTextField(labelWithString: title)
+        super.init(frame: .zero)
+        material = .sidebar
+        blendingMode = .withinWindow
+        setAccessibilityLabel("PluginCraft panel")
+        heading.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold)
+        heading.lineBreakMode = .byTruncatingTail
+        heading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        close.target = self
+        close.action = #selector(closeDock)
+        close.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)
+        close.toolTip = "Close PluginCraft panel"
+        close.setAccessibilityLabel("Close PluginCraft panel")
+        toggle.target = self
+        toggle.action = #selector(toggleCollapsed)
+        configureToggle()
+        for button in [toggle, close] {
+            button.bezelStyle = .recessed
+            button.controlSize = .small
+        }
+        divider.dragStarted = { [weak self] in
+            guard let self else { return }
+            self.dragWidth = self.bounds.width
+        }
+        divider.dragged = { [weak self] delta in
+            guard let self else { return }
+            self.resize(to: self.dragWidth + delta)
+        }
+        divider.stepped = { [weak self] delta in
+            guard let self else { return }
+            self.resize(to: self.bounds.width + delta)
+        }
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        for view in [webView, heading, close, toggle, divider] { addSubview(view) }
+        NSLayoutConstraint.activate([
+            webView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            webView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            webView.topAnchor.constraint(equalTo: topAnchor, constant: 34),
+            webView.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+        try request(width: self.width)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    func attach(to content: NSView) {
+        isHidden = true
+        content.addSubview(self, positioned: .above, relativeTo: nil)
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refreshFrame() }
+        }
+        timer.tolerance = 0.015
+        RunLoop.main.add(timer, forMode: .common)
+        frameTimer = timer
+        refreshFrame()
+    }
+
+    func detach() {
+        frameTimer?.invalidate()
+        frameTimer = nil
+        removeFromSuperview()
+        try? FileManager.default.removeItem(at: requestedWidth)
+    }
+
+    override func layout() {
+        super.layout()
+        let barHeight: CGFloat = 34
+        let y = max(0, bounds.height - barHeight)
+        let rail = collapsed || bounds.width < 180
+        toggle.frame = NSRect(x: rail ? max(0, (bounds.width - 26) / 2) : bounds.width - 60,
+                              y: y + 4, width: min(26, bounds.width), height: 26)
+        close.frame = NSRect(x: rail ? max(0, (bounds.width - 26) / 2) : bounds.width - 31,
+                             y: rail ? max(0, y - 24) : y + 4, width: min(26, bounds.width), height: 26)
+        heading.frame = NSRect(x: 12, y: y + 10, width: max(0, bounds.width - 80), height: 16)
+        divider.frame = NSRect(x: 0, y: 0, width: 6, height: bounds.height)
+        heading.isHidden = rail
+        close.isHidden = collapsed
+        divider.isHidden = rail
+        webView.isHidden = rail
+        divider.setAccessibilityValue(Int(bounds.width.rounded()))
+    }
+
+    private func refreshFrame() {
+        guard let content = superview,
+              let value = try? String(contentsOf: allocatedRect, encoding: .utf8),
+              let rect = DockGeometry(value), let adjusted = rect.frame(in: content.bounds, flipped: content.isFlipped),
+              adjusted.width >= 24 else {
+            isHidden = true
+            return
+        }
+        if frame != adjusted {
+            frame = adjusted
+            needsLayout = true
+            window?.invalidateCursorRects(for: divider)
+        }
+        if isHidden { isHidden = false }
+        if let onFirstLayout, !collapsed, adjusted.width >= 180 {
+            self.onFirstLayout = nil
+            layoutSubtreeIfNeeded()
+            onFirstLayout()
+        }
+    }
+
+    private func request(width: CGFloat) throws {
+        try Data("\(Int(width.rounded()))\n".utf8).write(to: requestedWidth, options: .atomic)
+        superview?.needsDisplay = true
+    }
+
+    private func resize(to candidate: CGFloat) {
+        let next = min(540, max(300, candidate)).rounded()
+        guard next != width, (try? request(width: next)) != nil else { return }
+        width = next
+    }
+
+    @objc private func toggleCollapsed() {
+        let next = !collapsed
+        guard (try? request(width: next ? Self.collapsedWidth : width)) != nil else { return }
+        collapsed = next
+        configureToggle()
+        needsLayout = true
+    }
+
+    private func configureToggle() {
+        let label = collapsed ? "Expand PluginCraft panel" : "Collapse PluginCraft panel"
+        toggle.image = NSImage(systemSymbolName: collapsed ? "chevron.left" : "chevron.right", accessibilityDescription: nil)
+        toggle.toolTip = label
+        toggle.setAccessibilityLabel(label)
+    }
+
+    @objc private func closeDock() { onClose() }
+}
+
+private struct DockGeometry {
+    let rect: CGRect
+    let viewport: CGSize
+
+    init?(_ value: String) {
+        let points = value.split(whereSeparator: \.isWhitespace).compactMap { Double($0) }
+        guard points.count == 6, points.allSatisfy(\.isFinite), points[0] >= 0, points[1] >= 0,
+              points[2] > 0, points[3] > 0, points[4] > 0, points[5] > 0,
+              points[0] + points[2] <= points[4] + 1, points[1] + points[3] <= points[5] + 1 else { return nil }
+        rect = CGRect(x: points[0], y: points[1], width: points[2], height: points[3])
+        viewport = CGSize(width: points[4], height: points[5])
+    }
+
+    func frame(in bounds: CGRect, flipped: Bool) -> CGRect? {
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
+        let sx = bounds.width / viewport.width
+        let sy = bounds.height / viewport.height
+        return CGRect(x: bounds.minX + rect.minX * sx,
+                      y: flipped ? bounds.minY + rect.minY * sy : bounds.maxY - rect.maxY * sy,
+                      width: rect.width * sx, height: rect.height * sy).intersection(bounds)
+    }
+}
+
+@MainActor
+private final class DockDivider: NSView {
+    var dragStarted: (() -> Void)?
+    var dragged: ((CGFloat) -> Void)?
+    var stepped: ((CGFloat) -> Void)?
+    private var startX: CGFloat = 0
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.splitter)
+        setAccessibilityLabel("PluginCraft panel width")
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .resizeLeftRight) }
+    override var acceptsFirstResponder: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let color = window?.firstResponder === self ? NSColor.keyboardFocusIndicatorColor : NSColor.separatorColor
+        color.setFill()
+        NSRect(x: 2, y: 0, width: 1, height: bounds.height).fill()
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        needsDisplay = true
+        return super.becomeFirstResponder()
+    }
+
+    override func resignFirstResponder() -> Bool {
+        needsDisplay = true
+        return super.resignFirstResponder()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        startX = event.locationInWindow.x
+        dragStarted?()
+    }
+
+    override func mouseDragged(with event: NSEvent) { dragged?(startX - event.locationInWindow.x) }
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 123: stepped?(24)
+        case 124: stepped?(-24)
+        default: super.keyDown(with: event)
+        }
+    }
+    override func accessibilityPerformIncrement() -> Bool { stepped?(24); return true }
+    override func accessibilityPerformDecrement() -> Bool { stepped?(-24); return true }
+}
+
+private struct DockError: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
+}

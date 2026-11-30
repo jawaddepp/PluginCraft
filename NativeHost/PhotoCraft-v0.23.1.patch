@@ -34,3 +34,140 @@ index aea0057..22d9348 100644
 +                }
 +                continue;
 +            }
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index a8cf267..3543c8a 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -21,0 +22,2 @@ mod prefs;
++#[cfg(target_os = "macos")]
++mod plugincraft_dock;
+diff --git a/crates/ui-egui/src/app/frame.rs b/crates/ui-egui/src/app/frame.rs
+index 1b51f3a..a2bb3eb 100644
+--- a/crates/ui-egui/src/app/frame.rs
++++ b/crates/ui-egui/src/app/frame.rs
+@@ -316,0 +317,2 @@ impl PhotocraftApp {
++        #[cfg(target_os = "macos")]
++        super::plugincraft_dock::show(self, ui, (chrome || tabbed_in) && !home, toolbar_shown, docking);
+diff --git a/crates/ui-egui/src/app/plugincraft_dock.rs b/crates/ui-egui/src/app/plugincraft_dock.rs
+new file mode 100644
+index 0000000..a665b39
+--- /dev/null
++++ b/crates/ui-egui/src/app/plugincraft_dock.rs
+@@ -0,0 +1,117 @@
++use std::fs;
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::{Arc, OnceLock};
++use std::time::Duration;
++
++use super::PhotocraftApp;
++
++struct Dock {
++    width: Arc<AtomicU32>,
++    geometry_file: Option<PathBuf>,
++}
++
++impl Dock {
++    fn start(ctx: egui::Context) -> Option<Self> {
++        let width_file = PathBuf::from(std::env::var_os("PLUGINCRAFT_HOST_DOCK_FILE")?);
++        let geometry_file = std::env::var_os("PLUGINCRAFT_HOST_DOCK_RECT_FILE").map(PathBuf::from);
++        let mut current = read_width(&width_file);
++        let width = Arc::new(AtomicU32::new(current.to_bits()));
++        let watched_width = Arc::clone(&width);
++        // The native AppKit host writes outside egui. A change needs one UI pass
++        // even if the editor is occluded, so AppKit receives the updated rectangle.
++        std::thread::Builder::new()
++            .name("plugincraft-dock".to_owned())
++            .spawn(move || loop {
++                std::thread::sleep(Duration::from_millis(25));
++                let next = read_width(&width_file);
++                if next != current {
++                    current = next;
++                    watched_width.store(current.to_bits(), Ordering::Relaxed);
++                    ctx.send_viewport_cmd_to(
++                        egui::ViewportId::ROOT,
++                        egui::ViewportCommand::RequestPaintWhileHidden,
++                    );
++                }
++            })
++            .ok()?;
++        Some(Self { width, geometry_file })
++    }
++}
++
++fn read_width(path: &Path) -> f32 {
++    fs::read_to_string(path)
++        .ok()
++        .and_then(|value| value.trim().parse::<f32>().ok())
++        .filter(|width| width.is_finite() && *width > 0.0)
++        .unwrap_or(0.0)
++}
++
++/// Reserves space in the root layout for the corresponding native view. Coordinates published for
++/// AppKit are relative to the egui viewport, with a top-left origin and dimensions in egui points.
++pub(super) fn show(app: &PhotocraftApp, ui: &mut egui::Ui, visible: bool, toolbar_shown: bool, docking: bool) {
++    static DOCK: OnceLock<Option<Dock>> = OnceLock::new();
++    let Some(dock) = DOCK.get_or_init(|| Dock::start(ui.ctx().clone())) else {
++        return;
++    };
++    let requested = f32::from_bits(dock.width.load(Ordering::Relaxed));
++    let available = ui.available_rect_before_wrap();
++    let geometry = if visible && requested > 0.0 && available.is_positive() {
++        let tokens = crate::theme::Tokens::get(ui.ctx());
++        let mut editor_min = crate::panel_docking::CANVAS_MIN_WIDTH;
++        if toolbar_shown {
++            editor_min += crate::panels::toolbar::toolbar_width(tokens.pro, app.ui.panels.toolbar_double);
++        }
++        if docking {
++            editor_min += crate::panel_docking::dock_metrics(app).minimum;
++            if app.ui.panels.rail {
++                editor_min += if tokens.pro { 36.0 } else { 44.0 };
++            }
++        }
++        let room = available.width() - editor_min;
++        let width = if room < 180.0 { requested.min(room).min(48.0) } else { requested.min(room) };
++        if width >= 24.0 {
++            let rect = egui::Panel::right("plugincraft-native-dock")
++                .resizable(false)
++                .exact_size(width)
++                .show_separator_line(false)
++                .frame(egui::Frame::NONE.fill(tokens.chrome))
++                .show(ui, |_| {})
++                .response
++                .rect;
++            let viewport = ui.ctx().viewport_rect();
++            Some([
++                rect.left() - viewport.left(),
++                rect.top() - viewport.top(),
++                rect.width(),
++                rect.height(),
++                viewport.width(),
++                viewport.height(),
++            ])
++        } else {
++            None
++        }
++    } else {
++        None
++    };
++    if let Some(path) = &dock.geometry_file {
++        publish_geometry(ui.ctx(), path, geometry);
++    }
++}
++
++fn publish_geometry(ctx: &egui::Context, path: &Path, geometry: Option<[f32; 6]>) {
++    let id = egui::Id::unique("plugincraft-native-dock-geometry");
++    if ctx.data(|data| data.get_temp::<Option<[f32; 6]>>(id)) == Some(geometry) {
++        return;
++    }
++    let published = if let Some([x, y, width, height, viewport_width, viewport_height]) = geometry {
++        let mut pending = path.as_os_str().to_owned();
++        pending.push(".tmp");
++        fs::write(&pending, format!("{x} {y} {width} {height} {viewport_width} {viewport_height}\n")).and_then(|()| fs::rename(pending, path))
++    } else {
++        fs::remove_file(path).or_else(|err| if err.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(err) })
++    };
++    if published.is_ok() {
++        ctx.data_mut(|data| data.insert_temp(id, geometry));
++    }
++}

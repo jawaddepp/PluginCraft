@@ -2,9 +2,11 @@
 
 PluginCraft runs supported Photoshop UXP commands and HTML panels directly from CCX packages. Both routes return the result as a new PhotoCraft layer over its authenticated local control API.
 
-## In-editor macOS build
+## In-editor macOS prototype
 
-The local PhotoCraft derivative adds **Filter → Plug-ins → Open Photoshop CCX…**. With a pixel layer selected, choose an HTML `.ccx` and the panel opens along the right edge of the PhotoCraft window. The panel host uses a native WebKit child view. The editor, canvas, menus and documents use PhotoCraft’s native interface.
+The standard PhotoCraft app installs WebAssembly pixel filters through **Filter → Plug-ins → Install Plug-in…**. Installing PluginCraft into the standard app requires an official extension API that can host HTML and JavaScript panels. The prototype below builds a separate app from PhotoCraft source. [PhotoCraft’s plug-in API](https://github.com/storytold/photocraft/blob/v0.23.1/docs/plugins.md)
+
+The local PhotoCraft derivative adds **Filter → Plug-ins → Open Photoshop CCX…**. With a pixel layer selected, choose an HTML `.ccx` to open it in a dock along the right edge of the editor. PhotoCraft keeps the canvas and its own panels alongside the dock. Drag the dock’s left divider to set its width, or click the chevron to collapse and expand it.
 
 Build against the pinned PhotoCraft source using Swift 6, Xcode and Rust 1.95 or newer.
 
