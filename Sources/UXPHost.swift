@@ -4,7 +4,6 @@ import Foundation
 struct UXPHost {
     private static let sandbox = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
     private static let timeout: DispatchTimeInterval = .seconds(12)
-    private static let maxResponse = 22 * 1_024 * 1_024
 
     let worker: URL
 
@@ -14,23 +13,13 @@ struct UXPHost {
 
     func apply(script: String, command: String, input: URL, output: URL) throws -> Bool {
         let image = try UXPPixels(input: input)
-        let rgba = try execute(Request(script: script, command: command, width: image.width,
-                                       height: image.height, rgba: image.rgba))
+        let header = UXPWire.Header(script: script, command: command, width: image.width, height: image.height)
+        let rgba = try execute(header, pixels: image.rgba)
         try image.save(rgba: rgba, output: output)
         return true
     }
 
-    private struct Request: Encodable {
-        let script: String
-        let command: String
-        let width: Int
-        let height: Int
-        let rgba: Data
-    }
-
-    private struct Response: Decodable { let rgba: Data }
-
-    private func execute(_ request: Request) throws -> Data {
+    private func execute(_ header: UXPWire.Header, pixels: Data) throws -> Data {
         let files = FileManager.default
         let worker = worker.resolvingSymlinksInPath()
         guard files.isExecutableFile(atPath: worker.path) else {
@@ -46,16 +35,11 @@ struct UXPHost {
         try files.createDirectory(at: folder, withIntermediateDirectories: false,
                                   attributes: [.posixPermissions: 0o700])
         defer { try? files.removeItem(at: folder) }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .withoutEscapingSlashes
-        let data = try encoder.encode(request)
-        guard data.count <= 32 * 1_024 * 1_024 else {
-            throw UXPHostError("The command input is too large for the UXP worker.")
-        }
-        let input = folder.appendingPathComponent("request.json")
-        let output = folder.appendingPathComponent("response.json")
+        let input = folder.appendingPathComponent("request.bin")
+        let output = folder.appendingPathComponent("response.rgba")
         let log = folder.appendingPathComponent("worker.log")
-        try data.write(to: input, options: .withoutOverwriting)
+        try Data().write(to: input, options: .withoutOverwriting)
+        try Self.writeRequest(header, pixels: pixels, to: input)
         try Data().write(to: output, options: .withoutOverwriting)
         try Data().write(to: log, options: .withoutOverwriting)
         let inputHandle = try FileHandle(forReadingFrom: input)
@@ -85,13 +69,17 @@ struct UXPHost {
                 .split(whereSeparator: \.isNewline).first.map(String.init)
             throw UXPHostError(detail ?? "The sandboxed UXP worker stopped unexpectedly.")
         }
-        let encoded = try Self.read(output, limit: Self.maxResponse)
-        guard encoded.count <= Self.maxResponse,
-              let response = try? JSONDecoder().decode(Response.self, from: encoded),
-              response.rgba.count == request.rgba.count else {
+        let rgba = try Self.read(output, limit: pixels.count)
+        guard rgba.count == pixels.count else {
             throw UXPHostError("The UXP command returned an invalid image.")
         }
-        return response.rgba
+        return rgba
+    }
+
+    private static func writeRequest(_ header: UXPWire.Header, pixels: Data, to path: URL) throws {
+        let handle = try FileHandle(forWritingTo: path)
+        defer { try? handle.close() }
+        try UXPWire.write(header, pixels: pixels, to: handle)
     }
 
     private static func read(_ path: URL, limit: Int) throws -> Data {

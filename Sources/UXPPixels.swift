@@ -4,8 +4,8 @@ import ImageIO
 import UniformTypeIdentifiers
 
 struct UXPPixels {
-    static let maxPixelCount = 4_000_000
-    private static let maxPNGBytes = 64 * 1024 * 1024
+    static let maxPixelCount = UXPWire.maxPixels
+    private static let maxPNGBytes = 128 * 1_024 * 1_024
 
     let width: Int
     let height: Int
@@ -22,7 +22,7 @@ struct UXPPixels {
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
               let height = properties[kCGImagePropertyPixelHeight] as? Int,
               width > 0, height > 0, height <= Self.maxPixelCount / width else {
-            throw UXPPixelError("CCX commands need a single PNG of at most 4 megapixels.")
+            throw UXPPixelError("CCX commands need a single PNG of at most \(Self.maxPixelCount.formatted()) pixels.")
         }
         guard let bitmap = NSBitmapImageRep(data: data), bitmap.bitsPerSample == 8,
               bitmap.colorSpace.colorSpaceModel == .rgb else {
@@ -112,7 +112,7 @@ struct UXPPixels {
         var metadata = stat()
         guard fstat(descriptor, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFREG,
               metadata.st_size > 0, metadata.st_size <= Self.maxPNGBytes else {
-            throw UXPPixelError("The layer PNG must be a regular file of at most 64 MiB.")
+            throw UXPPixelError("The layer PNG must be a regular file of at most 128 MiB.")
         }
         let size = Int(metadata.st_size)
         let data = try handle.read(upToCount: size + 1) ?? Data()

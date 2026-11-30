@@ -1,23 +1,6 @@
 import Foundation
 import JavaScriptCore
 
-private let maxPixels = 4_000_000
-private let maxScriptBytes = 1_048_576
-// JSON may escape each base64 slash and represent a script byte with a six-byte escape.
-private let maxRequestBytes = 2 * 4 * ((maxPixels * 4 + 2) / 3) + 6 * maxScriptBytes + 16_384
-
-private struct WorkerRequest: Decodable {
-    let script: String
-    let command: String
-    let width: Int
-    let height: Int
-    let rgba: Data
-}
-
-private struct WorkerResponse: Encodable {
-    let rgba: Data
-}
-
 private struct WorkerError: LocalizedError {
     let errorDescription: String?
     init(_ description: String) { errorDescription = description }
@@ -61,12 +44,12 @@ private let runtime = #"""
         return value;
     }
 
-    function checkTarget(value, requireLayer) {
+    function checkTarget(value) {
         const {documentID, layerID} = value;
         if (documentID !== undefined && documentID !== document.id && !(integer(documentID) && documentID < 0)) {
             throw new Error('This command can only access the active document.');
         }
-        if ((requireLayer || layerID !== undefined) && layerID !== layer.id) {
+        if (layerID !== layer.id) {
             throw new Error('This command can only access the selected pixel layer.');
         }
     }
@@ -89,6 +72,7 @@ private let runtime = #"""
         }
     }
 
+    // Private image buffers are immutable. Only getData exposes a mutable copy.
     function makeImage(bytes) {
         const image = freeze({
             width, height, hasAlpha: true, components: 4, componentSize: 8,
@@ -104,14 +88,20 @@ private let runtime = #"""
             },
             dispose() { releasePixels(image); }
         });
-        storePixels(image, new Bytes(bytes));
+        storePixels(image, bytes);
         return image;
     }
 
     const imaging = freeze({
         async getPixels(value = {}) {
             options(value, 'getPixels');
-            checkTarget(value, false);
+            if (value.layerID === undefined) {
+                throw new Error('Document composite reads are unavailable. Pass the selected layer ID to getPixels.');
+            }
+            if (value.historyStateID !== undefined) {
+                throw new Error('Historical pixel reads are unavailable.');
+            }
+            checkTarget(value);
             checkColor(value);
             if (value.sourceBounds !== undefined) { checkFullBounds(value.sourceBounds, 'getPixels'); }
             if (value.targetSize !== undefined) {
@@ -135,12 +125,12 @@ private let runtime = #"""
                 value.height !== height || value.components !== 4 || value.chunky === false) {
                 throw new Error('createImageDataFromBuffer expects a full-canvas interleaved RGBA Uint8Array.');
             }
-            return makeImage(bytes);
+            return makeImage(new Bytes(bytes));
         },
         async putPixels(value) {
             options(value, 'putPixels');
             if (!modal) { throw new Error('Call putPixels inside core.executeAsModal.'); }
-            checkTarget(value, true);
+            checkTarget(value);
             if (value.targetBounds !== undefined) {
                 const origin = options(value.targetBounds, 'putPixels targetBounds');
                 if (origin.left !== 0 || origin.top !== 0) { throw new Error('putPixels must start at the canvas origin.'); }
@@ -148,7 +138,7 @@ private let runtime = #"""
             if (value.replace === false) { throw new Error('putPixels must replace the full selected layer.'); }
             const saved = fetchPixels(value.imageData);
             if (saved === undefined) { throw new Error('putPixels requires an active imageData from the imaging API.'); }
-            currentPixels = new Bytes(saved);
+            currentPixels = saved;
             wrote = true;
         }
     });
@@ -220,41 +210,18 @@ private let runtime = #"""
 })
 """#
 
-private func readRequest() throws -> WorkerRequest {
-    var message = Data()
-    let input = FileHandle.standardInput
-    while let chunk = try input.read(upToCount: 65_536), !chunk.isEmpty {
-        guard chunk.count <= maxRequestBytes - message.count else {
-            throw WorkerError("The UXP worker request exceeded its size limit.")
-        }
-        message.append(chunk)
-    }
-    guard let request = try? JSONDecoder().decode(WorkerRequest.self, from: message) else {
-        throw WorkerError("The UXP worker received an invalid request.")
-    }
-    guard request.width > 0, request.height > 0, request.height <= maxPixels / request.width,
-          request.rgba.count == request.width * request.height * 4 else {
-        throw WorkerError("Choose an RGBA image of at most four million pixels.")
-    }
-    guard (1...maxScriptBytes).contains(request.script.utf8.count),
-          (1...1_024).contains(request.command.utf8.count) else {
-        throw WorkerError("The UXP script or command name exceeds the worker's size limits.")
-    }
-    return request
-}
-
-private func run(_ request: WorkerRequest) throws -> Data {
+private func run(_ request: UXPWire.Header, pixels: Data, output: FileHandle) throws {
     guard let context = JSContext(), let engine = context.jsGlobalContextRef,
           let start = context.evaluateScript(runtime) else {
         throw WorkerError("JavaScriptCore could not initialize the UXP worker.")
     }
-    let length = request.rgba.count
+    let length = pixels.count
     guard let bytes = JSObjectMakeTypedArray(engine, kJSTypedArrayTypeUint8Array, length, nil),
           let byteValue = JSValue(jsValueRef: bytes, in: context),
           let initial = JSObjectGetTypedArrayBytesPtr(engine, bytes, nil) else {
         throw WorkerError("JavaScriptCore could not allocate the input pixel buffer.")
     }
-    request.rgba.copyBytes(to: initial.assumingMemoryBound(to: UInt8.self), count: length)
+    pixels.copyBytes(to: initial.assumingMemoryBound(to: UInt8.self), count: length)
     guard let status = start.call(withArguments: [request.script, request.command, request.width, request.height, byteValue]),
           let response = status.call(withArguments: []), context.exception == nil else {
         throw WorkerError("JavaScriptCore could not run the UXP command.")
@@ -272,14 +239,15 @@ private func run(_ request: WorkerRequest) throws -> Data {
           let result = JSObjectGetTypedArrayBytesPtr(engine, ref, nil) else {
         throw WorkerError("The UXP command returned an invalid pixel buffer.")
     }
-    return withExtendedLifetime(rgba) { Data(bytes: result, count: length) }
+    // Hold the JSC allocation through the synchronous write without a second result buffer.
+    try withExtendedLifetime((context, rgba)) {
+        try output.write(contentsOf: Data(bytesNoCopy: result, count: length, deallocator: .none))
+    }
 }
 
 do {
-    let result = try run(readRequest())
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = .withoutEscapingSlashes
-    try FileHandle.standardOutput.write(contentsOf: encoder.encode(WorkerResponse(rgba: result)))
+    let request = try UXPWire.read(from: .standardInput)
+    try run(request.header, pixels: request.pixels, output: .standardOutput)
 } catch {
     let scalars = error.localizedDescription.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
     let description = String(String.UnicodeScalarView(scalars.prefix(512)))

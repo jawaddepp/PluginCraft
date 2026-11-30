@@ -14,7 +14,7 @@ PluginCraft adds the result above the selected layer and hides the original so s
 
 ## Direct UXP command host
 
-The first runtime loads a single UTF-8 JavaScript entry file from a Photoshop CCX and supports command registration through `module.exports.commands` or `require("uxp").entrypoints.setup({ commands })`. It exposes one active layer, `core.executeAsModal`, and selected `imaging` methods for same-size RGBA8 edits on a canvas of up to four million pixels. The JavaScriptCore worker receives only the script and the layer’s pixels and runs in a separate macOS `sandbox-exec` process with a 12-second deadline. The worker’s API has no filesystem, network, relative module loader, timers, or UI. HTML panels, native UXP add-ons, and Photoshop’s wider document and automation APIs require additional host support. [Adobe command registration](https://developer.adobe.com/uxp/guides/how-to/add-commands/) · [Photoshop Imaging API](https://developer.adobe.com/photoshop/uxp/2022/ps-reference/media/imaging)
+The runtime loads a single UTF-8 JavaScript entry file from a Photoshop CCX and supports command registration through `module.exports.commands` or `require("uxp").entrypoints.setup({ commands })`. It exposes one active layer, `core.executeAsModal`, and selected `imaging` methods for same-size RGBA8 edits on a canvas of up to 24 million pixels. Pass the active layer’s ID explicitly to `getPixels` and `putPixels`. Composite and historical reads require additional host support. The JavaScriptCore worker exchanges raw RGBA8 with PluginCraft in a separate macOS `sandbox-exec` process with a 12-second deadline. The worker’s API has no filesystem, network, relative module loader, timers, or UI. HTML panels, native UXP add-ons, and Photoshop’s wider document and automation APIs require additional host support. [Adobe command registration](https://developer.adobe.com/uxp/guides/how-to/add-commands/) · [Photoshop Imaging API](https://developer.adobe.com/photoshop/uxp/2022/ps-reference/media/imaging)
 
 Build the included example and use `.build/Invert.ccx` in **Run CCX Command…**.
 
@@ -47,6 +47,8 @@ The same report is available as JSON for development and testing.
 ```
 
 Run `./Tests/CCXSmoke.sh` to test valid and malformed packages. Pass a local `.ccx` path as an optional argument to inspect it in the same run. Run `./Tests/UXPSmoke.sh` to verify direct execution, RGBA output, failure handling, and the deadline. The tests require Python 3 and Swift 6.
+
+Run `./Tests/UXPBenchmark.sh` to measure the Invert example through the CLI, including PNG decoding and encoding. It reports medians on fixed test images. Use `--large` to include a 6000 × 4000 canvas or pass the executable from another PluginCraft build to measure it with the same inputs.
 
 ## Compatibility
 
