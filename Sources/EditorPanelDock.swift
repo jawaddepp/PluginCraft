@@ -29,6 +29,7 @@ final class EditorPanelDock: NSVisualEffectView {
     private var onFirstLayout: (() -> Void)?
     private var panelVisible = false
     private var panelMenuAvailable = false
+    private var minimumContentWidth: CGFloat?
 
     private var expandedWidth: CGFloat { usesWideLayout ? wideWidth : compactWidth }
     private var wideLayoutFits: Bool { panelLimit >= Self.minimumWideWidth }
@@ -172,6 +173,11 @@ final class EditorPanelDock: NSVisualEffectView {
         toggle.setAccessibilityHelp(toggle.toolTip)
         divider.isHidden = rail
         webView.isHidden = rail
+        if !rail, let minimumContentWidth {
+            let available = max(0, bounds.width - 6)
+            let zoom = max(0.72, min(1, available / minimumContentWidth))
+            if abs(webView.pageZoom - zoom) > 0.001 { webView.pageZoom = zoom }
+        }
         divider.setAccessibilityValue(Int(bounds.width.rounded()))
     }
 
@@ -218,6 +224,11 @@ final class EditorPanelDock: NSVisualEffectView {
     func setPanelMenuAvailable(_ available: Bool) {
         guard panelMenuAvailable != available else { return }
         panelMenuAvailable = available
+        needsLayout = true
+    }
+
+    func setMinimumContentWidth(_ width: Double) {
+        minimumContentWidth = CGFloat(width)
         needsLayout = true
     }
 

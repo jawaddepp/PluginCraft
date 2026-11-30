@@ -10,6 +10,27 @@
     const virtualHome = '/Users/PluginCraft';
     const homeUrl = 'file://' + virtualHome;
     const os = Object.freeze({ platform: () => 'darwin', homedir: () => virtualHome });
+    const entryRecords = new WeakMap();
+    const sessionEntries = new Map();
+    const sessionEntryLimit = 4096;
+
+    function registerEntry(entry) {
+        entryRecords.set(entry, {});
+        return Object.freeze(entry);
+    }
+
+    function createSessionToken(entry) {
+        const record = entryRecords.get(entry);
+        if (!record) throw new TypeError('A session token requires an entry from this plugin.');
+        if (record.token) return record.token;
+        if (sessionEntries.size >= sessionEntryLimit) throw new Error('The plugin reached its session token limit.');
+        do {
+            const bytes = crypto.getRandomValues(new Uint8Array(24));
+            record.token = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+        } while (sessionEntries.has(record.token));
+        sessionEntries.set(record.token, entry);
+        return record.token;
+    }
 
     function pathFor(folder, name) {
         if (typeof name !== 'string' || !name || /[\x00-\x1f\x7f:\\]/.test(name) ||
@@ -44,7 +65,7 @@
     }
 
     function fileInData(path, inHome) {
-        return Object.freeze({
+        return registerEntry({
             name: basename(path), isEntry: true, isFile: true, isFolder: false,
             ...dataLocation(path, inHome),
             async read(options) {
@@ -64,7 +85,7 @@
     }
 
     function folderInData(path = '', inHome = false) {
-        return Object.freeze({
+        return registerEntry({
             name: basename(path || (inHome ? virtualHome : '')), isEntry: true, isFolder: true, isFile: false,
             ...dataLocation(path, inHome),
             async getEntry(name) {
@@ -127,7 +148,7 @@
                 return options?.format === formats.binary ? bytes.buffer : new TextDecoder().decode(bytes);
             };
         }
-        return Object.freeze(entry);
+        return registerEntry(entry);
     }
 
     let homePreparation;
@@ -142,6 +163,12 @@
     const localFileSystem = Object.freeze({
         async getDataFolder() { return folderInData(); },
         async getPluginFolder() { return pluginEntry(); },
+        createSessionToken,
+        getEntryForSessionToken(token) {
+            const entry = sessionEntries.get(token);
+            if (!entry) throw new Error('Invalid plugin session token.');
+            return entry;
+        },
         async getEntryWithUrl(url) {
             if (typeof url !== 'string') throw new Error('Invalid plugin file URL.');
             const inHome = url.startsWith('file:');
@@ -185,7 +212,7 @@
             const suggested = pathFor('', suggestedName);
             if (suggested.includes('/')) throw new Error('Choose a file name for the save dialog.');
             let name = suggested;
-            return Object.freeze({
+            return registerEntry({
                 get name() { return name; },
                 isEntry: true, isFile: true, isFolder: false,
                 async write(value, options) {
@@ -367,21 +394,62 @@
     let registration;
     let pluginCreated = false;
     const roots = new Map();
+    const surfaces = new Map();
     const created = new Set();
+    const visible = new Set();
     let shownID = null;
     let lastID = firstID;
     let lifecycle = Promise.resolve();
+
+    function prepareStack() {
+        const mounts = new Map();
+        for (const element of document.body.children) {
+            if (!infos.has(element.id) || ['script', 'style', 'template', 'uxp-panel'].includes(element.localName)) continue;
+            if (mounts.has(element.id)) return false;
+            mounts.set(element.id, element);
+        }
+        if (mounts.size !== infos.size) return false;
+
+        // Distinct authored mounts can be docked together. The host node is
+        // separate from the content so show(node) can append the same mount.
+        const stack = document.createElement('div');
+        stack.setAttribute('data-plugincraft-panel-stack', '');
+        for (const [id, info] of infos) {
+            const surface = document.createElement('section');
+            surface.setAttribute('data-plugincraft-panel-surface', '');
+            surface.setAttribute('aria-label', info.label);
+            if (id !== firstID) {
+                const title = document.createElement('div');
+                title.setAttribute('data-plugincraft-panel-title', '');
+                title.textContent = info.label;
+                surface.append(title);
+            }
+            const viewport = document.createElement('div');
+            viewport.setAttribute('data-plugincraft-panel-viewport', '');
+            const root = document.createElement('uxp-panel');
+            root.setAttribute('panelid', id);
+            root.append(mounts.get(id));
+            viewport.append(root);
+            surface.append(viewport);
+            surface.toggleAttribute('data-plugincraft-inactive', true);
+            stack.append(surface);
+            roots.set(id, root);
+            surfaces.set(id, surface);
+        }
+        document.body.append(stack);
+        document.body.setAttribute('data-plugincraft-stacked-panels', '');
+        request('stackedPanelLayout', {}).catch(() => {});
+        return true;
+    }
 
     function prepareRoots() {
         if (roots.size) return;
         const declared = new Map(Array.from(document.querySelectorAll('uxp-panel[panelid]'),
             root => [root.getAttribute('panelid'), root]));
+        if (infos.size > 1 && declared.size === 0 && prepareStack()) return;
         const primary = declared.get(firstID) ?? document.body;
         roots.set(firstID, primary);
         if (infos.size === 1) return;
-        const style = document.createElement('style');
-        style.textContent = 'uxp-panel { display: block } [data-plugincraft-inactive] { display: none !important }';
-        document.head.appendChild(style);
         for (const id of infos.keys()) {
             if (id === firstID) continue;
             const root = declared.get(id) ?? document.createElement('uxp-panel');
@@ -418,24 +486,44 @@
         return action;
     }
 
-    async function hide() {
-        if (shownID === null) return false;
-        const id = shownID;
+    async function hideRoot(id) {
         await invoke(id, 'hide');
         const root = roots.get(id);
         root.dispatchEvent(panelEvent(id, 'uxphidepanel'));
-        if (infos.size > 1) root.toggleAttribute('data-plugincraft-inactive', true);
+        if (infos.size > 1) (surfaces.get(id) ?? root).toggleAttribute('data-plugincraft-inactive', true);
+        visible.delete(id);
+    }
+
+    async function showRoot(id) {
+        if (!created.has(id)) {
+            await invoke(id, 'create');
+            created.add(id);
+        }
+        await invoke(id, 'show');
+        visible.add(id);
+        roots.get(id).dispatchEvent(panelEvent(id, 'uxpshowpanel'));
+    }
+
+    async function hide() {
+        const wasVisible = visible.size > 0;
+        for (const id of visible) await hideRoot(id);
         shownID = null;
-        return true;
+        return wasVisible;
     }
 
     globalThis.pluginCraftShowPanel = (id = lastID) => transition(async () => {
         if (!infos.has(id)) throw new Error('Unknown panel entrypoint.');
         if (shownID === id) return true;
         prepareRoots();
-        await hide();
+        const next = new Set(surfaces.size ? [firstID, id] : [id]);
+        shownID = null;
+        for (const key of visible) {
+            if (!next.has(key)) await hideRoot(key);
+        }
         if (infos.size > 1) {
-            for (const [key, root] of roots) root.toggleAttribute('data-plugincraft-inactive', key !== id);
+            for (const [key, root] of roots) {
+                (surfaces.get(key) ?? root).toggleAttribute('data-plugincraft-inactive', !next.has(key));
+            }
         }
         if (!pluginCreated) {
             const hooks = registration?.plugin;
@@ -443,14 +531,11 @@
             await create?.call(plugin);
             pluginCreated = true;
         }
-        if (!created.has(id)) {
-            await invoke(id, 'create');
-            created.add(id);
-        }
         lastID = id;
-        await invoke(id, 'show');
+        for (const key of next) {
+            if (!visible.has(key)) await showRoot(key);
+        }
         shownID = id;
-        roots.get(id).dispatchEvent(panelEvent(id, 'uxpshowpanel'));
         return true;
     });
 
@@ -471,6 +556,7 @@
     };
 
     const entrypoints = Object.freeze({
+        _pluginInfo: Object.freeze({ id: plugin.id }),
         setup(value) {
             registration = value;
             for (const [id, items] of panelMenus) {

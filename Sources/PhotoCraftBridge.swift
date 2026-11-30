@@ -65,6 +65,7 @@ struct PhotoCraftBridge {
         let session = LayerSession(bridge: self, folder: folder, original: original, layerID: sourceLayerID,
                                    processingSize: processingSize, region: region, format: format, exactSource: exactSource,
                                    resolution: (initial.document["resolution"] as? Double).flatMap { $0.isFinite && $0 > 0 ? $0 : nil },
+                                   sourceName: name, sourceZoom: initial.zoom,
                                    resultName: "\(name) — \(filterName)\(reducedLabel)")
 
         try exportLayer(sourceLayerID, from: original, format: format, size: processingSize, region: region, to: session.input, using: control)
@@ -77,6 +78,9 @@ struct PhotoCraftBridge {
         let input: URL
         let output: URL
         let resolution: Double?
+        let sourceName: String
+        let documentName: String
+        let sourceZoom: Double?
         private let bridge: PhotoCraftBridge
         private let folder: URL
         private let layerID: UInt64?
@@ -94,7 +98,8 @@ struct PhotoCraftBridge {
         private var lastResult: UInt64?
 
         fileprivate init(bridge: PhotoCraftBridge, folder: URL, original: PhotoCraftTab, layerID: UInt64?,
-                         processingSize: [Int], region: FilterRegion?, format: FilterDocumentFormat, exactSource: Bool, resolution: Double?, resultName: String) {
+                         processingSize: [Int], region: FilterRegion?, format: FilterDocumentFormat, exactSource: Bool,
+                         resolution: Double?, sourceName: String, sourceZoom: Double?, resultName: String) {
             self.bridge = bridge
             self.folder = folder
             self.baseline = original
@@ -104,6 +109,9 @@ struct PhotoCraftBridge {
             self.format = format
             self.exactSource = exactSource
             self.resolution = resolution
+            self.sourceName = sourceName
+            documentName = original.name
+            self.sourceZoom = sourceZoom
             self.resultName = resultName
             input = folder.appendingPathComponent("source.png")
             output = folder.appendingPathComponent("result.png")
@@ -447,6 +455,7 @@ private struct PhotoCraftSnapshot {
     let tabs: [PhotoCraftTab]
     let active: PhotoCraftTab?
     let document: [String: Any]
+    let zoom: Double?
     let hasDialog: Bool
     let supportsGuards: Bool
 
@@ -466,6 +475,7 @@ private struct PhotoCraftSnapshot {
         self.tabs = tabs
         active = tabs.first { $0.index == activeIndex }
         document = data["document"] as? [String: Any] ?? [:]
+        zoom = ((data["view"] as? [String: Any])?["zoom"] as? Double).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
         hasDialog = !(data["dialogs"] as? [Any] ?? []).isEmpty
         supportsGuards = data["pluginCraftGuardVersion"] as? Int == 1
     }

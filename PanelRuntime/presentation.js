@@ -13,6 +13,13 @@
                 background-color: Canvas;
                 font: 13px system-ui, sans-serif;
             }
+            :where(body[data-plugincraft-stacked-panels]) {
+                --plugincraft-scrollbar-track: #f2f2f2;
+                background-color: var(--plugincraft-scrollbar-track);
+            }
+            @media (prefers-color-scheme: dark) {
+                :where(body[data-plugincraft-stacked-panels]) { --plugincraft-scrollbar-track: #505050; }
+            }
             :where(*, *::before, *::after) { box-sizing: border-box; }
             :where(uxp-panel) { display: block; }
             :where(button, input, select, textarea) { font: inherit; }
@@ -20,16 +27,100 @@
             @supports (scrollbar-color: auto) {
                 :where(*) {
                     scrollbar-width: thin;
-                    scrollbar-color: rgba(127, 127, 127, .7) transparent;
+                    scrollbar-color: rgba(127, 127, 127, .7) var(--plugincraft-scrollbar-track, transparent);
                 }
             }
             @supports not (scrollbar-color: auto) {
                 ::-webkit-scrollbar { width: 8px; height: 8px; }
-                ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+                ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner {
+                    background: var(--plugincraft-scrollbar-track, transparent);
+                }
                 ::-webkit-scrollbar-thumb { background: rgba(127, 127, 127, .7); border-radius: 4px; }
             }
         }
+
+        [data-plugincraft-inactive] { display: none !important; }
+        [data-plugincraft-panel-stack] {
+            position: fixed;
+            inset: 0;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+            background-color: inherit;
+        }
+        [data-plugincraft-panel-stack] > [data-plugincraft-panel-surface] {
+            display: flex;
+            flex: 1 1 0;
+            flex-direction: column;
+            min-height: 0;
+        }
+        [data-plugincraft-panel-stack] > [data-plugincraft-panel-surface]:not(:first-child) {
+            flex: 0 1 clamp(140px, 33%, 380px);
+        }
+        [data-plugincraft-panel-title] {
+            flex: none;
+            border-block: 1px solid var(--uxp-border-color);
+            padding: 6px 10px;
+            font-size: 11px;
+            font-weight: 600;
+        }
+        [data-plugincraft-panel-viewport] {
+            flex: 1 1 0;
+            min-height: 0;
+            overflow: auto;
+            overscroll-behavior: contain;
+        }
+        [data-plugincraft-panel-viewport] > uxp-panel {
+            display: block;
+            position: relative;
+            height: 100%;
+            isolation: isolate;
+        }
     `;
+
+    let actionError;
+    globalThis.pluginCraftShowActionError = (title, message) => {
+        actionError?.remove();
+        const notice = document.createElement('div');
+        notice.style.cssText = 'position:fixed;inset:8px 8px auto;z-index:2147483647;';
+        const root = notice.attachShadow({mode:'closed'});
+        root.innerHTML = `
+            <style>
+                section {
+                    display: grid;
+                    grid-template-columns: minmax(0, 1fr) auto;
+                    gap: 4px 10px;
+                    padding: 10px;
+                    background: Canvas;
+                    color: CanvasText;
+                    border: 1px solid ButtonBorder;
+                    border-radius: 6px;
+                    font: 12px/1.4 system-ui, sans-serif;
+                }
+                strong, p { overflow-wrap: anywhere; }
+                p { grid-column: 1; margin: 0; }
+                button {
+                    grid-area: 1 / 2 / span 2;
+                    align-self: start;
+                    background: ButtonFace;
+                    color: ButtonText;
+                    border: 1px solid ButtonBorder;
+                    border-radius: 4px;
+                    font: inherit;
+                    min-height: 24px;
+                }
+            </style>
+            <section role="alert"><strong></strong><p></p><button type="button">Dismiss</button></section>
+        `;
+        root.querySelector('strong').textContent = title;
+        root.querySelector('p').textContent = message;
+        root.querySelector('button').addEventListener('click', () => {
+            notice.remove();
+            if (actionError === notice) actionError = null;
+        });
+        document.body.append(notice);
+        actionError = notice;
+    };
 
     function fitMinorOverflow() {
         const style = document.createElement('style');
@@ -41,7 +132,8 @@
             style.textContent = '';
             const root = document.scrollingElement;
             const body = document.body;
-            if (!root || !body || !root.clientWidth || root.scrollWidth <= root.clientWidth ||
+            if (!root || !body || !root.clientWidth || body.hasAttribute('data-plugincraft-stacked-panels') ||
+                root.scrollWidth <= root.clientWidth ||
                 getComputedStyle(root).overflowX === 'scroll' || getComputedStyle(body).overflowX === 'scroll') return;
             const scale = (root.clientWidth - 2) / root.scrollWidth;
             // Fit small document overflow only. Keep genuinely wide content scrollable

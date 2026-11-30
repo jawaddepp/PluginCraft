@@ -60,6 +60,10 @@ entrypoints.setup({ panels: { test: { async show() {
         throw new Error('The package files were not enumerated.');
     }
     const asset = await patterns[0].getEntry('pattern.raw');
+    const sessionToken = storage.localFileSystem.createSessionToken(asset);
+    if (!sessionToken || storage.localFileSystem.getEntryForSessionToken(sessionToken) !== asset) {
+        throw new Error('A packaged file session token did not round-trip.');
+    }
     const bytes = new Uint8Array(await asset.read({format: storage.formats.binary}));
     const value = bytes[0];
     await core.executeAsModal(async () => {
@@ -434,6 +438,64 @@ entrypoints.setup({
 });
 '''
 
+stack_script = '''
+const {entrypoints, pluginManager} = require('uxp');
+const {app, core, imaging} = require('photoshop');
+const me = Array.from(pluginManager.plugins).find(plugin => plugin.id === entrypoints._pluginInfo.id);
+const primary = document.getElementById('primary');
+const presets = document.getElementById('presets');
+let primaryShows = 0, primaryHides = 0, presetsHides = 0;
+function check(condition, message) {
+    if (!condition) throw new Error(message);
+}
+entrypoints.setup({panels: {
+    primary: {
+        async show(root) {
+            primaryShows++;
+            root.append(primary);
+            check(root !== primary && root !== document.body, 'Primary did not receive a dedicated host node.');
+            check(!presets.getBoundingClientRect().height, 'Inactive preset markup overlapped the primary panel.');
+            await me.showPanel('presets');
+        },
+        hide() { primaryHides++; }
+    },
+    presets: {
+        async show(root) {
+            root.append(presets);
+            const primaryRect = primary.getBoundingClientRect();
+            const presetsRect = presets.getBoundingClientRect();
+            check(primaryShows === 1 && primaryHides === 0, 'Opening the companion re-created or hid the primary.');
+            check(primaryRect.height > 100 && presetsRect.height > 100 &&
+                  primaryRect.bottom < presetsRect.top && primaryRect.left === presetsRect.left,
+                  'The panel viewports did not stack without overlap.');
+            const target = document.elementFromPoint(presetsRect.left + 10, presetsRect.top + 10);
+            check(target?.closest('#presets') === presets, 'The companion panel did not accept input in its viewport.');
+            const viewport = primary.parentElement.parentElement;
+            check(viewport.scrollHeight > viewport.clientHeight && viewport.scrollWidth === viewport.clientWidth,
+                  'Tall primary controls did not scroll within the panel.');
+            viewport.scrollTop = viewport.scrollHeight;
+            check(viewport.scrollTop > 0, 'The primary panel could not scroll independently.');
+            await me.showPanel('primary');
+        },
+        hide() { presetsHides++; }
+    }
+}});
+const show = globalThis.pluginCraftShowPanel;
+globalThis.pluginCraftShowPanel = async id => {
+    const result = await show(id);
+    if (id === 'primary' && presetsHides) {
+        check(primaryShows === 1 && primaryHides === 0 && presetsHides === 1 &&
+              !presets.getBoundingClientRect().height, 'Returning to the primary left the companion active.');
+        await core.executeAsModal(async () => {
+            const imageData = await imaging.createImageDataFromBuffer(new Uint8Array([213, 100, 89, 128]),
+                {width: 1, height: 1, components: 4, colorSpace: 'RGB'});
+            await imaging.putPixels({layerID: app.activeDocument.activeLayers[0].id, imageData});
+        }, {commandName: 'Apply from the stacked panel'});
+    }
+    return result;
+};
+'''
+
 def make_chunk(name, content):
     return struct.pack('>I', len(content)) + name + content + struct.pack('>I', zlib.crc32(name + content))
 
@@ -560,8 +622,9 @@ guard pixels.width == Int(CommandLine.arguments[2]), pixels.height == Int(Comman
 
     multi = root / 'Multiple panels.ccx'
     multi_manifest = dict(manifest, requiredPermissions={'ipc': {'enablePluginCommunication': True}},
-                          entrypoints=[{'type': 'panel', 'id': key, 'label': label}
-                                       for key, label in [('primary', 'Main panel'), ('presets', 'Presets')]])
+                          entrypoints=[{'type': 'panel', 'id': key, 'label': label,
+                                       'minimumSize': {'width': width}}
+                                       for key, label, width in [('primary', 'Main panel', 310), ('presets', 'Presets', 294.5)]])
     for kind, markup in [
         ('host-created', ''),
         ('authored', '<uxp-panel panelid="primary" data-primary>Main</uxp-panel>'
@@ -572,13 +635,29 @@ guard pixels.width == Int(CommandLine.arguments[2]), pixels.height == Int(Comman
             package.writestr('index.html', '<!doctype html><script src="main.js"></script><body>' + markup)
             package.writestr('main.js', multi_script)
         inspection = subprocess.run([app, '--inspect-ccx', multi], capture_output=True, text=True, check=True)
-        assert json.loads(inspection.stdout)['route'] == 'directPanel', inspection.stdout
+        report = json.loads(inspection.stdout)
+        assert report['route'] == 'directPanel', inspection.stdout
+        assert [entry['minimumWidth'] for entry in report['package']['entrypoints']] == [310, 294.5], report
         result = subprocess.run([app, '--open-ccx-panel', multi, source, output], capture_output=True, text=True, timeout=30)
         assert result.returncode == 0 and output.is_file(), result.stderr
         subprocess.run([check, output, '1', '1'], check=True)
         output.unlink()
         print(f'The two-panel CCX switched both ways with {kind} roots and applied exact RGBA from its flyout menu.')
 
+    with zipfile.ZipFile(multi, 'w', zipfile.ZIP_DEFLATED) as package:
+        package.writestr('manifest.json', json.dumps(multi_manifest))
+        package.writestr('index.html', '''
+            <!doctype html><script src="main.js" defer></script>
+            <style>.mount { position: absolute; inset: 0; } #long-controls { height: 1000px; }</style>
+            <body><div class="mount" id="primary"><div id="long-controls">Main controls</div></div>
+            <div class="mount" id="presets">Preset controls</div></body>
+        ''')
+        package.writestr('main.js', stack_script)
+    result = subprocess.run([app, '--open-ccx-panel', multi, source, output], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0 and output.is_file(), result.stderr
+    subprocess.run([check, output, '1', '1'], check=True)
+    output.unlink()
+    print('The two-panel CCX isolated absolute mounts, stacked the companion, and scrolled the primary independently.')
 
     write_input(source, 6001, 4000)
     result = subprocess.run([app, '--open-ccx-panel', archive, source, output], capture_output=True, text=True, timeout=30)

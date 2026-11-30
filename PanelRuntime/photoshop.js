@@ -131,6 +131,7 @@
         name: job.documentName || 'Active document',
         bitsPerChannel: constants.BitsPerChannelType.EIGHT,
         mode: constants.DocumentMode.RGB,
+        colorProfileName: colorProfile,
         get layers() { return roots.map(layerHandle); },
         get activeLayers() { return selection.map(layerHandle); },
         set activeLayers(layers) { selection = layers.map(layer => layer.id).filter(id => records.has(id)); },
@@ -411,11 +412,14 @@
             const saved = snapshot();
             const name = String(options.commandName || 'PluginCraft');
             const preview = /(?:^|\bcanvas )preview$/i.test(name);
-            transaction = { preview, wrote: false, suspended: null };
+            transaction = { preview, wrote: false, suspended: null, unsupportedAction: null };
             const hostControl = Object.freeze({
                 async suspendHistory({ documentID: id, name: title }) {
                     verifyDocument(id);
-                    const suspension = { id: nextHistoryID++, saved: snapshot(), wrote: transaction.wrote };
+                    const suspension = {
+                        id: nextHistoryID++, saved: snapshot(), wrote: transaction.wrote,
+                        unsupportedAction: transaction.unsupportedAction
+                    };
                     transaction.suspended = suspension;
                     transaction.preview ||= /^(?:Filter Archive )?preview$/i.test(title || '');
                     return suspension.id;
@@ -426,12 +430,14 @@
                     if (!commit) {
                         restore(suspension.saved);
                         transaction.wrote = suspension.wrote;
+                        transaction.unsupportedAction = suspension.unsupportedAction;
                     }
                     transaction.suspended = null;
                 }
             });
             try {
                 const result = await fn(Object.freeze({ hostControl, isCancelled: false, reportProgress() {} }), options.descriptor);
+                if (transaction.unsupportedAction) throw new Error(transaction.unsupportedAction.message);
                 if (transaction.suspended) throw new Error('The operation did not finish its history transaction.');
                 if (transaction.wrote) {
                     history = { id: nextHistoryID++, name };
@@ -449,6 +455,11 @@
                 return result;
             } catch (error) {
                 restore(saved);
+                if (transaction.unsupportedAction && job.request) {
+                    await job.request('unsupportedPhotoshopAction', {
+                        name: transaction.unsupportedAction.name
+                    }).catch(() => {});
+                }
                 throw error;
             } finally {
                 transaction = null;
@@ -459,10 +470,97 @@
         }
     });
 
+    const actionPixels = value => ({ _unit: 'pixelsUnit', _value: value });
+    const actionEnum = (_enum, _value) => ({ _enum, _value });
+
+    function activeReference(reference) {
+        return reference._enum === 'ordinal' && reference._value === 'targetEnum' &&
+            reference._id == null && reference._name == null && reference._index == null;
+    }
+
+    function actionGet(descriptor) {
+        const references = descriptor._target;
+        if (!Array.isArray(references) || references.some(ref => !ref || typeof ref !== 'object')) {
+            throw new Error('A Photoshop get action needs a layer or document reference.');
+        }
+        let layerReference, documentReference, property;
+        for (const ref of references) {
+            if (ref._ref === 'layer' && !layerReference) layerReference = ref;
+            else if (ref._ref === 'document' && !documentReference) documentReference = ref;
+            else if ((ref._ref == null || ref._ref === 'property') && property == null && typeof ref._property === 'string') {
+                property = ref._property;
+            } else throw new Error('The Photoshop get target is unavailable in this panel.');
+        }
+        if (documentReference && !(activeReference(documentReference) ||
+            (documentReference._id === documentID && documentReference._enum == null &&
+                documentReference._value == null && documentReference._name == null && documentReference._index == null))) {
+            throw new Error('The requested Photoshop document is unavailable in this panel.');
+        }
+
+        let result;
+        if (layerReference) {
+            const id = activeReference(layerReference) ? selection[0] : layerReference._id;
+            if (!Number.isInteger(id) || (layerReference._id != null &&
+                (layerReference._enum != null || layerReference._value != null || layerReference._name != null || layerReference._index != null))) {
+                throw new Error('The requested Photoshop layer reference is unavailable in this panel.');
+            }
+            const layer = state(id);
+            const bounds = Object.fromEntries(Object.entries(layer.bounds).map(([key, value]) => [key, actionPixels(value)]));
+            const group = layer.kind === 'group';
+            result = {
+                layerID: id, name: layer.name, visible: layer.visible, background: false,
+                layerKind: group ? 7 : layer.kind === 'solidColor' ? 11 : 1,
+                layerSection: actionEnum('layerSectionType', group ? 'layerSectionStart' : 'layerSectionContent'),
+                bounds, boundsNoEffects: bounds, boundsNoMask: { ...layer.bounds },
+                hasUserMask: Boolean(layer.mask)
+            };
+            if (property === 'json') {
+                return { json: JSON.stringify({ id: documentID, name: document.name,
+                    layers: [{ id, name: layer.name, type: group ? 'layerSection' : 'layer',
+                        visible: layer.visible, bounds: { ...layer.bounds } }] }) };
+            }
+        } else if (documentReference) {
+            result = {
+                documentID, name: document.name, title: document.name,
+                width: actionPixels(width), height: actionPixels(height),
+                resolution: { _unit: 'densityUnit', _value: document.resolution },
+                depth: document.bitsPerChannel, mode: actionEnum('documentMode', document.mode),
+                profile: document.colorProfileName,
+                center: { _obj: 'paint', horizontal: actionPixels(width / 2), vertical: actionPixels(height / 2) },
+                zoom: Number.isFinite(job.zoom) && job.zoom > 0 ? job.zoom : 1,
+                targetLayersIDs: selection.map(_id => ({ _ref: 'layer', _id })),
+                numberOfLayers: records.size
+            };
+        } else {
+            throw new Error('A Photoshop get action needs a layer or document reference.');
+        }
+        if (property == null) return result;
+        if (Object.hasOwn(result, property)) return { [property]: result[property] };
+        throw new Error('The requested Photoshop property is unavailable in this panel.');
+    }
+
     async function playDescriptor(descriptor) {
+        if (descriptor._obj === 'get') return actionGet(descriptor);
         const target = descriptor._target?.find(item => item._ref === 'layer');
-        if (descriptor._obj === 'get' && target?._id != null) {
-            return { boundsNoMask: { ...state(target._id).bounds } };
+        const to = descriptor.to;
+        if (descriptor._obj === 'set' && descriptor._target?.length === 1 &&
+            descriptor._target[0]._ref === 'channel' && descriptor._target[0]._property === 'selection' &&
+            to?._enum === 'ordinal' && to._value === 'none') {
+            requireModal();
+            pixelSelection = null;
+            return {};
+        }
+        const from = descriptor.from;
+        const using = descriptor.using;
+        if (descriptor._obj === 'make' && descriptor._target?.length === 1 &&
+            descriptor._target[0]._ref === 'layerSection' && from?._ref === 'layer' &&
+            activeReference(from) && using?._obj === 'layerSection' && typeof using.name === 'string') {
+            requireModal();
+            if (selection.length !== 1 || state(selection[0]).parent != null) {
+                throw new Error('This group action needs one selected top-level layer.');
+            }
+            const group = await document.createLayerGroup({ name: using.name, fromLayers: [layerHandle(selection[0])] });
+            return { layerID: group.id };
         }
         if (descriptor._obj === 'select' && target?._id != null) {
             state(target._id);
@@ -485,15 +583,24 @@
                 return { _obj: 'error', message: error.message };
             }
         }
-        return { _obj: 'error', message: 'The Photoshop action is unavailable in this panel host.' };
+        const name = typeof descriptor._obj === 'string' && /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(descriptor._obj)
+            ? descriptor._obj : null;
+        const message = name ? `The Photoshop action ${name} is unavailable in this panel host.`
+            : 'The Photoshop action is unavailable in this panel host.';
+        if (transaction && !transaction.unsupportedAction) transaction.unsupportedAction = { name, message };
+        return { _obj: 'error', message, unsupported: true };
     }
 
     const action = Object.freeze({
         async addNotificationListener() {},
         async removeNotificationListener() {},
-        async batchPlay(descriptors) {
+        async batchPlay(descriptors, options = {}) {
             const results = [];
-            for (const descriptor of descriptors) results.push(await playDescriptor(descriptor));
+            for (const descriptor of descriptors) {
+                try { results.push(await playDescriptor(descriptor)); }
+                catch (error) { results.push({ _obj: 'error', message: error.message }); }
+                if (results.at(-1)._obj === 'error' && options.continueOnError !== true) break;
+            }
             return results;
         },
     });

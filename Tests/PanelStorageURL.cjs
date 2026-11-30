@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const {webcrypto} = require('node:crypto');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
@@ -10,7 +11,7 @@ async function main() {
     const kinds = new Map([['settings', 'folder'], ['settings/preset.txt', 'file']]);
     const context = {
         navigator: {language: 'en'},
-        TextEncoder, TextDecoder,
+        TextEncoder, TextDecoder, crypto: webcrypto,
         pluginCraftJob: {
             panels: [{id: 'test'}],
             assets: ['assets/name #%.txt', 'assets/%2e.txt'],
@@ -48,6 +49,14 @@ async function main() {
     assert.equal((await get(file.url)).isFile, true);
     assert.equal(await (await get(file.url)).read(), 'asset');
     assert.equal((await get('plugin:/assets/%252e.txt')).name, '%2e.txt');
+    const fileToken = storage.createSessionToken(file);
+    assert.match(fileToken, /^[0-9a-f]{48}$/);
+    assert.equal(storage.createSessionToken(file), fileToken);
+    assert.equal(storage.getEntryForSessionToken(fileToken), file);
+    assert.equal(storage.getEntryForSessionToken(storage.createSessionToken(assets)), assets);
+    assert.throws(() => storage.getEntryForSessionToken(file.nativePath), /Invalid plugin session token/);
+    assert.throws(() => storage.getEntryForSessionToken('00'.repeat(24)), /Invalid plugin session token/);
+    assert.throws(() => storage.createSessionToken({...file}), /requires an entry/);
     assert.deepEqual(calls, []);
 
     const folder = await get('plugin-data:/settings');
@@ -55,6 +64,8 @@ async function main() {
     assert.equal(folder.isFolder, true);
     assert.equal(preset.isFile, true);
     assert.equal(preset.url, 'plugin-data:/settings/preset.txt');
+    const dataToken = storage.createSessionToken(preset);
+    assert.equal(storage.getEntryForSessionToken(dataToken), preset);
     assert.deepEqual(calls, [['storageEntry', 'settings'], ['storageEntry', 'settings/preset.txt']]);
     assert.equal(await (await get(preset.url)).read(), 'preset');
     await assert.rejects(get('plugin:/missing'));

@@ -16,6 +16,7 @@ struct CCXPackage: Encodable {
         let id: String
         let type: String
         let label: String
+        let minimumWidth: Double?
     }
 
     let id: String
@@ -160,7 +161,8 @@ struct CCXPackage: Encodable {
         }
         let entrypoints = try manifest.entrypoints.map { value in
             Entrypoint(id: try checkedText(value.id), type: try checkedText(value.type),
-                       label: try checkedText(manifest.localized(value.label.value)))
+                       label: try checkedText(manifest.localized(value.label.value)),
+                       minimumWidth: value.minimumWidth)
         }
         guard !hosts.isEmpty, Set(entrypoints.map(\.id)).count == entrypoints.count else {
             throw CCXError("The UXP manifest needs a host and unique entrypoint IDs.")
@@ -271,6 +273,18 @@ private struct Manifest: Decodable {
         let id: String
         let type: String
         let label: LocalizedText
+        let minimumSize: JSONValue?
+
+        var minimumWidth: Double? {
+            guard case .object(let size) = minimumSize else { return nil }
+            let width: Double
+            switch size["width"] {
+            case .integer(let value): width = Double(value)
+            case .number(let value): width = value
+            default: return nil
+            }
+            return (1...1200).contains(width) ? width : nil
+        }
     }
 
     let manifestVersion: Version

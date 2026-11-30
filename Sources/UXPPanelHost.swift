@@ -9,6 +9,12 @@ struct UXPPanelHost {
     static let maxPixels = UXPPixels.maxPixelCount
     let panel: CCXPackage.Panel
 
+    struct DocumentInfo: Encodable, Sendable {
+        let name: String
+        let layerName: String
+        let zoom: Double?
+    }
+
     func apply(input: URL, output: URL) throws -> Bool {
         let image = try UXPPixels(input: input)
         let result = PanelResult()
@@ -21,13 +27,13 @@ struct UXPPanelHost {
         return true
     }
 
-    func openEmbedded(input: URL, output: URL, resolution: Double?, regionDescription: String? = nil, editorWindowNumber: Int,
+    func openEmbedded(input: URL, output: URL, resolution: Double?, document: DocumentInfo, regionDescription: String? = nil, editorWindowNumber: Int,
                       apply: @escaping @Sendable () throws -> Void,
                       onClose: @escaping @MainActor (Error?) -> Void) throws {
         let image = try UXPPixels(input: input)
         let panel = panel
         DispatchQueue.main.async {
-            PanelWindow(panel: panel, image: image, resolution: resolution, regionDescription: regionDescription,
+            PanelWindow(panel: panel, image: image, resolution: resolution, document: document, regionDescription: regionDescription,
                         editorWindowNumber: editorWindowNumber, apply: { rgba in
                 defer { try? FileManager.default.removeItem(at: output) }
                 try image.save(rgba: rgba, output: output)
@@ -75,6 +81,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private let width: Int
     private let height: Int
     private let dpi: Double
+    private let document: UXPPanelHost.DocumentInfo?
     private let regionDescription: String?
     private let pixels: Data
     private let editorWindowNumber: Int?
@@ -102,7 +109,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private var pendingFinish: Result<Data?, Error>?
     private var finished = false
 
-    init(panel: CCXPackage.Panel, image: UXPPixels, resolution: Double? = nil, regionDescription: String? = nil, editorWindowNumber: Int? = nil,
+    init(panel: CCXPackage.Panel, image: UXPPixels, resolution: Double? = nil, document: UXPPanelHost.DocumentInfo? = nil,
+         regionDescription: String? = nil, editorWindowNumber: Int? = nil,
          apply: (@Sendable (Data) throws -> Void)? = nil,
          onFinish: @escaping @MainActor (Result<Data?, Error>) -> Void) {
         self.panel = panel
@@ -110,6 +118,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         self.width = image.width
         self.height = image.height
         self.dpi = resolution ?? image.dpiWidth
+        self.document = document
         self.regionDescription = regionDescription
         self.pixels = image.rgba
         self.editorWindowNumber = editorWindowNumber
@@ -142,6 +151,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             let height: Int
             let dpi: Double
             let layerName: String
+            let documentName: String?
+            let zoom: Double?
             let pluginID: String
             let pluginName: String
             let pluginVersion: String
@@ -154,7 +165,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             let persistentApply: Bool
         }
         let paths = panel.assetPaths
-        let config = Configuration(width: width, height: height, dpi: dpi, layerName: "PhotoCraft layer", pluginID: panel.id,
+        let config = Configuration(width: width, height: height, dpi: dpi, layerName: document?.layerName ?? "PhotoCraft layer",
+                                   documentName: document?.name, zoom: document?.zoom, pluginID: panel.id,
                                    pluginName: panel.name, pluginVersion: panel.version,
                                    manifestVersion: panel.manifestVersion, panels: panel.entrypoints,
                                    assets: paths, modules: localModules(paths), webStorage: (try? readWebStorage()) ?? [],
@@ -546,6 +558,24 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
 
     private func handle(_ operation: String, parameters p: [String: Any]) throws -> Any {
         switch operation {
+        case "stackedPanelLayout":
+            if panel.entrypoints.count > 1, let minimumWidth = panel.entrypoints.compactMap(\.minimumWidth).max() {
+                embeddedView?.setMinimumContentWidth(minimumWidth)
+            }
+            return true
+        case "unsupportedPhotoshopAction":
+            let rawName = p["name"] as? String
+            let name = rawName.flatMap { $0.range(of: #"^[A-Za-z][A-Za-z0-9]{0,63}$"#, options: .regularExpression) != nil ? $0 : nil }
+            guard let webView else { return false }
+            let message = switch name {
+            case "newPlacedLayer": "This operation requires Photoshop Smart Object conversion."
+            case let action?: "PluginCraft does not support the Photoshop action \(action) yet."
+            case nil: "This operation requires a Photoshop action that PluginCraft does not support yet."
+            }
+            webView.callAsyncJavaScript("globalThis.pluginCraftShowActionError(title, message)",
+                arguments: ["title": "\(panel.name) could not finish Apply", "message": message],
+                in: nil, in: .page, completionHandler: nil)
+            return true
         case "panelMenuChanged":
             guard let id = p["panelID"] as? String, id == selectedPanelID, let available = p["hasMenu"] as? Bool else { return false }
             if visibilityInFlight { menuAvailabilityDuringShow = available }

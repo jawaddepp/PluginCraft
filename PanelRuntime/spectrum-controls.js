@@ -6,6 +6,8 @@
         :host { display: inline-block; min-width: 0; max-width: 100%; vertical-align: middle; }
         :host([hidden]) { display: none; }
         input { box-sizing: border-box; margin: 0; }
+        input:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+        input:disabled { opacity: .45; }
     `;
 
     class InputWidget extends HTMLElement {
@@ -60,7 +62,7 @@
                 <style>
                     ${sharedStyle}
                     label { display: inline-flex; align-items: center; gap: .5em; }
-                    input { flex: none; }
+                    input { flex: none; accent-color: #b3b3b3; }
                 </style>
                 <label><input type="checkbox"><slot></slot></label>
             `);
@@ -107,7 +109,30 @@
                     label { display: block; }
                     .header { display: flex; justify-content: space-between; gap: .5em; }
                     [part="label"] { min-width: 0; overflow-wrap: anywhere; }
-                    input { display: block; width: 100%; }
+                    input {
+                        display: block;
+                        width: 100%;
+                        height: 18px;
+                        appearance: none;
+                        background: transparent;
+                        color: inherit;
+                        cursor: pointer;
+                    }
+                    input::-webkit-slider-runnable-track {
+                        height: 2px;
+                        background: color-mix(in srgb, currentColor 24%, transparent);
+                        border-radius: 1px;
+                    }
+                    input::-webkit-slider-thumb {
+                        -webkit-appearance: none;
+                        width: 14px;
+                        height: 14px;
+                        margin-top: -6px;
+                        border: 2px solid currentColor;
+                        border-radius: 50%;
+                        background: Canvas;
+                    }
+                    input:disabled { cursor: default; }
                     [part="value"] { white-space: nowrap; font-variant-numeric: tabular-nums; }
                 </style>
                 <label>
