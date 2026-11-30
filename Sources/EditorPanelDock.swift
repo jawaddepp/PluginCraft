@@ -4,6 +4,7 @@ import WebKit
 @MainActor
 final class EditorPanelDock: NSVisualEffectView {
     private static let collapsedWidth: CGFloat = 48
+    private static let minimumPanelWidth: CGFloat = 180
     private static let minimumWideWidth: CGFloat = 744
     private let requestedWidth: URL
     private let allocatedRect: URL
@@ -21,13 +22,15 @@ final class EditorPanelDock: NSVisualEffectView {
     private var dragWidth: CGFloat = 360
     private var collapsed = false
     private var usesWideLayout = false
+    private var panelLimit: CGFloat = 1200
     private var onFirstLayout: (() -> Void)?
     private var panelVisible = false
 
     private var expandedWidth: CGFloat { usesWideLayout ? wideWidth : compactWidth }
+    private var wideLayoutFits: Bool { panelLimit >= Self.minimumWideWidth }
     private var widthButtonLabel: String { usesWideLayout ? "Use compact panel layout" : "Use wide panel layout" }
 
-    init(webView: WKWebView, title: String, onFirstLayout: @escaping () -> Void,
+    init(webView: WKWebView, title: String, regionDescription: String? = nil, onFirstLayout: @escaping () -> Void,
          onVisibilityChange: @escaping (Bool) -> Void, onClose: @escaping () -> Void) throws {
         let env = ProcessInfo.processInfo.environment
         guard let width = env["PLUGINCRAFT_HOST_DOCK_FILE"], let rect = env["PLUGINCRAFT_HOST_DOCK_RECT_FILE"] else {
@@ -39,13 +42,15 @@ final class EditorPanelDock: NSVisualEffectView {
         self.onClose = onClose
         self.onFirstLayout = onFirstLayout
         self.onVisibilityChange = onVisibilityChange
-        heading = NSTextField(labelWithString: title)
+        heading = NSTextField(labelWithString: regionDescription == nil ? title : "\(title) — Layer region")
         super.init(frame: .zero)
         material = .sidebar
         blendingMode = .withinWindow
         setAccessibilityLabel("PluginCraft panel")
         heading.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold)
         heading.lineBreakMode = .byTruncatingTail
+        heading.toolTip = regionDescription
+        heading.setAccessibilityHelp(regionDescription)
         heading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         close.target = self
         close.action = #selector(closeDock)
@@ -111,7 +116,7 @@ final class EditorPanelDock: NSVisualEffectView {
         super.layout()
         let barHeight: CGFloat = 34
         let y = max(0, bounds.height - barHeight)
-        let rail = collapsed || bounds.width < 180
+        let rail = collapsed || bounds.width < Self.minimumPanelWidth
         toggle.frame = NSRect(x: rail ? max(0, (bounds.width - 26) / 2) : bounds.width - 60,
                               y: y + 4, width: min(26, bounds.width), height: 26)
         close.frame = NSRect(x: rail ? max(0, (bounds.width - 26) / 2) : bounds.width - 31,
@@ -121,10 +126,18 @@ final class EditorPanelDock: NSVisualEffectView {
         divider.frame = NSRect(x: 0, y: 0, width: 6, height: bounds.height)
         heading.isHidden = rail
         widthButton.isHidden = rail
-        widthButton.toolTip = usesWideLayout && bounds.width < Self.minimumWideWidth
-            ? "Widen the editor window for the wide panel layout. Click to use the compact panel."
-            : widthButtonLabel
-        close.isHidden = collapsed
+        widthButton.isEnabled = wideLayoutFits || usesWideLayout
+        if wideLayoutFits {
+            widthButton.toolTip = widthButtonLabel
+        } else if usesWideLayout {
+            widthButton.toolTip = "Keep the compact layout when the PhotoCraft window gets wider"
+        } else {
+            widthButton.toolTip = "Widen the PhotoCraft window to use the wide panel layout"
+        }
+        widthButton.setAccessibilityHelp(widthButton.toolTip)
+        toggle.isEnabled = panelLimit >= Self.minimumPanelWidth
+        toggle.toolTip = toggle.isEnabled ? collapseButtonLabel : "Widen the PhotoCraft window to show the panel"
+        toggle.setAccessibilityHelp(toggle.toolTip)
         divider.isHidden = rail
         webView.isHidden = rail
         divider.setAccessibilityValue(Int(bounds.width.rounded()))
@@ -139,13 +152,18 @@ final class EditorPanelDock: NSVisualEffectView {
             updatePanelVisibility()
             return
         }
+        let limit = rect.panelLimit ?? 1200
+        if panelLimit != limit {
+            panelLimit = limit
+            needsLayout = true
+        }
         if frame != adjusted {
             frame = adjusted
             needsLayout = true
             window?.invalidateCursorRects(for: divider)
         }
         if isHidden { isHidden = false }
-        if let onFirstLayout, !collapsed, adjusted.width >= 180 {
+        if let onFirstLayout, !collapsed, adjusted.width >= Self.minimumPanelWidth {
             self.onFirstLayout = nil
             layoutSubtreeIfNeeded()
             onFirstLayout()
@@ -154,7 +172,7 @@ final class EditorPanelDock: NSVisualEffectView {
     }
 
     private func updatePanelVisibility() {
-        let visible = !isHidden && !collapsed && bounds.width >= 180
+        let visible = !isHidden && !collapsed && bounds.width >= Self.minimumPanelWidth
         guard visible != panelVisible else { return }
         panelVisible = visible
         onVisibilityChange(visible)
@@ -166,17 +184,24 @@ final class EditorPanelDock: NSVisualEffectView {
     }
 
     private func resize(to candidate: CGFloat) {
-        let range: ClosedRange<CGFloat> = usesWideLayout ? Self.minimumWideWidth...1200 : 300...540
-        let next = min(range.upperBound, max(range.lowerBound, candidate)).rounded()
-        guard next != expandedWidth, (try? request(width: next)) != nil else { return }
-        if usesWideLayout {
+        let wide = usesWideLayout && wideLayoutFits
+        let maximum = min(panelLimit, wide ? 1200 : 540)
+        let minimum = min(maximum, wide ? Self.minimumWideWidth : 300)
+        let next = min(maximum, max(minimum, candidate)).rounded()
+        guard next != expandedWidth || wide != usesWideLayout,
+              (try? request(width: next)) != nil else { return }
+        if wide {
             wideWidth = next
         } else {
             compactWidth = next
+            usesWideLayout = false
+            configureWidthButton()
+            needsLayout = true
         }
     }
 
     @objc private func toggleCollapsed() {
+        guard panelLimit >= Self.minimumPanelWidth else { return }
         let next = !collapsed
         guard (try? request(width: next ? Self.collapsedWidth : expandedWidth)) != nil else { return }
         collapsed = next
@@ -185,15 +210,16 @@ final class EditorPanelDock: NSVisualEffectView {
         updatePanelVisibility()
     }
 
+    private var collapseButtonLabel: String { collapsed ? "Expand PluginCraft panel" : "Collapse PluginCraft panel" }
+
     private func configureToggle() {
-        let label = collapsed ? "Expand PluginCraft panel" : "Collapse PluginCraft panel"
         toggle.image = NSImage(systemSymbolName: collapsed ? "chevron.left" : "chevron.right", accessibilityDescription: nil)
-        toggle.toolTip = label
-        toggle.setAccessibilityLabel(label)
+        toggle.setAccessibilityLabel(collapseButtonLabel)
     }
 
     @objc private func toggleWideLayout() {
         let next = !usesWideLayout
+        guard !next || wideLayoutFits else { return }
         guard (try? request(width: next ? wideWidth : compactWidth)) != nil else { return }
         usesWideLayout = next
         configureWidthButton()
@@ -213,14 +239,18 @@ final class EditorPanelDock: NSVisualEffectView {
 private struct DockGeometry {
     let rect: CGRect
     let viewport: CGSize
+    let panelLimit: CGFloat?
 
     init?(_ value: String) {
-        let points = value.split(whereSeparator: \.isWhitespace).compactMap { Double($0) }
-        guard points.count == 6, points.allSatisfy(\.isFinite), points[0] >= 0, points[1] >= 0,
+        let fields = value.split(whereSeparator: \.isWhitespace)
+        let points = fields.compactMap { Double($0) }
+        guard [6, 7].contains(fields.count), points.count == fields.count,
+              points.allSatisfy(\.isFinite), points[0] >= 0, points[1] >= 0,
               points[2] > 0, points[3] > 0, points[4] > 0, points[5] > 0,
               points[0] + points[2] <= points[4] + 1, points[1] + points[3] <= points[5] + 1 else { return nil }
         rect = CGRect(x: points[0], y: points[1], width: points[2], height: points[3])
         viewport = CGSize(width: points[4], height: points[5])
+        panelLimit = points.count == 7 ? max(0, min(1200, CGFloat(points[6]))) : nil
     }
 
     func frame(in bounds: CGRect, flipped: Bool) -> CGRect? {

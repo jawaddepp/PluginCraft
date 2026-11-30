@@ -21,13 +21,14 @@ struct UXPPanelHost {
         return true
     }
 
-    func openEmbedded(input: URL, output: URL, resolution: Double?, editorWindowNumber: Int,
+    func openEmbedded(input: URL, output: URL, resolution: Double?, regionDescription: String? = nil, editorWindowNumber: Int,
                       apply: @escaping @Sendable () throws -> Void,
                       onClose: @escaping @MainActor (Error?) -> Void) throws {
         let image = try UXPPixels(input: input)
         let panel = panel
         DispatchQueue.main.async {
-            PanelWindow(panel: panel, image: image, resolution: resolution, editorWindowNumber: editorWindowNumber, apply: { rgba in
+            PanelWindow(panel: panel, image: image, resolution: resolution, regionDescription: regionDescription,
+                        editorWindowNumber: editorWindowNumber, apply: { rgba in
                 defer { try? FileManager.default.removeItem(at: output) }
                 try image.save(rgba: rgba, output: output)
                 try apply()
@@ -72,6 +73,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private let width: Int
     private let height: Int
     private let dpi: Double
+    private let regionDescription: String?
     private let pixels: Data
     private let editorWindowNumber: Int?
     private let apply: (@Sendable (Data) throws -> Void)?
@@ -91,13 +93,14 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private var pendingFinish: Result<Data?, Error>?
     private var finished = false
 
-    init(panel: CCXPackage.Panel, image: UXPPixels, resolution: Double? = nil, editorWindowNumber: Int? = nil,
+    init(panel: CCXPackage.Panel, image: UXPPixels, resolution: Double? = nil, regionDescription: String? = nil, editorWindowNumber: Int? = nil,
          apply: (@Sendable (Data) throws -> Void)? = nil,
          onFinish: @escaping @MainActor (Result<Data?, Error>) -> Void) {
         self.panel = panel
         self.width = image.width
         self.height = image.height
         self.dpi = resolution ?? image.dpiWidth
+        self.regionDescription = regionDescription
         self.pixels = image.rgba
         self.editorWindowNumber = editorWindowNumber
         self.apply = apply
@@ -176,7 +179,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     }
 
     private func embed(_ webView: WKWebView, url: URL, in content: NSView, editor: NSWindow) throws {
-        let dock = try EditorPanelDock(webView: webView, title: panel.name, onFirstLayout: { [weak editor, weak webView] in
+        let dock = try EditorPanelDock(webView: webView, title: panel.name, regionDescription: regionDescription,
+                                       onFirstLayout: { [weak editor, weak webView] in
             NSApp.activate(ignoringOtherApps: true)
             editor?.makeKeyAndOrderFront(nil)
             webView?.load(URLRequest(url: url))

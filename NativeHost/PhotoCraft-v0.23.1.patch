@@ -221,6 +221,28 @@ index 5137fa8..d004c7f 100644
 +
 @@ -103,0 +114 @@ impl DocState {
 +            open_stamp: NEXT_OPEN_STAMP.fetch_add(1, Ordering::Relaxed),
+diff --git a/crates/engine/src/inspect.rs b/crates/engine/src/inspect.rs
+index 722e8b5..cb20196 100644
+--- a/crates/engine/src/inspect.rs
++++ b/crates/engine/src/inspect.rs
+@@ -134,0 +135,5 @@ fn layer_sel(
++    // content_bounds measures deviations from the default pixel. A consumer may safely
++    // omit the area outside those bounds only when it is transparent.
++    if let LayerContent::Raster(surface) = &l.content {
++        v["transparentOutsideBounds"] = json!(surface.format().alpha && surface.default_pixel().last() == Some(&0.0));
++    }
+@@ -232,0 +238,11 @@ mod tests {
++    #[test]
++    fn inspected_bounds_only_enclose_all_pixels_for_a_transparent_default() {
++        for alpha in [0.0, 0.5, 1.0] {
++            let mut surface = photocraft_raster::Surface::with_default(PixelFormat::RGBA8, &[0.0, 0.0, 0.0, alpha]);
++            surface.write_pixel(17, 23, &[1.0, 0.0, 0.0, 1.0]);
++            let row = layer(&Layer::new("Layer", LayerContent::Raster(surface)));
++            assert_eq!(row["bounds"], json!([17, 23, 1, 1]));
++            assert_eq!(row["transparentOutsideBounds"], alpha == 0.0);
++        }
++    }
++
 diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
 index a8cf267..3543c8a 100644
 --- a/crates/ui-egui/src/app.rs
@@ -237,10 +259,10 @@ index 1b51f3a..a2bb3eb 100644
 +        super::plugincraft_dock::show(self, ui, (chrome || tabbed_in) && !home, toolbar_shown, docking);
 diff --git a/crates/ui-egui/src/app/plugincraft_dock.rs b/crates/ui-egui/src/app/plugincraft_dock.rs
 new file mode 100644
-index 0000000..a665b39
+index 0000000..35bd2df
 --- /dev/null
 +++ b/crates/ui-egui/src/app/plugincraft_dock.rs
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,192 @@
 +use std::fs;
 +use std::path::{Path, PathBuf};
 +use std::sync::atomic::{AtomicU32, Ordering};
@@ -248,6 +270,16 @@ index 0000000..a665b39
 +use std::time::Duration;
 +
 +use super::PhotocraftApp;
++
++const MIN_CANVAS_WIDTH: f32 = 420.0;
++const CANVAS_SHARE: f32 = 0.40;
++const MIN_PANEL_WIDTH: f32 = 180.0;
++const MIN_RAIL_WIDTH: f32 = 24.0;
++const RAIL_WIDTH: f32 = 48.0;
++const COMPACT_WIDTH: f32 = 360.0;
++const MAX_COMPACT_WIDTH: f32 = 540.0;
++const MIN_WIDE_WIDTH: f32 = 744.0;
++const MAX_WIDE_WIDTH: f32 = 1200.0;
 +
 +struct Dock {
 +    width: Arc<AtomicU32>,
@@ -265,16 +297,15 @@ index 0000000..a665b39
 +        // even if the editor is occluded, so AppKit receives the updated rectangle.
 +        std::thread::Builder::new()
 +            .name("plugincraft-dock".to_owned())
-+            .spawn(move || loop {
-+                std::thread::sleep(Duration::from_millis(25));
-+                let next = read_width(&width_file);
-+                if next != current {
-+                    current = next;
-+                    watched_width.store(current.to_bits(), Ordering::Relaxed);
-+                    ctx.send_viewport_cmd_to(
-+                        egui::ViewportId::ROOT,
-+                        egui::ViewportCommand::RequestPaintWhileHidden,
-+                    );
++            .spawn(move || {
++                loop {
++                    std::thread::sleep(Duration::from_millis(25));
++                    let next = read_width(&width_file);
++                    if next != current {
++                        current = next;
++                        watched_width.store(current.to_bits(), Ordering::Relaxed);
++                        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::RequestPaintWhileHidden);
++                    }
 +                }
 +            })
 +            .ok()?;
@@ -283,15 +314,35 @@ index 0000000..a665b39
 +}
 +
 +fn read_width(path: &Path) -> f32 {
-+    fs::read_to_string(path)
-+        .ok()
-+        .and_then(|value| value.trim().parse::<f32>().ok())
-+        .filter(|width| width.is_finite() && *width > 0.0)
-+        .unwrap_or(0.0)
++    fs::read_to_string(path).ok().and_then(|value| value.trim().parse::<f32>().ok()).filter(|width| width.is_finite() && *width > 0.0).unwrap_or(0.0)
++}
++
++/// The allocated width in egui points and the maximum width in native window points.
++fn allocation(available_width: f32, editor_chrome: f32, requested: f32, editor_zoom: f32) -> Option<(f32, f32)> {
++    if !editor_zoom.is_finite() || editor_zoom <= 0.0 {
++        return None;
++    }
++    // AppKit requests native window points independently of PhotoCraft's interface zoom.
++    // Evaluate layout thresholds in those points, and then reserve the matching egui space.
++    let viewport_width = available_width * editor_zoom;
++    let canvas = (viewport_width * CANVAS_SHARE).max(MIN_CANVAS_WIDTH);
++    let panel_limit = (viewport_width - editor_chrome * editor_zoom - canvas).floor().min(MAX_WIDE_WIDTH);
++    let width = if panel_limit < MIN_PANEL_WIDTH {
++        requested.min(RAIL_WIDTH)
++    } else if requested >= MIN_WIDE_WIDTH {
++        // A wide request persists while resizing the window. Use the compact layout until the
++        // whole wide layout fits, instead of letting it squeeze the editor at smaller sizes.
++        if panel_limit < MIN_WIDE_WIDTH { COMPACT_WIDTH } else { requested }
++    } else {
++        requested.min(MAX_COMPACT_WIDTH)
++    };
++    let width = width.min(panel_limit);
++    (width >= MIN_RAIL_WIDTH).then_some((width / editor_zoom, panel_limit))
 +}
 +
 +/// Reserves space in the root layout for the corresponding native view. Coordinates published for
 +/// AppKit are relative to the egui viewport, with a top-left origin and dimensions in egui points.
++/// The last value is the maximum panel width in native window points, independent of egui zoom.
 +pub(super) fn show(app: &PhotocraftApp, ui: &mut egui::Ui, visible: bool, toolbar_shown: bool, docking: bool) {
 +    static DOCK: OnceLock<Option<Dock>> = OnceLock::new();
 +    let Some(dock) = DOCK.get_or_init(|| Dock::start(ui.ctx().clone())) else {
@@ -301,19 +352,20 @@ index 0000000..a665b39
 +    let available = ui.available_rect_before_wrap();
 +    let geometry = if visible && requested > 0.0 && available.is_positive() {
 +        let tokens = crate::theme::Tokens::get(ui.ctx());
-+        let mut editor_min = crate::panel_docking::CANVAS_MIN_WIDTH;
++        let mut editor_chrome = 0.0;
 +        if toolbar_shown {
-+            editor_min += crate::panels::toolbar::toolbar_width(tokens.pro, app.ui.panels.toolbar_double);
++            editor_chrome += crate::panels::toolbar::toolbar_width(tokens.pro, app.ui.panels.toolbar_double);
 +        }
 +        if docking {
-+            editor_min += crate::panel_docking::dock_metrics(app).minimum;
++            let metrics = crate::panel_docking::dock_metrics(app);
++            if !metrics.empty {
++                editor_chrome += metrics.width.max(metrics.minimum);
++            }
 +            if app.ui.panels.rail {
-+                editor_min += if tokens.pro { 36.0 } else { 44.0 };
++                editor_chrome += if tokens.pro { 36.0 } else { 44.0 };
 +            }
 +        }
-+        let room = available.width() - editor_min;
-+        let width = if room < 180.0 { requested.min(room).min(48.0) } else { requested.min(room) };
-+        if width >= 24.0 {
++        allocation(available.width(), editor_chrome, requested, ui.ctx().zoom_factor()).map(|(width, panel_limit)| {
 +            let rect = egui::Panel::right("plugincraft-native-dock")
 +                .resizable(false)
 +                .exact_size(width)
@@ -323,17 +375,8 @@ index 0000000..a665b39
 +                .response
 +                .rect;
 +            let viewport = ui.ctx().viewport_rect();
-+            Some([
-+                rect.left() - viewport.left(),
-+                rect.top() - viewport.top(),
-+                rect.width(),
-+                rect.height(),
-+                viewport.width(),
-+                viewport.height(),
-+            ])
-+        } else {
-+            None
-+        }
++            [rect.left() - viewport.left(), rect.top() - viewport.top(), rect.width(), rect.height(), viewport.width(), viewport.height(), panel_limit]
++        })
 +    } else {
 +        None
 +    };
@@ -342,20 +385,74 @@ index 0000000..a665b39
 +    }
 +}
 +
-+fn publish_geometry(ctx: &egui::Context, path: &Path, geometry: Option<[f32; 6]>) {
++fn publish_geometry(ctx: &egui::Context, path: &Path, geometry: Option<[f32; 7]>) {
 +    let id = egui::Id::unique("plugincraft-native-dock-geometry");
-+    if ctx.data(|data| data.get_temp::<Option<[f32; 6]>>(id)) == Some(geometry) {
++    if ctx.data(|data| data.get_temp::<Option<[f32; 7]>>(id)) == Some(geometry) {
 +        return;
 +    }
-+    let published = if let Some([x, y, width, height, viewport_width, viewport_height]) = geometry {
++    let published = if let Some([x, y, width, height, viewport_width, viewport_height, panel_limit]) = geometry {
 +        let mut pending = path.as_os_str().to_owned();
 +        pending.push(".tmp");
-+        fs::write(&pending, format!("{x} {y} {width} {height} {viewport_width} {viewport_height}\n")).and_then(|()| fs::rename(pending, path))
++        fs::write(&pending, format!("{x} {y} {width} {height} {viewport_width} {viewport_height} {panel_limit}\n")).and_then(|()| fs::rename(pending, path))
 +    } else {
 +        fs::remove_file(path).or_else(|err| if err.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(err) })
 +    };
 +    if published.is_ok() {
 +        ctx.data_mut(|data| data.insert_temp(id, geometry));
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // Measure the canvas after the standard Pro toolbar, panel column and icon rail.
++    const PRO_CHROME: f32 = 40.0 + 290.0 + 36.0;
++
++    fn pro_allocation(viewport: f32, requested: f32) -> Option<(f32, f32)> {
++        allocation(viewport, PRO_CHROME, requested, 1.0)
++    }
++
++    #[test]
++    fn laptop_keeps_its_canvas_with_either_dock_preference() {
++        for (viewport, compact, compact_limit) in [(1024.0, 238.0, 238.0), (1280.0, 360.0, 402.0), (1440.0, 360.0, 498.0)] {
++            assert_eq!(pro_allocation(viewport, COMPACT_WIDTH), Some((compact, compact_limit)));
++            assert_eq!(pro_allocation(viewport, 960.0), Some((compact, compact_limit)));
++            assert!(viewport - PRO_CHROME - compact >= (viewport * CANVAS_SHARE).max(MIN_CANVAS_WIDTH));
++        }
++    }
++
++    #[test]
++    fn widening_the_window_restores_wide_layout_and_drag_capacity() {
++        let requested = 960.0;
++        let desktop = pro_allocation(1920.0, requested);
++        assert_eq!(desktop, Some((786.0, 786.0)));
++        assert_eq!(pro_allocation(1280.0, requested), Some((360.0, 402.0)));
++        assert_eq!(pro_allocation(1920.0, requested), desktop);
++        assert_eq!(allocation(1920.0, 50.0 + 300.0 + 44.0, requested, 1.0), Some((758.0, 758.0)));
++        assert_eq!(pro_allocation(2560.0, requested), Some((960.0, 1170.0)));
++        assert_eq!(pro_allocation(3000.0, 1300.0), Some((1200.0, 1200.0)));
++    }
++
++    #[test]
++    fn collapse_keeps_the_capacity_and_too_little_room_hides_the_dock() {
++        assert_eq!(pro_allocation(1280.0, RAIL_WIDTH), Some((48.0, 402.0)));
++        assert_eq!(pro_allocation(900.0, COMPACT_WIDTH), Some((48.0, 114.0)));
++        assert_eq!(pro_allocation(816.0, COMPACT_WIDTH), Some((30.0, 30.0)));
++        assert_eq!(pro_allocation(800.0, COMPACT_WIDTH), None);
++        assert_eq!(pro_allocation(1280.0, 0.0), None);
++    }
++
++    #[test]
++    fn interface_zoom_scales_the_editor_chrome_without_enlarging_the_plugin() {
++        let zoom = 1.83;
++        for (viewport, requested, width, limit) in [(1280.0, 360.0, 48.0, 98.0), (1728.0, 360.0, 360.0, 367.0), (2560.0, 960.0, 866.0, 866.0)] {
++            let (actual, capacity) = allocation(viewport / zoom, PRO_CHROME, requested, zoom).unwrap();
++            assert!((actual * zoom - width).abs() < 0.001, "{viewport}: native panel width differs");
++            assert_eq!(capacity, limit);
++            assert!(viewport - PRO_CHROME * zoom - actual * zoom >= (viewport * CANVAS_SHARE).max(MIN_CANVAS_WIDTH));
++        }
++        assert_eq!(allocation(1280.0, PRO_CHROME, 360.0, 0.0), None);
 +    }
 +}
 diff --git a/crates/ui-egui/src/control.rs b/crates/ui-egui/src/control.rs
@@ -473,10 +570,10 @@ index 5d73b00..a370e76 100644
 +            .collect()
 diff --git a/crates/ui-egui/src/control/plugincraft.rs b/crates/ui-egui/src/control/plugincraft.rs
 new file mode 100644
-index 0000000..c43a268
+index 0000000..7c20a55
 --- /dev/null
 +++ b/crates/ui-egui/src/control/plugincraft.rs
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,295 @@
 +//! Atomic compare-and-edit handoff for the embedded PluginCraft host.
 +
 +use super::inspect::plugincraft_content_stamps;
@@ -708,6 +805,7 @@ index 0000000..c43a268
 +            }
 +            "layer.duplicate" if params.get("document").and_then(Value::as_str) == Some("new") => self.covers_active(app),
 +            "image.duplicate"
++            | "image.crop"
 +            | "image.imageSize"
 +            | "image.mode.bits8"
 +            | "image.mode.bits16"

@@ -33,10 +33,14 @@ struct PhotoCraftBridge {
         if let approvedReduction, !approvedReduction.matches(original, layer: sourceLayerID) {
             throw BridgeFailure("The active document changed while choosing the filter resolution. Open the filter again.")
         }
-        let width = original.size[0]
-        let height = original.size[1]
-        guard width > 0, height > 0 else { throw BridgeFailure("PhotoCraft did not report valid canvas dimensions.") }
+        guard original.size.allSatisfy({ $0 > 0 }) else { throw BridgeFailure("PhotoCraft did not report valid canvas dimensions.") }
         if let maxPixels, maxPixels < 1 { throw BridgeFailure("The filter's pixel limit is invalid.") }
+        let region = format.supportsLayers ? maxPixels.flatMap {
+            FilterRegion(snapshot: initial, layer: sourceLayerID, canvas: original.size, limit: $0)
+        } : nil
+        let nativeSize = region?.size ?? original.size
+        let width = nativeSize[0]
+        let height = nativeSize[1]
         let processingSize: [Int]
         if let maxPixels, height > maxPixels / width {
             let scale = sqrt(Double(maxPixels) / Double(width) / Double(height))
@@ -44,10 +48,11 @@ struct PhotoCraftBridge {
             let scaledHeight = max(1, min(maxPixels / scaledWidth, Int(Double(height) * scale)))
             processingSize = [scaledWidth, scaledHeight]
             guard approvedReduction?.processing == processingSize else {
-                throw ReducedFilterResolution(source: original, layer: sourceLayerID, processing: processingSize)
+                throw ReducedFilterResolution(source: original, layer: sourceLayerID, processing: processingSize,
+                                              regionSize: region?.size, limit: maxPixels)
             }
         } else {
-            processingSize = original.size
+            processingSize = nativeSize
         }
 
         let transaction = UUID().uuidString
@@ -55,16 +60,16 @@ struct PhotoCraftBridge {
         try FileManager.default.createDirectory(
             at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
         )
-        let reducedLabel = processingSize == original.size ? "" : " (reduced resolution)"
-        let exactSource = format.mode == "Rgb" && format.depth == 8 && processingSize == original.size
+        let reducedLabel = processingSize == nativeSize ? "" : " (reduced resolution)"
+        let exactSource = format.mode == "Rgb" && format.depth == 8 && processingSize == nativeSize
         let session = LayerSession(bridge: self, folder: folder, original: original, layerID: sourceLayerID,
-                                   processingSize: processingSize, format: format, exactSource: exactSource,
+                                   processingSize: processingSize, region: region, format: format, exactSource: exactSource,
                                    resolution: (initial.document["resolution"] as? Double).flatMap { $0.isFinite && $0 > 0 ? $0 : nil },
                                    resultName: "\(name) — \(filterName)\(reducedLabel)")
 
-        try exportLayer(sourceLayerID, from: original, format: format, size: processingSize, to: session.input, using: control)
+        try exportLayer(sourceLayerID, from: original, format: format, size: processingSize, region: region, to: session.input, using: control)
         _ = try verifiedTarget(original, layerID: sourceLayerID, input: session.input,
-                               exactSource: exactSource, using: control)
+                               exactSource: exactSource, region: region, using: control)
         return session
     }
 
@@ -76,6 +81,10 @@ struct PhotoCraftBridge {
         private let folder: URL
         private let layerID: UInt64?
         private let processingSize: [Int]
+        private let region: FilterRegion?
+        var regionDescription: String? {
+            region.map { "Effects are limited to \($0.size[0]) × \($0.size[1]) px at X \($0.x), Y \($0.y)." }
+        }
         private let format: FilterDocumentFormat
         private let exactSource: Bool
         private let resultName: String
@@ -85,12 +94,13 @@ struct PhotoCraftBridge {
         private var lastResult: UInt64?
 
         fileprivate init(bridge: PhotoCraftBridge, folder: URL, original: PhotoCraftTab, layerID: UInt64?,
-                         processingSize: [Int], format: FilterDocumentFormat, exactSource: Bool, resolution: Double?, resultName: String) {
+                         processingSize: [Int], region: FilterRegion?, format: FilterDocumentFormat, exactSource: Bool, resolution: Double?, resultName: String) {
             self.bridge = bridge
             self.folder = folder
             self.baseline = original
             self.layerID = layerID
             self.processingSize = processingSize
+            self.region = region
             self.format = format
             self.exactSource = exactSource
             self.resolution = resolution
@@ -113,9 +123,9 @@ struct PhotoCraftBridge {
                                                 allowsLegacyControl: bridge.allowsLegacyControl)
             try control.requireIdleActions()
             let current = try bridge.verifiedTarget(baseline, layerID: layerID, lastResult: lastResult,
-                                                    input: input, exactSource: exactSource, using: control)
+                                                    input: input, exactSource: exactSource, region: region, using: control)
             let target = try current.requireActive()
-            guard try current.filterFormat() == format else {
+            guard try current.filterFormat() == format, (current.document["resolution"] as? Double) == resolution else {
                 throw BridgeFailure("The source document format changed. Open the filter again.")
             }
 
@@ -131,7 +141,9 @@ struct PhotoCraftBridge {
                                                               named: colorDraftName, format: format, using: control)
                 colorDraft = draft
                 colorLayer = id
-                colorDraft = try control.editScratch(draft, layer: id, "image.mode.bits16").requireActive()
+                let working = try region.map { try control.cropScratch(draft, layer: id, to: $0) } ?? draft
+                colorDraft = working
+                colorDraft = try control.editScratch(working, layer: id, "image.mode.bits16").requireActive()
             }
 
             let response = try control.guardedCall("app.open", ["path": output.path], documents: [target],
@@ -145,8 +157,9 @@ struct PhotoCraftBridge {
                   let resultLayer = ready.activeLayer, ready.tabs.contains(target) else {
                 throw BridgeFailure("PhotoCraft could not confirm where the filtered layer should go.")
             }
-            let workingResult = if processingSize == target.size { result } else {
-                try control.resizeScratch(result, layer: resultLayer, to: target.size)
+            let nativeSize = region?.size ?? target.size
+            let workingResult = if processingSize == nativeSize { result } else {
+                try control.resizeScratch(result, layer: resultLayer, to: nativeSize)
             }
             scratchResult = workingResult
             if !format.supportsLayers {
@@ -176,6 +189,7 @@ struct PhotoCraftBridge {
             let previous = lastResult.flatMap { id in current.topLevelLayers.contains { $0["id"] as? UInt64 == id } ? id : nil }
             let hideLayers = [layerID, previous].compactMap { $0 }
             let (copiedLayer, after) = try control.copyLayer(outputLayer, from: outputTab, to: target, name: resultName,
+                                                             offset: region?.offset,
                                                              hiding: hideLayers, commitID: UUID())
             guard let edited = after.active, edited.index == target.index,
                   edited.matchesLocation(of: target), edited.openStamp == target.openStamp,
@@ -190,7 +204,7 @@ struct PhotoCraftBridge {
     }
 
     private func verifiedTarget(_ original: PhotoCraftTab, layerID: UInt64?, lastResult: UInt64? = nil,
-                                input: URL, exactSource: Bool,
+                                input: URL, exactSource: Bool, region: FilterRegion?,
                                 using control: PhotoCraftControl) throws -> PhotoCraftSnapshot {
         let selection = try control.activateOriginal(original, layerID: layerID, lastResult: lastResult)
         let current = try selection.requireActive()
@@ -201,9 +215,12 @@ struct PhotoCraftBridge {
 
         // A visibility change on another layer changes the document but may leave the source
         // intact. Compare the pixels the plug-in actually received before accepting a newer edit.
+        if let region, let layerID, !region.matchesSourceBounds(selection, layer: layerID) {
+            throw BridgeFailure("The original layer’s bounds changed while the filter was open. Open the filter again.")
+        }
         let fresh = input.deletingLastPathComponent().appendingPathComponent("current-source.png")
         try exportLayer(layerID, from: current, selected: selection.activeLayer, format: selection.filterFormat(),
-                        size: original.size, to: fresh, using: control)
+                        size: region?.size ?? original.size, region: region, to: fresh, using: control)
         let confirmed = try control.activateOriginal(current, layerID: layerID, lastResult: lastResult)
         guard try confirmed.requireActive().identifiesOriginalVersion(as: current) else {
             throw BridgeFailure("The document changed while PhotoCraft checked the original layer. Run the filter again.")
@@ -215,7 +232,7 @@ struct PhotoCraftBridge {
     }
 
     private func exportLayer(_ layerID: UInt64?, from original: PhotoCraftTab, selected: UInt64? = nil,
-                             format: FilterDocumentFormat, size: [Int], to file: URL,
+                             format: FilterDocumentFormat, size: [Int], region: FilterRegion?, to file: URL,
                              using control: PhotoCraftControl) throws {
         // Duplicating to New captures just this layer and keeps the original document's history.
         let draftName = "PluginCraft Input \(UUID().uuidString)"
@@ -229,6 +246,10 @@ struct PhotoCraftBridge {
         if duplicatedSource?["visible"] as? Bool == false, let duplicatedLayer {
             working = try control.editScratch(working, layer: duplicatedLayer, "layer.setProps",
                                               ["layer": duplicatedLayer, "visible": true]).requireActive()
+            disposableDraft = working
+        }
+        if let region {
+            working = try control.cropScratch(working, layer: duplicatedLayer, to: region)
             disposableDraft = working
         }
         if working.size != size {
@@ -288,17 +309,69 @@ struct PhotoCraftBridge {
     }
 }
 
+/// Coordinates are in document pixels and may extend outside the visible canvas.
+private struct FilterRegion {
+    let x: Int
+    let y: Int
+    let size: [Int]
+    let sourceBounds: [Int]
+    var offset: [Int] { [x, y] }
+
+    init?(snapshot: PhotoCraftSnapshot, layer: UInt64?, canvas: [Int], limit: Int) {
+        guard canvas[1] > limit / canvas[0], snapshot.supportsGuards, let layer,
+              let bounds = Self.bounds(in: snapshot, layer: layer) else { return nil }
+        let left = bounds[0], top = bounds[1], right = left + bounds[2], bottom = top + bounds[3]
+        // Leave up to 128 native pixels for glows and other effects. Shrink the padding
+        // before shrinking the source, and retain source pixels that overhang the canvas.
+        func padded(_ margin: Int) -> (Int, Int, Int, Int) {
+            let x = left - min(margin, max(0, left))
+            let y = top - min(margin, max(0, top))
+            let w = right + min(margin, max(0, canvas[0] - right)) - x
+            let h = bottom + min(margin, max(0, canvas[1] - bottom)) - y
+            return (x, y, w, h)
+        }
+        var low = 0, high = 128
+        while low < high {
+            let mid = (low + high + 1) / 2
+            let (_, _, w, h) = padded(mid)
+            if h <= limit / w { low = mid } else { high = mid - 1 }
+        }
+        let (x, y, w, h) = padded(low)
+        guard x != 0 || y != 0 || [w, h] != canvas else { return nil }
+        self.x = x
+        self.y = y
+        size = [w, h]
+        sourceBounds = bounds
+    }
+
+    private static func bounds(in snapshot: PhotoCraftSnapshot, layer: UInt64) -> [Int]? {
+        guard let row = snapshot.topLevelLayers.first(where: { $0["id"] as? UInt64 == layer }),
+              row["transparentOutsideBounds"] as? Bool == true,
+              let bounds = row["bounds"] as? [Int], bounds.count == 4,
+              bounds[2] > 0, bounds[3] > 0 else { return nil }
+        return bounds
+    }
+
+    func matchesSourceBounds(_ snapshot: PhotoCraftSnapshot, layer: UInt64) -> Bool {
+        Self.bounds(in: snapshot, layer: layer) == sourceBounds
+    }
+}
+
 struct ReducedFilterResolution: LocalizedError {
     fileprivate let source: PhotoCraftTab
     fileprivate let layer: UInt64?
     let processing: [Int]
+    fileprivate let regionSize: [Int]?
+    fileprivate let limit: Int
 
     var errorDescription: String? {
-        "This \(source.size[0]) × \(source.size[1]) canvas exceeds the full-resolution filter limit."
+        let size = regionSize ?? source.size
+        let area = regionSize == nil ? "canvas" : "selected layer area"
+        return "The \(size[0]) × \(size[1]) \(area) contains \((size[0] * size[1]).formatted()) pixels. PluginCraft can process up to \(limit.formatted()) pixels at full resolution."
     }
 
     var recoverySuggestion: String? {
-        "Filter a temporary \(processing[0]) × \(processing[1]) copy and enlarge the result back to the original canvas size. Fine detail in the result may differ."
+        "Filter a temporary \(processing[0]) × \(processing[1]) copy and enlarge the result back to its original dimensions. Fine detail in the result may differ."
     }
 
     fileprivate func matches(_ document: PhotoCraftTab, layer id: UInt64?) -> Bool {
@@ -685,6 +758,12 @@ private final class PhotoCraftControl {
                                 documents: [owned])
     }
 
+    func cropScratch(_ scratch: PhotoCraftTab, layer: UInt64?, to region: FilterRegion) throws -> PhotoCraftTab {
+        try editScratch(scratch, layer: layer, "image.crop",
+                        ["x": region.x, "y": region.y, "width": region.size[0], "height": region.size[1],
+                         "deleteCroppedPixels": false], newSize: region.size).requireActive()
+    }
+
     func resizeScratch(_ scratch: PhotoCraftTab, layer: UInt64?, to size: [Int]) throws -> PhotoCraftTab {
         try editScratch(scratch, layer: layer, "image.imageSize",
                         ["width": size[0], "height": size[1], "resample": "bicubic"], newSize: size).requireActive()
@@ -704,10 +783,11 @@ private final class PhotoCraftControl {
     }
 
     func copyLayer(_ id: UInt64, from source: PhotoCraftTab, to destination: PhotoCraftTab, name: String,
-                   hiding: [UInt64] = [], commitID: UUID? = nil) throws -> (UInt64, PhotoCraftSnapshot) {
+                   offset: [Int]? = nil, hiding: [UInt64] = [], commitID: UUID? = nil) throws -> (UInt64, PhotoCraftSnapshot) {
         var params: [String: Any] = [
             "source": source.index, "document": destination.index, "layers": [id], "name": name,
         ]
+        params["offset"] = offset
         if supportsGuards == nil { _ = try snapshot() }
         if supportsGuards == true && !hiding.isEmpty { params["pluginCraftHideLayers"] = hiding }
         let copied = try guardedCommand("layer.copyToDocument", params, documents: [destination], active: source,

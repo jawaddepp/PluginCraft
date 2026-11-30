@@ -47,6 +47,30 @@ do {
             let image = try UXPPixels(input: session.input)
             print("\(image.width)x\(image.height)")
             print(image.rgba.map(String.init).joined(separator: ","))
+        } else if args.count > 4, args[4] == "--region" {
+            let geometry = args[5...].compactMap(Int.init)
+            precondition(geometry.count == 9)
+            let session = try bridge.prepareLayer(filterName: "Region Test", maxPixels: geometry[0])
+            let image = try UXPPixels(input: session.input)
+            precondition(session.regionDescription != nil && session.resolution == 300)
+            precondition(image.width == geometry[1] && image.height == geometry[2])
+            let left = geometry[3], top = geometry[4], width = geometry[5], height = geometry[6]
+            func pixel(_ x: Int, _ y: Int) -> [UInt8] {
+                let index = (y * image.width + x) * 4
+                return Array(image.rgba[index ..< index + 4])
+            }
+            precondition(pixel(left, top) == [255, 0, 0, 255])
+            precondition(pixel(left + width - 1, top + height - 1) == [0, 0, 255, 128])
+            precondition(pixel(left + 1, top + 1) == [0, 255, 0, 255])
+            let x = geometry[7], y = geometry[8]
+            precondition(pixel(x, y)[3] == 0)
+            var pixels = image.rgba
+            let index = (y * image.width + x) * 4
+            pixels.replaceSubrange(index ..< index + 4, with: [255, 0, 255, 128])
+            try image.save(rgba: pixels, output: session.output)
+            FileHandle.standardOutput.write(Data("ready\n".utf8))
+            guard readLine() == "apply" else { exit(3) }
+            try session.apply()
         } else if args.count > 4, ["--formats", "--reduced"].contains(args[4]) {
             let session: PhotoCraftBridge.LayerSession
             if args[4] == "--reduced" {
@@ -405,6 +429,85 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
                 assert result.stdout.splitlines() == ["3x1", "228,46,154,255,18,241,100,255,55,93,203,255"], result.stdout
                 assert document() == before
             print("Multichannel filter input kept the exact rendered custom spot colours at 8 and 16 bits.")
+
+        def region_case(canvas, layer, position, area, marker, limit, move=False, reduce=False, depth=8, change_background=False):
+            w, h = layer
+            x, y = position
+            rx, ry, rw, rh = area
+            # A real RGBA image with different corner markers detects flips, shifts and resampling.
+            row = bytes([0]) + bytes((0, 255, 0, 255)) * w
+            first = row[:1] + bytes((255, 0, 0, 255)) + row[5:]
+            last = row[:-4] + bytes((0, 0, 255, 128))
+            rgba = first + row * (h - 2) + last
+            path = exchange / "Region.png"
+            path.write_bytes(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+                             + png_chunk(b"sRGB", b"\0") + png_chunk(b"IDAT", zlib.compress(rgba)) + png_chunk(b"IEND", b""))
+            del rgba
+            command("file.new", {"name": "Layer region", "width": canvas[0], "height": canvas[1],
+                                 "resolution": 300, "mode": "rgb", "depth": depth, "background": "white"})
+            destination = control(port, token, "ui.inspect")["session"]["active"]
+            control(port, token, "app.open", {"path": path.name})
+            state = control(port, token, "ui.inspect")
+            imported = state["session"]["active"]
+            command("layer.copyToDocument", {"source": imported, "document": destination,
+                                             "layers": [state["document"]["activeLayer"]], "offset": [x, y]})
+            command("file.close", {"document": imported, "save": "discard"})
+            before = document()
+            assert before["layers"][0]["bounds"] == [x, y, w, h], before
+            assert before["resolution"] == 300, before
+            docs = control(port, token, "ui.inspect")["session"]["documents"]
+            if reduce:
+                result = subprocess.run([runner, str(port), token_file, exchange, "--reduced"],
+                                        capture_output=True, text=True, timeout=90)
+                assert result.returncode == 0 and result.stdout.strip() == "6x4", result.stderr
+                after = document()
+                filtered, source, background = after["layers"]
+                assert filtered["bounds"] == [x, y, w, h] and "reduced resolution" in filtered["name"], filtered
+                assert not source["visible"] and background == before["layers"][1], after
+                command("file.close", {"save": "discard"})
+                return
+            args = [limit, rw, rh, x - rx, y - ry, w, h, marker[0] - rx, marker[1] - ry]
+            with subprocess.Popen([runner, str(port), token_file, exchange, "--region", *map(str, args)],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
+                try:
+                    assert select.select([run.stdout], [], [], 180)[0], "Region input timed out"
+                    assert run.stdout.readline() == "ready\n", run.stderr.read()
+                    assert document() == before
+                    if change_background:
+                        background_id = before["layers"][1]["id"]
+                        command("layer.setProps", {"layer": background_id, "visible": False})
+                        command("layer.setProps", {"layer": background_id, "visible": True})
+                    if move:
+                        command("layer.translate", {"dx": 1, "dy": 0})
+                        changed = document()
+                    _, error = run.communicate("apply\n", timeout=180)
+                finally:
+                    if run.poll() is None:
+                        run.kill()
+            after = document()
+            if move:
+                assert run.returncode == 2 and "bounds changed" in error and after == changed, (after, error)
+            else:
+                assert run.returncode == 0, error
+                assert (after["width"], after["height"], after["resolution"]) == (*canvas, 300), after
+                result, source, background = after["layers"]
+                assert background == before["layers"][1] and result["visible"] and not source["visible"], after
+                assert result["bounds"] == [min(x, marker[0]), min(y, marker[1]),
+                                            max(x + w, marker[0] + 1) - min(x, marker[0]),
+                                            max(y + h, marker[1] + 1) - min(y, marker[1])], result
+                sample = command("document.sampleColor", {"x": marker[0], "y": marker[1], "sampleLayer": "current"})
+                assert all(abs(a - b) < 0.005 for a, b in zip(sample, [1, 0, 1, 128/255], strict=True)), sample
+            assert len(control(port, token, "ui.inspect")["session"]["documents"]) == len(docs)
+            assert not any(item.is_dir() for item in exchange.iterdir())
+            command("file.close", {"save": "discard"})
+
+        region_case((5400, 7200), (4530, 2660), (261, 1338), (133, 1210, 4786, 2916), (260, 1338), 24_000_000)
+        region_case((640, 640), (9, 6), (-3, 0), (-3, 0, 137, 134), (6, 0), 200_000)
+        region_case((640, 640), (9, 6), (631, 633), (503, 505, 137, 135), (630, 632), 200_000, change_background=True)
+        region_case((640, 640), (9, 6), (300, 300), (297, 297, 15, 12), (299, 299), 180, move=True)
+        region_case((640, 640), (9, 6), (300, 300), (172, 172, 265, 262), (299, 299), 200_000, depth=32)
+        region_case((640, 640), (9, 6), (300, 300), (300, 300, 9, 6), (300, 300), 24, reduce=True)
+        print("Native layer regions retained RGBA, integer placement, off-canvas pixels and effect margins on Apply.")
 
         fixture(exchange / "Reduced.png")
         control(port, token, "app.open", {"path": "Reduced.png"})

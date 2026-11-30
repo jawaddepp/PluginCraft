@@ -70,6 +70,7 @@ private final class EmbeddedPhotoCraft: NSObject {
                 let session = try bridge.prepareLayer(filterName: panel.name, maxPixels: UXPPanelHost.maxPixels,
                                                       approvedReduction: approvedReduction)
                 try host.openEmbedded(input: session.input, output: session.output, resolution: session.resolution,
+                                      regionDescription: session.regionDescription,
                                       editorWindowNumber: windowNumber,
                                       apply: { try session.apply() }) { [weak self] error in
                     self?.panelClosed(in: windowNumber, error: error)
