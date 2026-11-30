@@ -34,6 +34,36 @@ index aea0057..22d9348 100644
 +                }
 +                continue;
 +            }
+diff --git a/crates/automation/src/workspace.rs b/crates/automation/src/workspace.rs
+index a08715e..dac8986 100644
+--- a/crates/automation/src/workspace.rs
++++ b/crates/automation/src/workspace.rs
+@@ -665 +665,8 @@ pub fn authorize_desktop_engine_command(id: &str, params: &Value) -> Result<(),
+-    if id.starts_with("image.mode.") {
++    // A bit-depth change does not resolve colour profiles. PluginCraft's RGB
++    // conversion explicitly selects an in-memory builtin instead of a working space.
++    let safe_mode = params.as_object().is_some_and(|fields| match id {
++        "image.mode.bits8" | "image.mode.bits16" | "image.mode.bits32" => fields.is_empty(),
++        "image.mode.rgb" => fields.len() == 1 && params.get("profile").and_then(Value::as_str) == Some("srgb"),
++        _ => false,
++    });
++    if id.starts_with("image.mode.") && !safe_mode {
+diff --git a/crates/automation/src/workspace/tests.rs b/crates/automation/src/workspace/tests.rs
+index 59bd768..7b703a1 100644
+--- a/crates/automation/src/workspace/tests.rs
++++ b/crates/automation/src/workspace/tests.rs
+@@ -1508,0 +1509,11 @@ fn csh_import_requires_inline_data_in_automation() {
++#[test]
++fn desktop_filter_conversions_do_not_resolve_ambient_profiles() {
++    for id in ["image.mode.bits8", "image.mode.bits16", "image.mode.bits32"] {
++        assert!(authorize_desktop_engine_command(id, &serde_json::json!({})).is_ok());
++    }
++    assert!(authorize_desktop_engine_command("image.mode.rgb", &serde_json::json!({"profile": "srgb"})).is_ok());
++    for params in [serde_json::json!({}), serde_json::json!({"profile": "working"}), serde_json::json!({"profile": "../custom.icc"})] {
++        assert!(authorize_desktop_engine_command("image.mode.rgb", &params).is_err());
++    }
++}
++
 diff --git a/crates/engine/src/doc_state.rs b/crates/engine/src/doc_state.rs
 index 5137fa8..d004c7f 100644
 --- a/crates/engine/src/doc_state.rs

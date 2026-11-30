@@ -36,6 +36,10 @@ private final class EmbeddedPhotoCraft: NSObject {
         picker.allowedContentTypes = [UTType(filenameExtension: "ccx") ?? .data]
         running = true
         guard picker.runModal() == .OK, let file = picker.url else { running = false; return }
+        openPanel(file, in: windowNumber)
+    }
+
+    private func openPanel(_ file: URL, in windowNumber: Int, approvedReduction: ReducedFilterResolution? = nil) {
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             do {
                 let panel = try CCXPackage.loadPanel(file)
@@ -48,15 +52,37 @@ private final class EmbeddedPhotoCraft: NSObject {
                 let bridge = PhotoCraftBridge(port: port, tokenFile: URL(fileURLWithPath: token),
                                              workspace: URL(fileURLWithPath: exchange))
                 let host = UXPPanelHost(panel: panel)
-                let session = try bridge.prepareLayer(filterName: panel.name, maxPixels: UXPPanelHost.maxPixels)
+                let session = try bridge.prepareLayer(filterName: panel.name, maxPixels: UXPPanelHost.maxPixels,
+                                                      approvedReduction: approvedReduction)
                 try host.openEmbedded(input: session.input, output: session.output, editorWindowNumber: windowNumber,
                                       apply: { try session.apply() }) { [weak self] error in
                     self?.panelClosed(in: windowNumber, error: error)
                 }
+            } catch let resolution as ReducedFilterResolution {
+                DispatchQueue.main.async { self.confirmReducedResolution(resolution, file: file, in: windowNumber) }
             } catch {
                 DispatchQueue.main.async {
                     self.panelClosed(in: windowNumber, error: error)
                 }
+            }
+        }
+    }
+
+    private func confirmReducedResolution(_ resolution: ReducedFilterResolution, file: URL, in windowNumber: Int) {
+        guard let editor = NSApp.window(withWindowNumber: windowNumber) else {
+            running = false
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = resolution.localizedDescription
+        alert.informativeText = resolution.recoverySuggestion ?? ""
+        alert.addButton(withTitle: "Open at Reduced Resolution")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: editor) { response in
+            if response == .alertFirstButtonReturn {
+                self.openPanel(file, in: windowNumber, approvedReduction: resolution)
+            } else {
+                self.running = false
             }
         }
     }

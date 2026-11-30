@@ -40,7 +40,32 @@ do {
     } else {
         let bridge = PhotoCraftBridge(port: UInt16(args[1])!, tokenFile: URL(fileURLWithPath: args[2]),
                                       workspace: URL(fileURLWithPath: args[3]))
-        if args.count > 4, args[4] == "--persistent" {
+        if args.count > 4, ["--formats", "--reduced"].contains(args[4]) {
+            let session: PhotoCraftBridge.LayerSession
+            if args[4] == "--reduced" {
+                do {
+                    _ = try bridge.prepareLayer(filterName: "Bridge Smoke Test", maxPixels: 24)
+                    exit(4)
+                } catch let resolution as ReducedFilterResolution {
+                    session = try bridge.prepareLayer(filterName: "Bridge Smoke Test", maxPixels: 24,
+                                                      approvedReduction: resolution)
+                }
+            } else {
+                session = try bridge.prepareLayer(filterName: "Bridge Smoke Test")
+            }
+            let image = try UXPPixels(input: session.input)
+            print("\(image.width)x\(image.height)")
+            var pixels = image.rgba
+            pixels.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+                for offset in stride(from: 0, to: bytes.count, by: 4) {
+                    bytes[offset] = 128
+                    bytes[offset + 1] = 128
+                    bytes[offset + 2] = 128
+                }
+            }
+            try image.save(rgba: pixels, output: session.output)
+            try session.apply()
+        } else if args.count > 4, args[4] == "--persistent" {
             let session = try bridge.prepareLayer(filterName: "Bridge Smoke Test")
             let image = try UXPPixels(input: session.input)
             precondition(image.width == 1 && image.height == 1)
@@ -254,8 +279,77 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
         actual = subprocess.check_output([runner, "--read-result", exchange / verified], text=True)
         assert actual.strip() == "37,181,62,255", actual
 
+        def run_format(name, mode, depth, makes_rgb_document=False):
+            if makes_rgb_document:
+                control(port, token, "app.open", {"path": name})
+            else:
+                command("file.new", {"name": name, "width": 1, "height": 1,
+                                     "mode": mode.lower(), "depth": depth, "background": "white"})
+            before = document()
+            assert (before["mode"], before["depth"]) == (mode, depth), before
+            result = subprocess.run([runner, str(port), token_file, exchange, "--formats"],
+                                    capture_output=True, text=True, timeout=90)
+            assert result.returncode == 0 and result.stdout.strip() == "1x1", (name, result.stderr)
+            after = document()
+            if makes_rgb_document:
+                assert (after["mode"], after["depth"], after["path"]) == ("Rgb", 8, None), after
+                original = next(row for row in control(port, token, "ui.inspect")["session"]["documents"] if row["name"] == name)
+                assert original["revision"] == before["revision"], original
+            else:
+                assert (after["mode"], after["depth"]) == (mode, depth), after
+                assert after["layers"][-1]["id"] == before["activeLayer"], after
+                assert after["activeLayer"] != before["activeLayer"] and len(after["layers"]) == 2, after
+                if depth == 32 and mode in ("Rgb", "Grayscale"):
+                    command("layer.duplicate", {"document": "new", "documentName": "HDR verification"})
+                    command("image.mode.bits8")
+                    command("image.mode.rgb", {"profile": "srgb"})
+                    verified = "Verified-" + name + ".png"
+                    control(port, token, "app.save", {"path": verified})
+                    actual = subprocess.check_output([runner, "--read-result", exchange / verified], text=True)
+                    assert all(abs(a - b) <= 2 for a, b in zip(map(int, actual.strip().split(",")), (128, 128, 128, 255))), actual
+                    command("file.close", {"save": "discard"})
+            rows = control(port, token, "ui.inspect")["session"]["documents"]
+            assert not any(r["name"].startswith(("PluginCraft Input ", "PluginCraft Color ")) for r in rows), rows
+
+        run_format("RGB16", "Rgb", 16)
+        run_format("RGB32", "Rgb", 32)
+        run_format("Gray32", "Grayscale", 32)
+        run_format("CMYK16", "Cmyk", 16)
+        run_format("Lab8", "Lab", 8)
+        cli = Path(os.environ.get("PLUGINCRAFT_TEST_CLI", Path(sys.argv[1]).with_name("photocraft-cli")))
+        if cli.is_file():
+            flat_modes = {
+                "Indexed": ["--cmd", "image.mode.indexedColor"],
+                "Bitmap": ["--cmd", "image.mode.grayscale", "--cmd", "image.mode.bitmap",
+                           "--params", '{"method":"threshold"}'],
+                "Duotone": ["--cmd", "image.mode.grayscale", "--cmd", "image.mode.duotone"],
+                "Multichannel": ["--cmd", "image.mode.multichannel"],
+            }
+            for mode, operations in flat_modes.items():
+                name = f"{mode}.psd"
+                subprocess.run([cli, "run", "--new", '{"width":1,"height":1,"background":"white"}',
+                                *operations, "--out", exchange / name], check=True, capture_output=True, text=True)
+                run_format(name, mode, 8, True)
+            print("Indexed Color, Bitmap, Duotone and Multichannel got separate RGB documents.")
+
+        fixture(exchange / "Reduced.png")
+        control(port, token, "app.open", {"path": "Reduced.png"})
+        command("image.imageSize", {"width": 20, "height": 12})
+        before = document()
+        result = subprocess.run([runner, str(port), token_file, exchange, "--reduced"],
+                                capture_output=True, text=True, timeout=90)
+        assert result.returncode == 0 and result.stdout.strip() == "6x3", result.stderr
+        after = document()
+        assert (after["width"], after["height"]) == (20, 12), after
+        assert after["layers"][-1]["id"] == before["activeLayer"] and not after["layers"][-1]["visible"], after
+        assert after["activeLayer"] != before["activeLayer"] and "reduced resolution" in after["layers"][0]["name"], after
+        rows = control(port, token, "ui.inspect")["session"]["documents"]
+        assert not any(r["name"].startswith("PluginCraft Input ") or r["name"] == "result.png" for r in rows), rows
+
         print("PhotoCraft applied exact RGBA after reselecting or hiding another layer, and rejected stale output after editing the source or reopening the file.")
         print("Two Applies in one session retained both results and the source, with the second result visible after another layer changed.")
+        print("Layered modes retained their canvas and format, and RGB/Gray HDR results retained their midtones.")
+        print("A reduced-resolution filter result was scaled back to the original canvas and temporary documents were closed.")
     except Exception:
         print(log_path.read_text(), file=sys.stderr)
         raise

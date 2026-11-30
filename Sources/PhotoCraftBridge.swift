@@ -18,29 +18,47 @@ struct PhotoCraftBridge {
         return true
     }
 
-    func prepareLayer(filterName: String, maxPixels: Int? = nil) throws -> LayerSession {
+    func prepareLayer(filterName: String, maxPixels: Int? = nil,
+                      approvedReduction: ReducedFilterResolution? = nil) throws -> LayerSession {
         let control = try PhotoCraftControl(port: port, tokenFile: tokenFile)
         let initial = try control.snapshot()
         let original = try initial.requireActive()
-        if let maxPixels {
-            guard original.size.count == 2, original.size[0] > 0, original.size[1] > 0,
-                  original.size[1] <= maxPixels / original.size[0] else {
-                throw BridgeFailure("The canvas exceeds the supported limit of \(maxPixels.formatted()) pixels.")
-            }
-        }
         let (sourceLayerID, name) = try initial.validateSource()
+        let format = try initial.filterFormat()
         try control.requireIdleActions()
+        if let approvedReduction, !approvedReduction.matches(original, layer: sourceLayerID) {
+            throw BridgeFailure("The active document changed while choosing the filter resolution. Open the filter again.")
+        }
+        let width = original.size[0]
+        let height = original.size[1]
+        guard width > 0, height > 0 else { throw BridgeFailure("PhotoCraft did not report valid canvas dimensions.") }
+        let processingSize: [Int]
+        if let maxPixels, height > maxPixels / width {
+            let scale = sqrt(Double(maxPixels) / Double(width) / Double(height))
+            let scaledWidth = max(1, min(maxPixels, Int(Double(width) * scale)))
+            let scaledHeight = max(1, min(maxPixels / scaledWidth, Int(Double(height) * scale)))
+            processingSize = [scaledWidth, scaledHeight]
+            guard approvedReduction?.processing == processingSize else {
+                throw ReducedFilterResolution(source: original, layer: sourceLayerID, processing: processingSize)
+            }
+        } else {
+            processingSize = original.size
+        }
 
         let transaction = UUID().uuidString
         let folder = workspace.appendingPathComponent(transaction, isDirectory: true)
         try FileManager.default.createDirectory(
             at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
         )
+        let reducedLabel = processingSize == original.size ? "" : " (reduced resolution)"
+        let exactSource = format.mode == "Rgb" && format.depth == 8 && processingSize == original.size
         let session = LayerSession(bridge: self, folder: folder, original: original, layerID: sourceLayerID,
-                                   resultName: "\(name) — \(filterName)")
+                                   processingSize: processingSize, format: format, exactSource: exactSource,
+                                   resultName: "\(name) — \(filterName)\(reducedLabel)")
 
-        try exportLayer(sourceLayerID, size: original.size, to: session.input, using: control)
-        _ = try verifiedTarget(original, layerID: sourceLayerID, input: session.input, using: control)
+        try exportLayer(sourceLayerID, format: format, size: processingSize, to: session.input, using: control)
+        _ = try verifiedTarget(original, layerID: sourceLayerID, input: session.input,
+                               exactSource: exactSource, using: control)
         return session
     }
 
@@ -49,18 +67,25 @@ struct PhotoCraftBridge {
         let output: URL
         private let bridge: PhotoCraftBridge
         private let folder: URL
-        private let layerID: UInt64
+        private let layerID: UInt64?
+        private let processingSize: [Int]
+        private let format: FilterDocumentFormat
+        private let exactSource: Bool
         private let resultName: String
         private let applyLock = NSLock()
         // Both values are changed only while applyLock is held.
         private var baseline: PhotoCraftTab
         private var lastResult: UInt64?
 
-        fileprivate init(bridge: PhotoCraftBridge, folder: URL, original: PhotoCraftTab, layerID: UInt64, resultName: String) {
+        fileprivate init(bridge: PhotoCraftBridge, folder: URL, original: PhotoCraftTab, layerID: UInt64?,
+                         processingSize: [Int], format: FilterDocumentFormat, exactSource: Bool, resultName: String) {
             self.bridge = bridge
             self.folder = folder
             self.baseline = original
             self.layerID = layerID
+            self.processingSize = processingSize
+            self.format = format
+            self.exactSource = exactSource
             self.resultName = resultName
             input = folder.appendingPathComponent("source.png")
             output = folder.appendingPathComponent("result.png")
@@ -74,30 +99,81 @@ struct PhotoCraftBridge {
                 try? FileManager.default.removeItem(at: output)
                 applyLock.unlock()
             }
-            try bridge.validatePNG(output, size: baseline.size)
+            try bridge.validatePNG(output, size: processingSize)
             // Start each Apply with a fresh connection because PhotoCraft closes idle sockets.
             let control = try PhotoCraftControl(port: bridge.port, tokenFile: bridge.tokenFile)
             try control.requireIdleActions()
             let target = try bridge.verifiedTarget(baseline, layerID: layerID, lastResult: lastResult,
-                                                   input: input, using: control)
+                                                   input: input, exactSource: exactSource, using: control)
+            let current = try control.snapshot()
+            guard current.active == target, try current.filterFormat() == format else {
+                throw BridgeFailure("The source document format changed. Open the filter again.")
+            }
+
+            // RGB and grayscale 32-bit documents store linear-light samples. Go through a
+            // 16-bit duplicate with the destination profile so PhotoCraft converts the
+            // result's colour first, then linearizes it with the native depth command.
+            let colorDraftName = "PluginCraft Color \(UUID().uuidString)"
+            var colorDraft: PhotoCraftTab?
+            defer { control.closeScratch(named: colorDraftName, discardIfUnchanged: colorDraft) }
+            if format.needsLinearResult {
+                let (draft, id, _) = try bridge.duplicateLayer(layerID, named: colorDraftName, format: format, using: control)
+                colorDraft = try control.editScratch(draft, layer: id, "image.mode.bits16")
+            }
+
             let response = try control.call("app.open", ["path": output.path])
             let resultPath = response["path"] as? String ?? output.resolvingSymlinksInPath().path
-            defer { control.closeScratch(path: resultPath) }
+            var editedResult: PhotoCraftTab?
+            defer { control.closeScratch(path: resultPath, discardIfUnchanged: editedResult) }
             let ready = try control.snapshot()
-            guard let result = ready.active, result.path == resultPath, result.size == baseline.size,
+            guard let result = ready.active, result.path == resultPath, result.size == processingSize,
                   let resultLayer = ready.activeLayer, ready.tabs.contains(target) else {
                 throw BridgeFailure("PhotoCraft could not confirm where the filtered layer should go.")
             }
-            let copy = try control.command("layer.copyToDocument", [
-                "source": result.index, "document": target.index, "layers": [resultLayer], "name": resultName,
-            ])
+            if processingSize != target.size {
+                editedResult = try control.resizeScratch(result, layer: resultLayer, to: target.size)
+            }
+            let prepared = try control.snapshot()
+            guard prepared.active == (editedResult ?? result), prepared.activeLayer == resultLayer,
+                  prepared.tabs.contains(target) else {
+                throw BridgeFailure("The original canvas changed while PhotoCraft prepared the result.")
+            }
+            if !format.supportsLayers {
+                // PhotoCraft's flat colour modes cannot accept an imported layer as-is.
+                _ = try control.command("image.duplicate", ["name": resultName])
+                guard let created = try control.snapshot().active, created.name == resultName,
+                      created.index != result.index, created.path == nil, created.size == target.size else {
+                    throw BridgeFailure("PhotoCraft could not confirm the separate RGB result document.")
+                }
+                return
+            }
+            let outputTab: PhotoCraftTab
+            let outputLayer: UInt64
+            if let draft = colorDraft {
+                guard prepared.tabs.contains(draft) else {
+                    throw BridgeFailure("The temporary colour document changed.")
+                }
+                let copied = try control.copyLayer(resultLayer, from: result, to: draft, name: resultName)
+                let checked = try control.checkScratchEdit(draft, layer: copied)
+                colorDraft = checked
+                outputTab = try control.editScratch(checked, layer: copied, "image.mode.bits32")
+                colorDraft = outputTab
+                outputLayer = copied
+            } else {
+                outputTab = editedResult ?? result
+                outputLayer = resultLayer
+            }
+            let copying = try control.snapshot()
+            guard copying.active == outputTab, copying.activeLayer == outputLayer, copying.tabs.contains(target) else {
+                throw BridgeFailure("The destination changed while PhotoCraft prepared the result.")
+            }
+            let copiedLayer = try control.copyLayer(outputLayer, from: outputTab, to: target, name: resultName)
             let after = try control.snapshot()
             guard let edited = after.active, edited.index == target.index,
                   edited.matchesLocation(of: target), edited.openStamp == target.openStamp,
                   edited.revision == target.revision + 1,
-                  let copiedLayers = copy["layers"] as? [UInt64], copiedLayers.count == 1,
-                  let copiedLayer = copiedLayers.first, after.activeLayer == copiedLayer,
-                  let source = after.topLevelLayers.first(where: { $0["id"] as? UInt64 == layerID }) else {
+                  after.activeLayer == copiedLayer,
+                  let layerID, let source = after.topLevelLayers.first(where: { $0["id"] as? UInt64 == layerID }) else {
                 throw BridgeFailure("The result was copied, but PhotoCraft could not confirm the destination. Check the open documents.")
             }
             // Retain the source and hide it so semitransparent pixels don't composite twice.
@@ -117,15 +193,19 @@ struct PhotoCraftBridge {
         }
     }
 
-    private func verifiedTarget(_ original: PhotoCraftTab, layerID: UInt64, lastResult: UInt64? = nil, input: URL,
+    private func verifiedTarget(_ original: PhotoCraftTab, layerID: UInt64?, lastResult: UInt64? = nil,
+                                input: URL, exactSource: Bool,
                                 using control: PhotoCraftControl) throws -> PhotoCraftTab {
         let current = try control.activateOriginal(original, layerID: layerID, lastResult: lastResult)
         if current.identifiesOriginalVersion(as: original) { return current }
+        guard exactSource else {
+            throw BridgeFailure("The original document changed after the temporary filter copy was made. Open the filter again.")
+        }
 
         // A visibility change on another layer changes the document but may leave the source
         // intact. Compare the pixels the plug-in actually received before accepting a newer edit.
         let fresh = input.deletingLastPathComponent().appendingPathComponent("current-source.png")
-        try exportLayer(layerID, size: original.size, to: fresh, using: control)
+        try exportLayer(layerID, format: control.snapshot().filterFormat(), size: original.size, to: fresh, using: control)
         let confirmed = try control.activateOriginal(current, layerID: layerID, lastResult: lastResult)
         guard confirmed.identifiesOriginalVersion(as: current) else {
             throw BridgeFailure("The document changed while PhotoCraft checked the original layer. Run the filter again.")
@@ -136,35 +216,65 @@ struct PhotoCraftBridge {
         return confirmed
     }
 
-    private func exportLayer(_ layerID: UInt64, size: [Int], to file: URL,
+    private func exportLayer(_ layerID: UInt64?, format: FilterDocumentFormat, size: [Int], to file: URL,
                              using control: PhotoCraftControl) throws {
         // Duplicating to New captures just this layer and keeps the original document's history.
         let draftName = "PluginCraft Input \(UUID().uuidString)"
-        var revealedDraft: PhotoCraftTab?
-        defer { control.closeScratch(named: draftName, discardIfUnchanged: revealedDraft) }
-        let duplicate = try control.command("layer.duplicate", [
-            "layer": layerID,
-            "document": "new",
-            "documentName": draftName,
-        ])
-        let draft = try control.snapshot()
-        guard let scratch = draft.active, scratch.name == draftName,
-              scratch.index == duplicate["document"] as? Int,
-              let duplicatedLayer = draft.activeLayer, duplicatedLayer == duplicate["layer"] as? UInt64,
-              let duplicatedSource = draft.topLevelLayers.first(where: { $0["id"] as? UInt64 == duplicatedLayer }) else {
-            throw BridgeFailure("The active document changed during the handoff. Run the filter again.")
-        }
-        if duplicatedSource["visible"] as? Bool == false {
-            _ = try control.command("layer.setProps", ["layer": duplicatedLayer, "visible": true])
-            let revealed = try control.snapshot()
-            guard let updated = revealed.active, updated.matchesLocation(of: scratch), updated.openStamp == scratch.openStamp,
-                  updated.revision == scratch.revision + 1, revealed.activeLayer == duplicatedLayer else {
-                throw BridgeFailure("The temporary source changed during the handoff. Run the filter again.")
+        var disposableDraft: PhotoCraftTab?
+        defer { control.closeScratch(named: draftName, discardIfUnchanged: disposableDraft) }
+        let (scratch, originalLayer, duplicatedSource) = try duplicateLayer(layerID, named: draftName, format: format, using: control)
+        var working = scratch
+        var duplicatedLayer = originalLayer
+        if format.mode == "Multichannel" {
+            working = try control.editScratch(working, layer: duplicatedLayer, "image.mode.rgb",
+                                              ["profile": "srgb"], replacesLayer: true)
+            disposableDraft = working
+            let converted = try control.snapshot()
+            guard converted.active == working, converted.document["mode"] as? String == "Rgb",
+                  let id = converted.activeLayer else {
+                throw BridgeFailure("PhotoCraft could not prepare the multichannel composite.")
             }
-            revealedDraft = updated
+            duplicatedLayer = id
+        }
+        if duplicatedSource?["visible"] as? Bool == false, let duplicatedLayer {
+            working = try control.editScratch(working, layer: duplicatedLayer, "layer.setProps",
+                                              ["layer": duplicatedLayer, "visible": true])
+            disposableDraft = working
+        }
+        if working.size != size {
+            working = try control.resizeScratch(working, layer: duplicatedLayer, to: size)
+            disposableDraft = working
+        }
+        if format.depth != 8 {
+            working = try control.editScratch(working, layer: duplicatedLayer, "image.mode.bits8")
+            disposableDraft = working
+        }
+        if format.mode != "Rgb" && format.mode != "Multichannel" {
+            disposableDraft = try control.editScratch(working, layer: duplicatedLayer, "image.mode.rgb",
+                                                      ["profile": "srgb"], replacesLayer: !format.supportsLayers)
         }
         _ = try control.call("app.save", ["path": file.path])
         try validatePNG(file, size: size)
+    }
+
+    private func duplicateLayer(_ layerID: UInt64?, named name: String, format: FilterDocumentFormat,
+                                using control: PhotoCraftControl) throws -> (PhotoCraftTab, UInt64?, [String: Any]?) {
+        let duplicate = if format.supportsLayers, let layerID {
+            try control.command("layer.duplicate", ["layer": layerID, "document": "new", "documentName": name])
+        } else {
+            try control.command("image.duplicate", ["name": name])
+        }
+        let draft = try control.snapshot()
+        let failure = BridgeFailure("The active document changed during the handoff. Run the filter again.")
+        guard let scratch = draft.active, scratch.name == name,
+              scratch.index == duplicate["document"] as? Int else { throw failure }
+        if format.mode == "Multichannel" { return (scratch, draft.activeLayer, nil) }
+        guard let layer = draft.activeLayer,
+              !format.supportsLayers || layer == duplicate["layer"] as? UInt64,
+              let source = draft.topLevelLayers.first(where: { $0["id"] as? UInt64 == layer }) else {
+            throw failure
+        }
+        return (scratch, layer, source)
     }
 
     private func validatePNG(_ file: URL, size: [Int]) throws {
@@ -181,9 +291,35 @@ struct PhotoCraftBridge {
     }
 }
 
+struct ReducedFilterResolution: LocalizedError {
+    fileprivate let source: PhotoCraftTab
+    fileprivate let layer: UInt64?
+    let processing: [Int]
+
+    var errorDescription: String? {
+        "This \(source.size[0]) × \(source.size[1]) canvas exceeds the full-resolution filter limit."
+    }
+
+    var recoverySuggestion: String? {
+        "Filter a temporary \(processing[0]) × \(processing[1]) copy and enlarge the result back to the original canvas size. Fine detail in the result may differ."
+    }
+
+    fileprivate func matches(_ document: PhotoCraftTab, layer id: UInt64?) -> Bool {
+        layer == id && document.identifiesOriginalVersion(as: source)
+    }
+}
+
 private struct BridgeFailure: LocalizedError {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
+}
+
+private struct FilterDocumentFormat: Equatable {
+    let mode: String
+    let depth: Int
+
+    var supportsLayers: Bool { ["Rgb", "Grayscale", "Cmyk", "Lab"].contains(mode) }
+    var needsLinearResult: Bool { depth == 32 && (mode == "Rgb" || mode == "Grayscale") }
 }
 
 private struct PhotoCraftTab: Equatable {
@@ -263,9 +399,26 @@ private struct PhotoCraftSnapshot {
         return active
     }
 
-    func validateSource(layerID: UInt64? = nil, lastResult: UInt64? = nil) throws -> (id: UInt64, name: String) {
-        guard document["mode"] as? String == "Rgb", document["depth"] as? Int == 8 else {
-            throw BridgeFailure("PluginCraft currently supports 8-bit RGB PhotoCraft documents.")
+    func filterFormat() throws -> FilterDocumentFormat {
+        guard let mode = document["mode"] as? String,
+              let depth = document["depth"] as? Int, [1, 8, 16, 32].contains(depth) else {
+            throw BridgeFailure("PhotoCraft did not report a supported colour mode and bit depth.")
+        }
+        let format = FilterDocumentFormat(mode: mode, depth: depth)
+        guard format.supportsLayers || mode == "Multichannel" ||
+              (["Indexed", "Bitmap", "Duotone"].contains(mode) && topLevelLayers.count == 1) else {
+            throw BridgeFailure("This colour mode needs a single pixel layer to make a separate RGB result document.")
+        }
+        return format
+    }
+
+    func validateSource(layerID: UInt64? = nil, lastResult: UInt64? = nil) throws -> (id: UInt64?, name: String) {
+        let format = try filterFormat()
+        if format.mode == "Multichannel" {
+            guard document["hasSelection"] as? Bool == false, document["quickMask"] as? Bool == false else {
+                throw BridgeFailure("Deselect the canvas before filtering the multichannel composite.")
+            }
+            return (nil, document["name"] as? String ?? "Multichannel")
         }
         let channels = document["channels"] as? [String: Any]
         let target = channels?["target"] as? [String: Any]
@@ -431,7 +584,7 @@ private final class PhotoCraftControl {
         }
     }
 
-    func activateOriginal(_ original: PhotoCraftTab, layerID: UInt64, lastResult: UInt64?) throws -> PhotoCraftTab {
+    func activateOriginal(_ original: PhotoCraftTab, layerID: UInt64?, lastResult: UInt64?) throws -> PhotoCraftTab {
         let current = try snapshot()
         guard !current.hasDialog else {
             throw BridgeFailure("A PhotoCraft dialog interrupted Apply. Close it and run the filter again.")
@@ -458,5 +611,41 @@ private final class PhotoCraftControl {
                   (!$0.dirty || $0 == discardIfUnchanged) && ($0.name == name || ($0.path != nil && $0.path == path))
               }) else { return }
         _ = try? command("file.close", ["document": scratch.index, "save": scratch.dirty ? "discard" : "ask"])
+    }
+
+    func resizeScratch(_ scratch: PhotoCraftTab, layer: UInt64?, to size: [Int]) throws -> PhotoCraftTab {
+        try editScratch(scratch, layer: layer, "image.imageSize",
+                        ["width": size[0], "height": size[1], "resample": "bicubic"], newSize: size)
+    }
+
+    func editScratch(_ scratch: PhotoCraftTab, layer: UInt64?, _ method: String,
+                     _ args: [String: Any] = [:], newSize: [Int]? = nil,
+                     replacesLayer: Bool = false) throws -> PhotoCraftTab {
+        let current = try snapshot()
+        let failure = BridgeFailure("The temporary filter document changed during the handoff.")
+        guard current.active == scratch, current.activeLayer == layer, !current.hasDialog else { throw failure }
+        _ = try command(method, args)
+        return try checkScratchEdit(scratch, layer: replacesLayer ? nil : layer, newSize: newSize)
+    }
+
+    func checkScratchEdit(_ scratch: PhotoCraftTab, layer: UInt64?, newSize: [Int]? = nil) throws -> PhotoCraftTab {
+        let response = try snapshot()
+        guard let updated = response.active, updated.index == scratch.index, updated.name == scratch.name,
+              updated.path == scratch.path, updated.openStamp == scratch.openStamp,
+              updated.size == (newSize ?? scratch.size), updated.revision == scratch.revision + 1,
+              let selected = response.activeLayer, (layer == nil || selected == layer), !response.hasDialog else {
+            throw BridgeFailure("The temporary filter document changed during the handoff.")
+        }
+        return updated
+    }
+
+    func copyLayer(_ id: UInt64, from source: PhotoCraftTab, to destination: PhotoCraftTab, name: String) throws -> UInt64 {
+        let copied = try command("layer.copyToDocument", [
+            "source": source.index, "document": destination.index, "layers": [id], "name": name,
+        ])
+        guard let layers = copied["layers"] as? [UInt64], layers.count == 1, let result = layers.first else {
+            throw BridgeFailure("PhotoCraft could not verify the copied filter layer.")
+        }
+        return result
     }
 }
