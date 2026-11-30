@@ -11,6 +11,7 @@ final class EditorPanelDock: NSVisualEffectView {
     private let webView: WKWebView
     private let onClose: () -> Void
     private let onVisibilityChange: (Bool) -> Void
+    private let panelPicker: NSPopUpButton?
     private let heading: NSTextField
     private let widthButton = NSButton()
     private let toggle = NSButton()
@@ -30,7 +31,7 @@ final class EditorPanelDock: NSVisualEffectView {
     private var wideLayoutFits: Bool { panelLimit >= Self.minimumWideWidth }
     private var widthButtonLabel: String { usesWideLayout ? "Use compact panel layout" : "Use wide panel layout" }
 
-    init(webView: WKWebView, title: String, regionDescription: String? = nil, onFirstLayout: @escaping () -> Void,
+    init(webView: WKWebView, title: String, panelPicker: NSPopUpButton?, regionDescription: String? = nil, onFirstLayout: @escaping () -> Void,
          onVisibilityChange: @escaping (Bool) -> Void, onClose: @escaping () -> Void) throws {
         let env = ProcessInfo.processInfo.environment
         guard let width = env["PLUGINCRAFT_HOST_DOCK_FILE"], let rect = env["PLUGINCRAFT_HOST_DOCK_RECT_FILE"] else {
@@ -39,6 +40,7 @@ final class EditorPanelDock: NSVisualEffectView {
         requestedWidth = URL(fileURLWithPath: width)
         allocatedRect = URL(fileURLWithPath: rect)
         self.webView = webView
+        self.panelPicker = panelPicker
         self.onClose = onClose
         self.onFirstLayout = onFirstLayout
         self.onVisibilityChange = onVisibilityChange
@@ -81,6 +83,7 @@ final class EditorPanelDock: NSVisualEffectView {
         }
         webView.translatesAutoresizingMaskIntoConstraints = false
         for view in [webView, heading, widthButton, toggle, close, divider] { addSubview(view) }
+        if let panelPicker { addSubview(panelPicker) }
         NSLayoutConstraint.activate([
             webView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
             webView.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -124,7 +127,9 @@ final class EditorPanelDock: NSVisualEffectView {
         widthButton.frame = NSRect(x: bounds.width - 89, y: y + 4, width: 26, height: 26)
         heading.frame = NSRect(x: 12, y: y + 10, width: max(0, bounds.width - 108), height: 16)
         divider.frame = NSRect(x: 0, y: 0, width: 6, height: bounds.height)
-        heading.isHidden = rail
+        heading.isHidden = rail || panelPicker != nil
+        panelPicker?.frame = NSRect(x: 9, y: y + 5, width: max(0, bounds.width - 105), height: 24)
+        panelPicker?.isHidden = rail
         widthButton.isHidden = rail
         widthButton.isEnabled = wideLayoutFits || usesWideLayout
         if wideLayoutFits {
@@ -198,6 +203,10 @@ final class EditorPanelDock: NSVisualEffectView {
             configureWidthButton()
             needsLayout = true
         }
+    }
+
+    func expandForPanelRequest() {
+        if collapsed { toggleCollapsed() }
     }
 
     @objc private func toggleCollapsed() {

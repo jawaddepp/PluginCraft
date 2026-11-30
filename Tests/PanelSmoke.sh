@@ -23,6 +23,24 @@ const { entrypoints, storage } = require('uxp');
 const { app, core, imaging } = require('photoshop');
 entrypoints.setup({ panels: { test: { async show() {
     if (Math.abs(app.activeDocument.resolution - 300) > 0.1) throw new Error('The panel did not receive the image resolution.');
+    const field = document.querySelector('sp-textfield');
+    if (field.value !== 'Échantillon') throw new Error('The panel did not read the UTF-8 field value.');
+    const input = field.shadowRoot.querySelector('input');
+    let observed;
+    field.addEventListener('input', event => { observed = event.target.value; });
+    input.value = 'Synthetic text';
+    input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    if (observed !== 'Synthetic text') throw new Error('The text field did not forward input.');
+    field.disabled = true;
+    if (!input.disabled) throw new Error('The text field did not disable its input.');
+    const checkbox = document.querySelector('sp-checkbox');
+    let toggles = 0;
+    checkbox.addEventListener('change', event => { if (event.target.checked) toggles++; });
+    checkbox.click();
+    if (!checkbox.checked || toggles !== 1) throw new Error('The checkbox did not forward the native change.');
+    const slider = document.querySelector('sp-slider');
+    slider.value = 15;
+    if (slider.value !== 10) throw new Error('The slider did not apply its maximum.');
     const plugin = await storage.localFileSystem.getPluginFolder();
     const asset = await plugin.getEntry('pattern.txt');
     const value = Number(await asset.read());
@@ -81,6 +99,77 @@ entrypoints.setup({panels: {test: {
 }}});
 '''
 
+multi_script = '''
+const {entrypoints, pluginManager} = require('uxp');
+const {app, core, imaging} = require('photoshop');
+const history = [];
+const original = app.activeDocument.activeLayers[0];
+const [me] = pluginManager.plugins;
+let primaryRoot, presetsRoot;
+function check(condition, message) {
+    if (!condition) throw new Error(message);
+}
+function record(id, hook, info, root) {
+    check(info.id === id && info === entrypoints.getPanel(id), 'Incorrect panel hook context.');
+    check(root.isConnected, 'Detached panel root.');
+    history.push(id + '.' + hook);
+}
+entrypoints.setup({
+    plugin: {create() {
+        check(this.id === me.id && me.id === 'org.plugincraft.panel-test', 'Incorrect plugin ID.');
+        history.push('plugin.create');
+    }},
+    panels: {
+        primary: {
+            create(root) {
+                record('primary', 'create', this, root);
+                check(root === (document.querySelector('[data-primary]') ?? document.body), 'Incorrect primary root.');
+                primaryRoot = root;
+            },
+            async show(root) {
+                record('primary', 'show', this, root);
+                if (!presetsRoot) {
+                    let rejected = false;
+                    try { await me.showPanel('missing'); } catch { rejected = true; }
+                    check(rejected, 'Unknown entrypoint accepted.');
+                    await me.showPanel('presets');
+                    return;
+                }
+                check(root === primaryRoot && getComputedStyle(root).display !== 'none' &&
+                      getComputedStyle(presetsRoot).display === 'none', 'Incorrect active panel root.');
+                check(presetsRoot.textContent === 'Preset 213', 'Preset state was lost.');
+                check(history.join('|') === 'plugin.create|primary.create|primary.show|primary.hide|' +
+                      'presets.create|presets.show|presets.hide|primary.show', 'Incorrect lifecycle: ' + history);
+                check(app.activeDocument.activeLayers[0] === original, 'Layer session changed.');
+                await core.executeAsModal(async () => {
+                    const imageData = await imaging.createImageDataFromBuffer(new Uint8Array([213, 100, 89, 128]),
+                        {width: 1, height: 1, components: 4, colorSpace: 'RGB'});
+                    await imaging.putPixels({layerID: original.id, imageData});
+                }, {commandName: 'Apply selected preset'});
+            },
+            hide(root) { record('primary', 'hide', this, root); }
+        },
+        presets: {
+            create(root) {
+                record('presets', 'create', this, root);
+                check(root.localName === 'uxp-panel' && root !== primaryRoot, 'Incorrect presets root.');
+                const declared = document.querySelector('[data-presets]');
+                if (declared) check(root === declared && root.textContent === 'Preset library', 'Lost authored markup.');
+                presetsRoot = root;
+            },
+            async show(root) {
+                record('presets', 'show', this, root);
+                check(root === presetsRoot && getComputedStyle(root).display !== 'none' &&
+                      getComputedStyle(primaryRoot).display === 'none', 'Primary panel still visible.');
+                root.textContent = 'Preset 213';
+                await me.showPanel('primary');
+            },
+            hide(root) { record('presets', 'hide', this, root); }
+        }
+    }
+});
+'''
+
 def make_chunk(name, content):
     return struct.pack('>I', len(content)) + name + content + struct.pack('>I', zlib.crc32(name + content))
 
@@ -98,8 +187,9 @@ with tempfile.TemporaryDirectory(prefix='plugincraft-panel-') as directory:
     root = pathlib.Path(directory)
     archive = root / 'Panel.ccx'
     with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as package:
-        package.writestr('manifest.json', json.dumps(manifest))
-        package.writestr('index.html', '<!doctype html><meta charset="utf-8"><script src="main.js"></script>')
+        package.writestr('manifest.json', json.dumps({**manifest, 'id': 'df770c28'}))
+        package.writestr('index.html', '<!doctype html><sp-textfield aria-label="Sample" value="Échantillon"></sp-textfield>'
+                         '<sp-checkbox>Check</sp-checkbox><sp-slider label="Intensity" max="10"></sp-slider><script src="main.js"></script>')
         package.writestr('main.js', script)
         package.writestr('pattern.txt', '213')
     source, output = root / 'source.png', root / 'result.png'
@@ -134,6 +224,28 @@ guard pixels.width == Int(CommandLine.arguments[2]), pixels.height == Int(Comman
     subprocess.run([check, output, '1', '1', 'mask-only'], check=True)
     output.unlink()
     print('The HTML panel can hide and reopen, restore layer handles, and apply a mask-only edit.')
+
+    multi = root / 'Multiple panels.ccx'
+    multi_manifest = dict(manifest, requiredPermissions={'ipc': {'enablePluginCommunication': True}},
+                          entrypoints=[{'type': 'panel', 'id': key, 'label': label}
+                                       for key, label in [('primary', 'Main panel'), ('presets', 'Presets')]])
+    for kind, markup in [
+        ('host-created', ''),
+        ('authored', '<uxp-panel panelid="primary" data-primary>Main</uxp-panel>'
+                     '<uxp-panel panelid="presets" data-presets>Preset library</uxp-panel>'),
+    ]:
+        with zipfile.ZipFile(multi, 'w', zipfile.ZIP_DEFLATED) as package:
+            package.writestr('manifest.json', json.dumps(multi_manifest))
+            package.writestr('index.html', '<!doctype html><script src="main.js"></script><body>' + markup)
+            package.writestr('main.js', multi_script)
+        inspection = subprocess.run([app, '--inspect-ccx', multi], capture_output=True, text=True, check=True)
+        assert json.loads(inspection.stdout)['route'] == 'directPanel', inspection.stdout
+        result = subprocess.run([app, '--open-ccx-panel', multi, source, output], capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0 and output.is_file(), result.stderr
+        subprocess.run([check, output, '1', '1'], check=True)
+        output.unlink()
+        print(f'The two-panel CCX switched both ways with {kind} panel roots and applied exact RGBA.')
+
 
     write_input(source, 6001, 4000)
     result = subprocess.run([app, '--open-ccx-panel', archive, source, output], capture_output=True, text=True, timeout=30)

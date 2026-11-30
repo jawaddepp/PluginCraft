@@ -12,7 +12,7 @@ struct CCXPackage: Encodable {
         let apiVersion: Int?
     }
 
-    struct Entrypoint: Encodable {
+    struct Entrypoint: Encodable, Sendable {
         let id: String
         let type: String
         let label: String
@@ -38,7 +38,8 @@ struct CCXPackage: Encodable {
         let name: String
         let version: String
         let main: String
-        let panelID: String
+        let manifestVersion: Int
+        let entrypoints: [Entrypoint]
         let assets: [String: Data]
         let fingerprint: String
         let permissions: [String: JSONValue]
@@ -48,9 +49,9 @@ struct CCXPackage: Encodable {
         let file = try CCXFile(archive)
         let package = try inspect(file)
         let panels = package.entrypoints.filter { $0.type == "panel" }
-        guard package.targetsPhotoshop, !package.isHybrid, panels.count == 1, let panel = panels.first,
+        guard package.targetsPhotoshop, !package.isHybrid, !panels.isEmpty,
               ["html", "htm"].contains((package.main as NSString).pathExtension.lowercased()) else {
-            throw CCXError("Choose a Photoshop CCX with one HTML panel and no native add-ons.")
+            throw CCXError("Choose a Photoshop CCX with an HTML panel and no native add-ons.")
         }
         let extensions: Set<String> = ["html", "htm", "css", "js", "mjs", "json", "png", "jpg", "jpeg", "gif", "svg", "webp", "ico", "woff", "woff2", "ttf", "txt", "q8", "wasm", "mp4", "webm", "bin"]
         let memberLimit = 32 * 1_024 * 1_024
@@ -70,7 +71,8 @@ struct CCXPackage: Encodable {
         }
         guard assets[package.main]?.isEmpty == false else { throw CCXError("The CCX panel’s HTML is missing.") }
         let key = hash.finalize().map { String(format: "%02x", $0) }.joined()
-        return Panel(id: package.id, name: package.name, version: package.version, main: package.main, panelID: panel.id,
+        return Panel(id: package.id, name: package.name, version: package.version, main: package.main, manifestVersion: package.manifestVersion,
+                     entrypoints: panels,
                      assets: assets, fingerprint: key, permissions: package.requiredPermissions)
     }
 

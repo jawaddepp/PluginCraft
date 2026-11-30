@@ -83,7 +83,10 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private var webView: WKWebView?
     private var loadedNavigation: WKNavigation?
     private var desiredVisibility: Bool
+    private var selectedPanelID: String
+    private var panelPicker: NSPopUpButton?
     private var deliveredVisibility: Bool?
+    private var deliveredPanelID: String?
     private var visibilityInFlight = false
     private var networkTasks: [UUID: Task<Void, Never>] = [:]
     private var subjectMaskWork: Task<Data, Error>?
@@ -97,6 +100,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
          apply: (@Sendable (Data) throws -> Void)? = nil,
          onFinish: @escaping @MainActor (Result<Data?, Error>) -> Void) {
         self.panel = panel
+        self.selectedPanelID = panel.entrypoints[0].id
         self.width = image.width
         self.height = image.height
         self.dpi = resolution ?? image.dpiWidth
@@ -132,16 +136,28 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             let height: Int
             let dpi: Double
             let layerName: String
-            let panelID: String
+            let pluginID: String
+            let pluginName: String
+            let pluginVersion: String
+            let manifestVersion: Int
+            let panels: [CCXPackage.Entrypoint]
             let assets: [String]
             let permissions: [String: JSONValue]
             let persistentApply: Bool
         }
-        let config = Configuration(width: width, height: height, dpi: dpi, layerName: "PhotoCraft layer", panelID: panel.panelID,
+        let config = Configuration(width: width, height: height, dpi: dpi, layerName: "PhotoCraft layer", pluginID: panel.id,
+                                   pluginName: panel.name, pluginVersion: panel.version,
+                                   manifestVersion: panel.manifestVersion, panels: panel.entrypoints,
                                    assets: panel.assets.keys.sorted(), permissions: panel.permissions, persistentApply: apply != nil)
         let json = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
         controller.addUserScript(WKUserScript(source: "globalThis.pluginCraftConfig = \(json);", injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        for resource in ["bootstrap", "photoshop", "uxp"] {
+        var resources = ["bootstrap", "photoshop", "uxp"]
+        // This package expects the UXP host to register these widgets. Other panels
+        // may register their own Spectrum Web Components after navigation starts.
+        if panel.id == "df770c28" {
+            resources += ["spectrum-textfield", "spectrum-controls"]
+        }
+        for resource in resources {
             guard let path = Bundle.main.url(forResource: resource, withExtension: "js", subdirectory: "PanelRuntime") else {
                 throw PanelError("The UXP panel runtime is missing. Rebuild PluginCraft.")
             }
@@ -157,6 +173,23 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         location.host = "panel"
         location.path = "/" + panel.main
         guard let url = location.url else { throw PanelError("The CCX has an invalid panel URL.") }
+        if panel.entrypoints.count > 1 {
+            let picker = NSPopUpButton(frame: .zero, pullsDown: false)
+            picker.controlSize = .small
+            picker.lineBreakMode = .byTruncatingTail
+            picker.setAccessibilityLabel("Panel entrypoint")
+            picker.toolTip = regionDescription
+            for entry in panel.entrypoints {
+                let title = regionDescription == nil ? entry.label : "\(entry.label) — Layer region"
+                let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                item.representedObject = entry.id
+                picker.menu?.addItem(item)
+            }
+            picker.selectItem(at: 0)
+            picker.target = self
+            picker.action = #selector(panelPicked(_:))
+            panelPicker = picker
+        }
         if let editorWindowNumber {
             guard let editor = NSApp.window(withWindowNumber: editorWindowNumber), let content = editor.contentView else {
                 throw PanelError("The PhotoCraft editor window is no longer open.")
@@ -167,7 +200,23 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                                   styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
             window.title = "\(panel.name) — PluginCraft"
             window.minSize = NSSize(width: 360, height: 440)
-            window.contentView = webView
+            if let panelPicker, let content = window.contentView {
+                for view in [panelPicker, webView] {
+                    view.translatesAutoresizingMaskIntoConstraints = false
+                    content.addSubview(view)
+                }
+                NSLayoutConstraint.activate([
+                    panelPicker.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 8),
+                    panelPicker.topAnchor.constraint(equalTo: content.topAnchor, constant: 6),
+                    panelPicker.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -8),
+                    webView.topAnchor.constraint(equalTo: panelPicker.bottomAnchor, constant: 6),
+                    webView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+                    webView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                    webView.bottomAnchor.constraint(equalTo: content.bottomAnchor)
+                ])
+            } else {
+                window.contentView = webView
+            }
             window.delegate = self
             window.isReleasedWhenClosed = false
             self.window = window
@@ -179,7 +228,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     }
 
     private func embed(_ webView: WKWebView, url: URL, in content: NSView, editor: NSWindow) throws {
-        let dock = try EditorPanelDock(webView: webView, title: panel.name, regionDescription: regionDescription,
+        let dock = try EditorPanelDock(webView: webView, title: panel.name, panelPicker: panelPicker, regionDescription: regionDescription,
                                        onFirstLayout: { [weak editor, weak webView] in
             NSApp.activate(ignoringOtherApps: true)
             editor?.makeKeyAndOrderFront(nil)
@@ -194,6 +243,16 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         embeddedView = dock
         NotificationCenter.default.addObserver(self, selector: #selector(editorWillClose),
                                                name: NSWindow.willCloseNotification, object: editor)
+    }
+
+    @objc private func panelPicked(_ sender: NSPopUpButton) {
+        if let id = sender.selectedItem?.representedObject as? String { selectPanel(id) }
+    }
+
+    private func selectPanel(_ id: String) {
+        selectedPanelID = id
+        if let panelPicker { panelPicker.selectItem(at: panelPicker.indexOfItem(withRepresentedObject: id)) }
+        syncPanelVisibility()
     }
 
     @objc private func editorWillClose() { end(.success(nil)) }
@@ -215,8 +274,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         finished = true
         NotificationCenter.default.removeObserver(self)
         if let webView, loadedNavigation != nil {
-            // Hide is best effort on close; a panel's async callback must not block teardown.
-            webView.evaluateJavaScript("void globalThis.pluginCraftHidePanel()", completionHandler: nil)
+            // Give teardown hooks a chance to run without waiting for plugin callbacks on close.
+            webView.evaluateJavaScript("void globalThis.pluginCraftDestroyPanels()", completionHandler: nil)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { withExtendedLifetime(webView) {} }
         }
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "pluginCraft", contentWorld: .page)
@@ -260,16 +319,18 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     }
 
     private func syncPanelVisibility() {
-        guard !finished, !visibilityInFlight, deliveredVisibility != desiredVisibility,
+        guard !finished, !visibilityInFlight, (deliveredVisibility != desiredVisibility || deliveredPanelID != selectedPanelID),
               let navigation = loadedNavigation, let webView else { return }
         visibilityInFlight = true
         let visible = desiredVisibility
-        let script = "return await (visible ? globalThis.pluginCraftShowPanel() : globalThis.pluginCraftHidePanel())"
-        webView.callAsyncJavaScript(script, arguments: ["visible": visible], in: nil, in: .page) { [weak self] result in
+        let id = selectedPanelID
+        let script = "return await (visible ? globalThis.pluginCraftShowPanel(id) : globalThis.pluginCraftHidePanel())"
+        webView.callAsyncJavaScript(script, arguments: ["visible": visible, "id": id], in: nil, in: .page) { [weak self] result in
             guard let self, !self.finished, self.loadedNavigation === navigation else { return }
             self.visibilityInFlight = false
             switch result {
             case .success:
+                self.deliveredPanelID = id
                 self.deliveredVisibility = visible
                 self.syncPanelVisibility()
             case .failure(let error):
@@ -366,6 +427,15 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
 
     private func handle(_ operation: String, parameters p: [String: Any]) throws -> Any {
         switch operation {
+        case "showPanel":
+            guard case .object(let ipc) = panel.permissions["ipc"], case .boolean(true) = ipc["enablePluginCommunication"],
+                  let id = p["id"] as? String, panel.entrypoints.contains(where: { $0.id == id }) else {
+                throw PanelError("This panel cannot open the requested entrypoint.")
+            }
+            selectPanel(id)
+            embeddedView?.expandForPanelRequest()
+            window?.deminiaturize(nil)
+            return true
         case "pixels": return try chunk(pixels, p)
         case "assetRead":
             guard let path = p["path"] as? String, let asset = panel.assets[path] else { throw PanelError("Panel asset not found.") }
@@ -451,17 +521,9 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     }
 
     private func networkRequest(_ p: [String: Any]) throws -> URLRequest {
-        guard let address = p["url"] as? String, address.utf8.count <= 4_096,
-              let parts = URLComponents(string: address), let url = parts.url,
-              parts.scheme?.lowercased() == "https", parts.user == nil, parts.password == nil,
-              let host = parts.host?.lowercased(), host == "hldjbtfrlenmwfyzorpa.supabase.co",
-              parts.port == nil || parts.port == 443,
-              case .object(let network) = panel.permissions["network"], case .array(let domains) = network["domains"],
-              domains.contains(where: {
-                  guard case .string(let value) = $0, let allowed = URLComponents(string: value) else { return false }
-                  return allowed.scheme?.lowercased() == "https" && allowed.host?.lowercased() == host &&
-                    (allowed.port == nil || allowed.port == 443) && ["", "/"].contains(allowed.path)
-              }), let method = p["method"] as? String, ["GET", "POST", "HEAD"].contains(method) else {
+        guard let address = p["url"] as? String,
+              let url = PanelNetworkPolicy.requestURL(address, packageID: panel.id, permissions: panel.permissions),
+              let method = p["method"] as? String, ["GET", "POST", "HEAD"].contains(method) else {
             throw PanelError("The panel has no permission for this network request.")
         }
         var request = URLRequest(url: url, timeoutInterval: 20)
@@ -628,8 +690,10 @@ private final class PanelAssets: NSObject, WKURLSchemeHandler {
             task.didFailWithError(PanelError("Panel asset not found."))
             return
         }
-        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-        task.didReceive(URLResponse(url: url, mimeType: mime, expectedContentLength: data.count, textEncodingName: nil))
+        let type = UTType(filenameExtension: url.pathExtension)
+        let mime = type?.preferredMIMEType ?? "application/octet-stream"
+        let textEncoding = type?.conforms(to: .text) == true ? "utf-8" : nil
+        task.didReceive(URLResponse(url: url, mimeType: mime, expectedContentLength: data.count, textEncodingName: textEncoding))
         task.didReceive(data)
         task.didFinish()
     }

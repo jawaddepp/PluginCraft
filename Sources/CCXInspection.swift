@@ -11,7 +11,7 @@ struct CCXInspection: Encodable {
         var explanation: String {
             switch self {
             case .directPanel:
-                "PluginCraft can open this HTML panel from the CCX directly. Features depend on the supported UXP and Photoshop APIs."
+                "PluginCraft can open the HTML panels declared by this CCX. Features depend on the supported UXP and Photoshop APIs."
             case .directCommand:
                 "This package declares JavaScript commands. Commands using the supported Photoshop imaging APIs can run directly in PluginCraft."
             case .requiresPhotoshopUXP:
@@ -37,7 +37,7 @@ struct CCXInspection: Encodable {
         } else if package.main.lowercased().hasSuffix(".js"), package.entrypoints.contains(where: { $0.type == "command" }) {
             route = .directCommand
         } else if ["html", "htm"].contains((package.main as NSString).pathExtension.lowercased()),
-                  package.entrypoints.filter({ $0.type == "panel" }).count == 1 {
+                  package.entrypoints.contains(where: { $0.type == "panel" }) {
             route = .directPanel
         } else {
             route = .requiresPhotoshopUXP

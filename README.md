@@ -101,7 +101,9 @@ The command line can run the same CCX on an 8-bit RGB PNG, with an optional fina
 
 Choose **Run Filter Archive…** or **PhotoCraft → Services → PluginCraft: Filter Archive**, then select the original `Filter-Archive.ccx` from your purchase once. PluginCraft opens the original HTML, scripts, and bundled assets in a local WebKit window. Sign in through the panel’s original SesoHQ flow. Apply returns the panel’s result as one PhotoCraft layer. The Affinity package remains available through **Run Filter Archive (Affinity ZIP)…**.
 
-The HTML host supports one non-native panel per CCX, a 24-megapixel RGBA8 canvas, virtual Photoshop layers and preview writes, and plugin-private settings scoped to the package contents. SesoHQ sign-in uses the manifest-declared vendor HTTPS service through the host. Filter Archive’s Rim Light direction controls and repeated layer output were verified in the embedded panel. For an opaque source image, the host uses Apple Vision on macOS 14 or newer for Rim Light’s subject mask. Compatibility with other licensed effects and nested vendor webviews is unverified.
+The HTML host supports CCX packages with multiple non-native panels, a 24-megapixel RGBA8 canvas, virtual Photoshop layers and preview writes, and plugin-private settings scoped to the package contents. Use the panel selector in the header to switch between the package’s panels. SesoHQ sign-in uses the manifest-declared vendor HTTPS service through the host. Filter Archive’s Rim Light direction controls and repeated layer output were verified in the embedded panel. For an opaque source image, the host uses Apple Vision on macOS 14 or newer for Rim Light’s subject mask. Compatibility with other licensed effects and nested vendor webviews is unverified.
+
+Texturelabs Retratone 1.0.6 opens to its license form in the embedded panel. The host supports its text, checkbox, and slider controls and the package’s declared activation hosts. License activation, Apply, and editable results remain unverified.
 
 Open a panel with a local PNG to test outside PhotoCraft. Exit status 3 means the panel was closed without applying.
 

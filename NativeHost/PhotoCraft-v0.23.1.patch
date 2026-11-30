@@ -151,7 +151,7 @@ index 59bd768..7b703a1 100644
 +}
 +
 diff --git a/crates/engine/src/cmd/layer_copy_cmds.rs b/crates/engine/src/cmd/layer_copy_cmds.rs
-index f8a4f06..0988a63 100644
+index f8a4f06..2d63ea4 100644
 --- a/crates/engine/src/cmd/layer_copy_cmds.rs
 +++ b/crates/engine/src/cmd/layer_copy_cmds.rs
 @@ -213,0 +214,25 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
@@ -189,18 +189,140 @@ index f8a4f06..0988a63 100644
 +    {
 +        return Err(bad("PluginCraft needs one pixel result and top-level destination pixel layers"));
 +    }
-@@ -318,0 +352,6 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -286,0 +320 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
++    crate::smart_cmds::embed_psd_smart_sources(&sdoc.metadata, &mut copies.layers);
+@@ -318,0 +353,6 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
 +        // The result and visibility changes commit together. If adapting or inserting the result
 +        // fails, the original content and visibility survive.
 +        for id in hide {
 +            let layer = doc.layer_mut(*id).ok_or(EngineError::NoLayer(*id))?;
 +            layer.visible = false;
 +        }
-@@ -321 +360,3 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -321 +361,3 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
 -        let mut above = *active;
 +        // A destination selection can change without editing the document. Keep the result at
 +        // the replaced layer's stack location even if a different layer is now selected there.
 +        let mut above = hide.last().copied().or(*active);
+diff --git a/crates/engine/src/cmd/layer_copy_cmds/tests.rs b/crates/engine/src/cmd/layer_copy_cmds/tests.rs
+index ba97625..26956e5 100644
+--- a/crates/engine/src/cmd/layer_copy_cmds/tests.rs
++++ b/crates/engine/src/cmd/layer_copy_cmds/tests.rs
+@@ -0,0 +1,2 @@
++use std::sync::Arc;
++
+@@ -2 +4 @@ use photocraft_color::{ColorMode, PixelFormat, SampleType};
+-use photocraft_doc::{Document, LayerContent, LayerId, Pattern};
++use photocraft_doc::{Document, LayerContent, LayerId, Pattern, SmartContentsId, SmartSource};
+@@ -103,0 +106,54 @@ fn copies_the_selected_layers_above_the_destinations_active_layer_in_one_step()
++#[test]
++fn copying_a_psd_group_keeps_shared_smart_contents_editable() {
++    let (mut s, paint) = two_docs(40, 30, 8);
++    s.execute("layer.smartObjects.convertToSmartObject", json!({"layer": paint.0})).unwrap();
++    let smart = s.active().unwrap().active_layer.unwrap();
++    s.execute("layer.duplicate", json!({"name": "Ink instance"})).unwrap();
++    s.execute("layer.select", json!({"layer": smart.0, "mode": "add"})).unwrap();
++    s.execute("layer.groupLayers", json!({"name": "Ink"})).unwrap();
++
++    // A real PSD round trip stores the common embedded file in a document-level block.
++    let psd = photocraft_io::export(doc(&s, 0), "ink.psd", &Default::default()).unwrap();
++    let mut imported = photocraft_io::import("ink.psd", &psd.bytes).unwrap().document;
++    let group = imported.layers.last_mut().unwrap();
++    let group_id = group.id;
++    let children = group.children_mut().unwrap();
++    assert_eq!(children.len(), 2);
++    let embedded_id = children[0].id;
++    assert!(matches!(&children[0].content, LayerContent::Smart(smart) if matches!(smart.source, SmartSource::Linked { .. })));
++    let mut external = children[0].duplicate();
++    let LayerContent::Smart(linked) = &mut external.content else { panic!("expected a Smart Object") };
++    let external_source = SmartSource::Linked { path: "external-ink.psd".into() };
++    linked.contents_id = SmartContentsId::fresh();
++    linked.source = external_source.clone();
++    crate::smart_cmds::detach_psd(&mut external);
++    children.push(external);
++    let expected = crate::smart_cmds::contents_of(&imported, embedded_id).unwrap();
++    let source = s.add_document(imported, None);
++    let before = s.documents()[source].doc.clone();
++    let history = s.documents()[1].history.past_len();
++
++    let result = s.execute("layer.copyToDocument", json!({"source": source, "document": 1, "layers": [group_id.0]})).unwrap();
++    let group_id = copied(&result);
++    let dest = doc(&s, 1);
++    let children = dest.layer(group_id).unwrap().children().unwrap();
++    assert_eq!(children.len(), 3);
++    let first = crate::smart_cmds::contents_of(dest, children[0].id).unwrap();
++    let second = crate::smart_cmds::contents_of(dest, children[1].id).unwrap();
++    assert_eq!(first, expected);
++    assert_eq!(second, expected);
++    assert!(Arc::ptr_eq(&first.1, &second.1), "instances share one copied payload");
++    assert!(matches!(&children[2].content, LayerContent::Smart(smart) if smart.source == external_source));
++    assert!(Arc::ptr_eq(&s.documents()[source].doc, &before));
++    assert_eq!(s.documents()[1].history.past_len(), history + 1);
++
++    assert!(s.undo());
++    assert!(doc(&s, 1).layer(group_id).is_none());
++    assert!(s.redo());
++    let dest = doc(&s, 1);
++    let restored_id = dest.layer(group_id).unwrap().children().unwrap()[0].id;
++    assert_eq!(crate::smart_cmds::contents_of(dest, restored_id).unwrap(), expected);
++    let contents = s.execute("layer.smartObjects.editContents", json!({"layer": restored_id.0})).unwrap();
++    assert_eq!(contents["parentLayer"], restored_id.0);
++}
++
+diff --git a/crates/engine/src/cmd/smart_cmds.rs b/crates/engine/src/cmd/smart_cmds.rs
+index 5832fb5..18d1474 100644
+--- a/crates/engine/src/cmd/smart_cmds.rs
++++ b/crates/engine/src/cmd/smart_cmds.rs
+@@ -209,0 +210 @@ pub(crate) use source::{restore_unrendered, take_caches, vector_scale};
++pub(crate) use unpack::embed_psd_smart_sources;
+diff --git a/crates/engine/src/cmd/smart_cmds/unpack.rs b/crates/engine/src/cmd/smart_cmds/unpack.rs
+index e6ce545..573b6bc 100644
+--- a/crates/engine/src/cmd/smart_cmds/unpack.rs
++++ b/crates/engine/src/cmd/smart_cmds/unpack.rs
+@@ -6,0 +7 @@
++use std::collections::HashMap;
+@@ -42 +42,0 @@ fn contents(s: &Session, doc: &Document, sm: &SmartObject, intent: Intent, bpc:
+-        embed_nested(&src.metadata, l);
+@@ -43,0 +44 @@ fn contents(s: &Session, doc: &Document, sm: &SmartObject, intent: Intent, bpc:
++    embed_psd_smart_sources(&src.metadata, &mut layers);
+@@ -47,12 +48,5 @@ fn contents(s: &Session, doc: &Document, sm: &SmartObject, intent: Intent, bpc:
+-/// Nested PSD placed layers find their files in the contents' own global blocks, which stay
+-/// behind: embed those sources so the nested smart objects keep rendering in the document.
+-fn embed_nested(meta: &Metadata, l: &mut Layer) {
+-    let found = match &l.content {
+-        LayerContent::Smart(SmartObject { source: SmartSource::Linked { path }, .. }) => photocraft_io::linked::find_linked_file(meta, path),
+-        _ => None,
+-    };
+-    if let Some(f) = found {
+-        if let LayerContent::Smart(sm) = &mut l.content {
+-            sm.source = SmartSource::Embedded { file_name: f.file_name, bytes: Arc::new(f.bytes) };
+-        }
+-        detach_psd(l);
++/// Keep PSD Smart Objects editable when moving layers without their document's global blocks.
++/// Only resolve embedded payloads from the source metadata. Real external links stay linked.
++pub(crate) fn embed_psd_smart_sources(meta: &Metadata, layers: &mut [Layer]) {
++    if meta.psd_global_blocks.is_empty() {
++        return;
+@@ -60,2 +54,16 @@ fn embed_nested(meta: &Metadata, l: &mut Layer) {
+-    for c in l.children_mut().into_iter().flatten() {
+-        embed_nested(meta, c);
++    fn embed(meta: &Metadata, layers: &mut [Layer], sources: &mut HashMap<String, Option<SmartSource>>) {
++        for layer in layers {
++            if let LayerContent::Smart(smart) = &mut layer.content
++                && let SmartSource::Linked { path } = &smart.source
++                && let Some(source) = sources.entry(path.clone()).or_insert_with(|| {
++                    photocraft_io::linked::find_linked_file(meta, path)
++                        .map(|file| SmartSource::Embedded { file_name: file.file_name, bytes: Arc::new(file.bytes) })
++                })
++            {
++                smart.source = source.clone();
++                detach_psd(layer);
++            }
++            if let Some(children) = layer.children_mut() {
++                embed(meta, children, sources);
++            }
++        }
+@@ -62,0 +71 @@ fn embed_nested(meta: &Metadata, l: &mut Layer) {
++    embed(meta, layers, &mut HashMap::new());
 diff --git a/crates/engine/src/doc_state.rs b/crates/engine/src/doc_state.rs
 index 5137fa8..d004c7f 100644
 --- a/crates/engine/src/doc_state.rs

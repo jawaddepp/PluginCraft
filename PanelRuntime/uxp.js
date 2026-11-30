@@ -128,14 +128,63 @@
         }
     });
 
+    const firstID = job.panels[0].id;
+    const infos = new Map(job.panels.map(({id, label}) => [id, Object.freeze({id, label, title: label})]));
+    const plugin = Object.freeze({
+        id: job.pluginID, name: job.pluginName, version: job.pluginVersion, enabled: true,
+        manifest: Object.freeze({ panels: job.panels.map(({id, label}) => ({panelId: id, label})) }),
+        async showPanel(id) { await request('showPanel', {id}); }
+    });
+    const pluginManager = Object.freeze({
+        plugins: Object.freeze(job.permissions?.ipc?.enablePluginCommunication === true ? [plugin] : [])
+    });
+
     let registration;
-    let created = false;
-    let shown = false;
+    let pluginCreated = false;
+    const roots = new Map();
+    const created = new Set();
+    let shownID = null;
+    let lastID = firstID;
     let lifecycle = Promise.resolve();
 
-    function currentPanel() {
+    function prepareRoots() {
+        if (roots.size) return;
+        const declared = new Map(Array.from(document.querySelectorAll('uxp-panel[panelid]'),
+            root => [root.getAttribute('panelid'), root]));
+        const primary = declared.get(firstID) ?? document.body;
+        roots.set(firstID, primary);
+        if (infos.size === 1) return;
+        const style = document.createElement('style');
+        style.textContent = 'uxp-panel { display: block } [data-plugincraft-inactive] { display: none !important }';
+        document.head.appendChild(style);
+        for (const id of infos.keys()) {
+            if (id === firstID) continue;
+            const root = declared.get(id) ?? document.createElement('uxp-panel');
+            root.setAttribute('panelid', id);
+            root.toggleAttribute('data-plugincraft-inactive', true);
+            // Keep an author's markup in place unless hiding the primary root would hide it too.
+            if (!root.isConnected || primary.contains(root)) primary.after(root);
+            roots.set(id, root);
+        }
+    }
+
+    function handlers(id) {
         const panels = registration?.panels;
-        return panels && (job.panelID ? panels[job.panelID] : Object.values(panels)[0]);
+        return panels && Object.hasOwn(panels, id) ? panels[id] : undefined;
+    }
+
+    function panelEvent(id, type) {
+        return Object.assign(new Event(type, {bubbles: true}), {
+            panelId: id, panel: infos.get(id), node: roots.get(id), eventName: type
+        });
+    }
+
+    async function invoke(id, name) {
+        const panel = handlers(id);
+        const handler = typeof panel === 'function' && name === 'show' ? panel : panel?.[name];
+        if (!handler) return;
+        const argument = job.manifestVersion < 5 ? panelEvent(id, 'uxp' + name + 'panel') : roots.get(id);
+        await handler.call(infos.get(id), argument);
     }
 
     function transition(work) {
@@ -144,38 +193,59 @@
         return action;
     }
 
-    globalThis.pluginCraftShowPanel = () => transition(async () => {
-        if (!registration) return false;
-        if (shown) return true;
-        const panel = currentPanel();
-        if (!created) {
-            await registration.plugin?.create?.();
-            await panel?.create?.(document.body);
-            created = true;
+    async function hide() {
+        if (shownID === null) return false;
+        const id = shownID;
+        await invoke(id, 'hide');
+        const root = roots.get(id);
+        root.dispatchEvent(panelEvent(id, 'uxphidepanel'));
+        if (infos.size > 1) root.toggleAttribute('data-plugincraft-inactive', true);
+        shownID = null;
+        return true;
+    }
+
+    globalThis.pluginCraftShowPanel = (id = lastID) => transition(async () => {
+        if (!infos.has(id)) throw new Error('Unknown panel entrypoint.');
+        if (shownID === id) return true;
+        prepareRoots();
+        await hide();
+        if (infos.size > 1) {
+            for (const [key, root] of roots) root.toggleAttribute('data-plugincraft-inactive', key !== id);
         }
-        await panel?.show?.(document.body);
-        document.dispatchEvent(new Event('uxpshowpanel'));
-        shown = true;
+        if (!pluginCreated) {
+            const hooks = registration?.plugin;
+            const create = typeof hooks === 'function' ? hooks : hooks?.create;
+            await create?.call(plugin);
+            pluginCreated = true;
+        }
+        if (!created.has(id)) {
+            await invoke(id, 'create');
+            created.add(id);
+        }
+        lastID = id;
+        await invoke(id, 'show');
+        shownID = id;
+        roots.get(id).dispatchEvent(panelEvent(id, 'uxpshowpanel'));
         return true;
     });
 
-    globalThis.pluginCraftHidePanel = () => transition(async () => {
-        if (!shown) return false;
-        const panel = currentPanel();
-        await panel?.hide?.();
-        document.dispatchEvent(new Event('uxphidepanel'));
-        shown = false;
-        return true;
+    globalThis.pluginCraftHidePanel = () => transition(hide);
+    globalThis.pluginCraftDestroyPanels = () => transition(async () => {
+        await hide();
+        for (const id of created) await invoke(id, 'destroy');
+        if (pluginCreated) await registration?.plugin?.destroy?.call(plugin);
     });
 
-    globalThis.pluginCraftInvokePanelMenu = (id) => currentPanel()?.invokeMenu?.(id);
+    globalThis.pluginCraftInvokePanelMenu = (item) =>
+        handlers(shownID)?.invokeMenu?.call(infos.get(shownID), item);
 
     const entrypoints = Object.freeze({
-        setup(value) { registration = value; }
+        setup(value) { registration = value; },
+        getPanel(id) { return infos.get(id) ?? null; }
     });
 
     const uxp = Object.freeze({
-        entrypoints,
+        entrypoints, pluginManager,
         host: Object.freeze({ name: 'PluginCraft', uiLocale: navigator.language || 'en' }),
         // The panel-only nested webview API introduced in UXP 8 isn't part of this shim.
         versions: Object.freeze({ uxp: '7.0.0-pluginCraft' }),
