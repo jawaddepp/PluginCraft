@@ -7,7 +7,7 @@ struct UXPPanelHost {
     static let maxPixels = 4_000_000
     let panel: CCXPackage.Panel
 
-    func apply(input: URL, output: URL) throws -> Bool {
+    func apply(input: URL, output: URL, editorWindowNumber: Int? = nil) throws -> Bool {
         let image = try UXPPixels(input: input)
         guard image.height <= Self.maxPixels / image.width else { throw PanelError("HTML panels currently support canvases up to 4 megapixels.") }
         let result = PanelResult()
@@ -16,7 +16,8 @@ struct UXPPanelHost {
         let height = image.height
         let pixels = image.rgba
         DispatchQueue.main.async {
-            PanelWindow(panel: panel, width: width, height: height, pixels: pixels, result: result).open()
+            PanelWindow(panel: panel, width: width, height: height, pixels: pixels,
+                        result: result, editorWindowNumber: editorWindowNumber).open()
         }
         guard let rgba = try result.wait() else { return false }
         try image.save(rgba: rgba, output: output)
@@ -56,17 +57,20 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private let height: Int
     private let pixels: Data
     private let result: PanelResult
+    private let editorWindowNumber: Int?
     private var window: NSWindow?
+    private var embeddedView: NSView?
     private var webView: WKWebView?
     private var committed: Data?
     private var finished = false
 
-    init(panel: CCXPackage.Panel, width: Int, height: Int, pixels: Data, result: PanelResult) {
+    init(panel: CCXPackage.Panel, width: Int, height: Int, pixels: Data, result: PanelResult, editorWindowNumber: Int?) {
         self.panel = panel
         self.width = width
         self.height = height
         self.pixels = pixels
         self.result = result
+        self.editorWindowNumber = editorWindowNumber
     }
 
     func open() {
@@ -110,32 +114,85 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1_120, height: 760),
-                              styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
-        window.title = "\(panel.name) — PluginCraft"
-        window.minSize = NSSize(width: 360, height: 440)
-        window.contentView = webView
-        window.delegate = self
-        window.isReleasedWhenClosed = false
-        self.window = window
         self.webView = webView
         var location = URLComponents()
         location.scheme = Self.scheme
         location.host = "panel"
         location.path = "/" + panel.main
         guard let url = location.url else { throw PanelError("The CCX has an invalid panel URL.") }
-        window.center()
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        if let editorWindowNumber {
+            guard let editor = NSApp.window(withWindowNumber: editorWindowNumber), let content = editor.contentView else {
+                throw PanelError("The PhotoCraft editor window is no longer open.")
+            }
+            embed(webView, in: content, editor: editor)
+        } else {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1_120, height: 760),
+                                  styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+            window.title = "\(panel.name) — PluginCraft"
+            window.minSize = NSSize(width: 360, height: 440)
+            window.contentView = webView
+            window.delegate = self
+            window.isReleasedWhenClosed = false
+            self.window = window
+            window.center()
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        }
         webView.load(URLRequest(url: url))
     }
+
+    private func embed(_ webView: WKWebView, in content: NSView, editor: NSWindow) {
+        let dock = NSVisualEffectView()
+        dock.material = .sidebar
+        dock.blendingMode = .withinWindow
+        dock.translatesAutoresizingMaskIntoConstraints = false
+        dock.setAccessibilityLabel("PluginCraft panel")
+        let title = NSTextField(labelWithString: panel.name)
+        title.font = .systemFont(ofSize: 13, weight: .semibold)
+        title.lineBreakMode = .byTruncatingTail
+        let close = NSButton(title: "Close", target: self, action: #selector(closeEmbeddedPanel))
+        close.bezelStyle = .rounded
+        close.controlSize = .small
+        for view in [title, close, webView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            dock.addSubview(view)
+        }
+        let preferred = dock.widthAnchor.constraint(equalToConstant: 480)
+        preferred.priority = .defaultHigh
+        content.addSubview(dock, positioned: .above, relativeTo: nil)
+        NSLayoutConstraint.activate([
+            dock.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            dock.topAnchor.constraint(equalTo: content.topAnchor, constant: 54),
+            dock.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            dock.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor, multiplier: 0.72), preferred,
+            title.leadingAnchor.constraint(equalTo: dock.leadingAnchor, constant: 12),
+            title.centerYAnchor.constraint(equalTo: close.centerYAnchor),
+            title.trailingAnchor.constraint(lessThanOrEqualTo: close.leadingAnchor, constant: -8),
+            close.trailingAnchor.constraint(equalTo: dock.trailingAnchor, constant: -10),
+            close.topAnchor.constraint(equalTo: dock.topAnchor, constant: 7),
+            webView.topAnchor.constraint(equalTo: close.bottomAnchor, constant: 7),
+            webView.leadingAnchor.constraint(equalTo: dock.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: dock.trailingAnchor),
+            webView.bottomAnchor.constraint(equalTo: dock.bottomAnchor),
+        ])
+        embeddedView = dock
+        NotificationCenter.default.addObserver(self, selector: #selector(editorWillClose),
+                                               name: NSWindow.willCloseNotification, object: editor)
+        editor.makeFirstResponder(webView)
+    }
+
+    @objc private func closeEmbeddedPanel() { end(.success(nil)) }
+    @objc private func editorWillClose() { end(.success(nil)) }
 
     func windowWillClose(_ notification: Notification) { end(.success(nil), close: false) }
 
     private func end(_ outcome: Result<Data?, Error>, close: Bool = true) {
         guard !finished else { return }
         finished = true
+        NotificationCenter.default.removeObserver(self)
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "pluginCraft", contentWorld: .page)
+        embeddedView?.removeFromSuperview()
+        embeddedView = nil
         if close { window?.close() }
         webView = nil
         window = nil

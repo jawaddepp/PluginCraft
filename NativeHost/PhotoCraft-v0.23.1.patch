@@ -1,0 +1,36 @@
+diff --git a/apps/photocraft/Cargo.toml b/apps/photocraft/Cargo.toml
+index 4130022..acbec17 100644
+--- a/apps/photocraft/Cargo.toml
++++ b/apps/photocraft/Cargo.toml
+@@ -13,0 +14,2 @@ heif = ["photocraft-codecs/heif"]
++# Enables the PluginCraft entry in the native macOS Filter menu.
++plugincraft = []
+diff --git a/apps/photocraft/src/mac_menu.rs b/apps/photocraft/src/mac_menu.rs
+index aea0057..22d9348 100644
+--- a/apps/photocraft/src/mac_menu.rs
++++ b/apps/photocraft/src/mac_menu.rs
+@@ -24,0 +25,3 @@ use photocraft_ui_egui::native_menu::{self, Backend, Chord, Event, MenuBar, Menu
++#[cfg(feature = "plugincraft")]
++const PLUGINCRAFT_OPEN_CCX: &str = "org.plugincraft.openCCX";
++
+@@ -142,0 +146,7 @@ impl MacMenu {
++                    #[cfg(feature = "plugincraft")]
++                    if children.iter().any(|node| matches!(node, Node::Item(item) if item.id == "plugin.install")) {
++                        let _ = s.append(&PredefinedMenuItem::separator());
++                        let enabled = std::env::var_os("PLUGINCRAFT_HOST_COMMAND_FILE").is_some_and(|path| !path.is_empty());
++                        let item = MenuItem::with_id(PLUGINCRAFT_OPEN_CCX, "Open Photoshop CCX…", enabled, None);
++                        let _ = s.append(&item);
++                    }
+@@ -229,0 +240,12 @@ impl Backend for MacMenu {
++            #[cfg(feature = "plugincraft")]
++            if chosen.id == PLUGINCRAFT_OPEN_CCX {
++                // The bundled AppKit integration consumes this marker on its main run loop.
++                // Use create_new so a stale or redirected path is never overwritten.
++                let Some(path) = std::env::var_os("PLUGINCRAFT_HOST_COMMAND_FILE").filter(|path| !path.is_empty()) else { continue };
++                if let Err(error) = std::fs::OpenOptions::new().write(true).create_new(true).open(path)
++                    && error.kind() != std::io::ErrorKind::AlreadyExists
++                {
++                    log::warn!("couldn't open PluginCraft: {error}");
++                }
++                continue;
++            }
