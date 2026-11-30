@@ -117,8 +117,9 @@ private struct PhotoCraftTab: Equatable {
     let size: [Int]
     let revision: UInt64
     let dirty: Bool
+    let contentStamp: UInt64?
 
-    init?(_ data: [String: Any]) {
+    init?(_ data: [String: Any], contentStamp: UInt64?) {
         guard let index = data["index"] as? Int, let name = data["name"] as? String,
               let width = data["width"] as? Int, let height = data["height"] as? Int,
               let revision = data["revision"] as? UInt64, let dirty = data["dirty"] as? Bool else {
@@ -130,10 +131,13 @@ private struct PhotoCraftTab: Equatable {
         size = [width, height]
         self.revision = revision
         self.dirty = dirty
+        self.contentStamp = contentStamp
     }
 
-    func identifiesSameRevision(as other: PhotoCraftTab) -> Bool {
-        name == other.name && path == other.path && size == other.size && revision == other.revision
+    func identifiesOriginalVersion(as original: PhotoCraftTab) -> Bool {
+        guard name == original.name, path == original.path, size == original.size else { return false }
+        if let expected = original.contentStamp { return contentStamp == expected }
+        return revision == original.revision
     }
 }
 
@@ -149,7 +153,10 @@ private struct PhotoCraftSnapshot {
     init(_ data: [String: Any]) {
         let session = data["session"] as? [String: Any] ?? [:]
         let rows = session["documents"] as? [[String: Any]] ?? []
-        let tabs = rows.compactMap(PhotoCraftTab.init)
+        let stamps = data["pluginCraftContentStamps"] as? [UInt64]
+        let tabs = rows.enumerated().compactMap { offset, row in
+            PhotoCraftTab(row, contentStamp: stamps?.count == rows.count ? stamps?[offset] : nil)
+        }
         let activeIndex = session["active"] as? Int
         self.tabs = tabs
         active = tabs.first { $0.index == activeIndex }
@@ -326,19 +333,30 @@ private final class PhotoCraftControl {
 
     func activateOriginal(_ original: PhotoCraftTab, initialDocument: [String: Any]) throws -> PhotoCraftTab {
         let current = try snapshot()
-        let candidates = current.tabs.filter { $0.identifiesSameRevision(as: original) }
-        guard !current.hasDialog, candidates.count == 1, let target = candidates.first else {
-            throw BridgeFailure("The original PhotoCraft document changed or was closed. No result was added.")
+        guard !current.hasDialog else {
+            throw BridgeFailure("A PhotoCraft dialog interrupted Apply. Close it and run the filter again.")
+        }
+        let candidates = current.tabs.filter { $0.identifiesOriginalVersion(as: original) }
+        guard candidates.count == 1, let target = candidates.first else {
+            throw BridgeFailure("PhotoCraft could not verify the original document. Open the filter again to use the current layer.")
         }
         if current.active != target {
             _ = try command("document.activate", ["document": target.index])
         }
         let confirmed = try snapshot()
-        guard confirmed.active == target, !confirmed.hasDialog,
-              NSDictionary(dictionary: confirmed.document).isEqual(to: initialDocument) else {
+        var before = initialDocument
+        var after = confirmed.document
+        // The native host can prove the same document pixels survived a view-only revision.
+        if original.contentStamp != nil {
+            before.removeValue(forKey: "revision")
+            after.removeValue(forKey: "revision")
+        }
+        guard let active = confirmed.active, active.index == target.index, !confirmed.hasDialog,
+              active.identifiesOriginalVersion(as: original),
+              NSDictionary(dictionary: after).isEqual(to: before) else {
             throw BridgeFailure("The original layer or document changed. Run the filter again to use the current version.")
         }
-        return target
+        return active
     }
 
     func closeScratch(named name: String? = nil, path: String? = nil) {

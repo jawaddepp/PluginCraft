@@ -2,13 +2,29 @@
 
 PluginCraft runs supported Photoshop UXP commands and HTML panels directly from CCX packages. Both routes return the result as a new PhotoCraft layer over its authenticated local control API.
 
-## In-editor macOS prototype
+## Install PhotoCraft with PluginCraft on macOS
 
-The standard PhotoCraft app installs WebAssembly pixel filters through **Filter → Plug-ins → Install Plug-in…**. Installing PluginCraft into the standard app requires an official extension API that can host HTML and JavaScript panels. The prototype below builds a separate app from PhotoCraft source. [PhotoCraft’s plug-in API](https://github.com/storytold/photocraft/blob/v0.23.1/docs/plugins.md)
+The installer builds **PhotoCraft with PluginCraft** from a pinned PhotoCraft release and puts the separate app in `~/Applications`. The current patch supports PhotoCraft 0.23.1. A source build requires macOS 13 or newer, Xcode or its command-line tools with Swift 6, and Rust 1.95 or newer.
+
+From a PluginCraft checkout or extracted source archive, run:
+
+```sh
+./install-native.sh --check
+./install-native.sh
+open "$HOME/Applications/PhotoCraft with PluginCraft.app"
+```
+
+The script normally reads the version from the installed official PhotoCraft app. Pass `--app "/path/to/PhotoCraft.app"` for a different copy, `--version 0.23.1` to select the supported release directly, or `--install-dir "/path/to/folder"` to choose where the separate app goes.
+
+After updating PhotoCraft, run `./install-native.sh --check` again. For a supported release, quit the installed PluginCraft build and rerun `./install-native.sh`. Support for each new PhotoCraft release requires a matching PluginCraft patch. If your version has no patch yet, keep using the installed build or rebuild a supported version with `--version`.
+
+### Open a CCX panel
 
 The local PhotoCraft derivative adds **Filter → Plug-ins → Open Photoshop CCX…**. With a pixel layer selected, choose an HTML `.ccx` to open it in a dock along the right edge of the editor. PhotoCraft keeps the canvas and its own panels alongside the dock. Drag the dock’s left divider to set its width, or click the chevron to collapse and expand it.
 
-Build against the pinned PhotoCraft source using Swift 6, Xcode and Rust 1.95 or newer.
+The app has its own settings directory and hosts the single-panel HTML CCX subset described below, including the original Filter Archive sign-in. The standard PhotoCraft app's **Filter → Plug-ins → Install Plug-in…** command installs WebAssembly pixel filters. [PhotoCraft’s plug-in API](https://github.com/storytold/photocraft/blob/v0.23.1/docs/plugins.md)
+
+### Build from a local PhotoCraft checkout
 
 ```sh
 git clone --depth 1 --branch v0.23.1 https://github.com/storytold/photocraft.git ../PhotoCraft-PluginCraft
@@ -16,8 +32,6 @@ git -C ../PhotoCraft-PluginCraft apply --unidiff-zero "$PWD/NativeHost/PhotoCraf
 ./build-native.sh ../PhotoCraft-PluginCraft
 open '.build/PhotoCraft with PluginCraft.app'
 ```
-
-This build uses a separate app bundle and settings directory. It hosts the same single-panel HTML CCX subset described below, including the original Filter Archive sign-in. Support for other formats follows their own host APIs. [PhotoCraft’s stock plug-in API](https://github.com/storytold/photocraft/blob/v0.23.1/docs/plugins.md)
 
 ## Run locally
 
@@ -72,6 +86,8 @@ The same report is available as JSON for development and testing.
 ```
 
 Run `./Tests/CCXSmoke.sh` to test valid and malformed packages. Pass a local `.ccx` path as an optional argument to inspect it in the same run. Run `./Tests/UXPSmoke.sh` to verify direct command execution and `./Tests/PanelSmoke.sh` to verify packaged HTML and exact RGBA output in WebKit. The tests require Python 3 and Swift 6. The panel test opens a window in the macOS desktop session.
+
+Run `./Tests/PhotoCraftBridgeSmoke.sh "$HOME/Applications/PhotoCraft with PluginCraft.app/Contents/MacOS/PhotoCraft"` to verify that reselecting the source layer still permits Apply and that a pixel edit rejects stale output. The test uses an isolated PhotoCraft session.
 
 Run `./Tests/UXPBenchmark.sh` to measure the Invert example through the CLI, including PNG decoding and encoding. It reports medians on fixed test images. Use `--large` to include a 6000 × 4000 canvas or pass the executable from another PluginCraft build to measure it with the same inputs.
 

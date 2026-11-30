@@ -171,3 +171,54 @@ index 0000000..a665b39
 +        ctx.data_mut(|data| data.insert_temp(id, geometry));
 +    }
 +}
+diff --git a/crates/ui-egui/src/control/inspect.rs b/crates/ui-egui/src/control/inspect.rs
+index 5d73b00..7c32fb1 100644
+--- a/crates/ui-egui/src/control/inspect.rs
++++ b/crates/ui-egui/src/control/inspect.rs
+@@ -35 +35 @@ pub fn inspect(app: &PhotocraftApp, ctx: &egui::Context) -> Value {
+-    json!({
++    let mut inspection = json!({
+@@ -138,0 +139,43 @@ pub fn inspect(app: &PhotocraftApp, ctx: &egui::Context) -> Value {
++    });
++    if std::env::var_os("PLUGINCRAFT_HOST_COMMAND_FILE").is_some() {
++        inspection["pluginCraftContentStamps"] = json!(plugincraft_content_stamps(app, ctx));
++    }
++    inspection
++}
++
++fn plugincraft_content_stamps(app: &PhotocraftApp, ctx: &egui::Context) -> Vec<u64> {
++    use std::collections::HashMap;
++    use std::sync::{Arc, Weak};
++
++    use photocraft_doc::{DocId, Document};
++
++    #[derive(Clone, Default)]
++    struct ContentStamps {
++        last: u64,
++        documents: HashMap<DocId, (Weak<Document>, u64)>,
++    }
++
++    ctx.data_mut(|data| {
++        let stamps = data.get_temp_mut_or_default::<ContentStamps>(egui::Id::unique("plugincraft-content-stamps"));
++        let mut previous = std::mem::take(&mut stamps.documents);
++        app.session
++            .documents()
++            .iter()
++            .map(|state| {
++                // A selection can advance the revision without changing the document. A weak
++                // reference detects copy-on-write and reopens without retaining any image data.
++                let document = Arc::downgrade(&state.doc);
++                let stamp = previous
++                    .remove(&state.doc.id)
++                    .filter(|(before, _)| before.ptr_eq(&document))
++                    .map_or_else(
++                        || {
++                            stamps.last += 1;
++                            stamps.last
++                        },
++                        |(_, existing)| existing,
++                    );
++                stamps.documents.insert(state.doc.id, (document, stamp));
++                stamp
++            })
++            .collect()

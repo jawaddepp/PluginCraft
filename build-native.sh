@@ -3,6 +3,14 @@ set -eu
 cd "$(dirname "$0")"
 
 editor=$(CDPATH= cd -- "${1:-../PhotoCraft-PluginCraft}" && pwd)
+version=$(awk '
+  /^\[workspace\.package\]$/ { package = 1; next }
+  package && /^\[/ { exit }
+  package && $1 == "version" && $2 == "=" { gsub(/"/, "", $3); print $3; exit }
+' "$editor/Cargo.toml")
+case "$version" in
+  ''|*[!0-9.]*) printf '%s\n' "Could not read the PhotoCraft release version." >&2; exit 1 ;;
+esac
 work="$PWD/.build/native-host"
 bundle="${PLUGINCRAFT_NATIVE_BUNDLE:-$PWD/.build/PhotoCraft with PluginCraft.app}"
 mkdir -p "$work" "$bundle/Contents/MacOS" "$bundle/Contents/Frameworks" "$bundle/Contents/Resources/PanelRuntime"
@@ -29,7 +37,7 @@ cp NativeHost/launch.sh "$bundle/Contents/MacOS/PluginCraftLaunch"
 chmod +x "$bundle/Contents/MacOS/PluginCraftLaunch"
 cp "$editor/NOTICE" "$editor/LICENSE-MIT" "$editor/LICENSE-APACHE" "$bundle/Contents/Resources/"
 
-cat > "$bundle/Contents/Info.plist" <<'PLIST'
+cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -39,7 +47,7 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key><string>PluginCraftLaunch</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>1</string>
-  <key>CFBundleShortVersionString</key><string>0.23.1</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

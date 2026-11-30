@@ -1,0 +1,189 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 1 ] || [ ! -x "$1" ]; then
+    printf '%s\n' "Usage: $0 '/path/to/PhotoCraft with PluginCraft.app/Contents/MacOS/PhotoCraft'" >&2
+    exit 2
+fi
+case "$1" in
+    /*) editor=$1 ;;
+    *) editor=$PWD/$1 ;;
+esac
+cd "$(dirname "$0")/.."
+
+python3 - "$editor" <<'PY'
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import secrets
+import select
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+
+HARNESS = r'''
+import Foundation
+
+let args = CommandLine.arguments
+do {
+    if args[1] == "--read-result" {
+        let pixels = try UXPPixels(input: URL(fileURLWithPath: args[2]))
+        precondition(pixels.width == 1 && pixels.height == 1)
+        print(pixels.rgba.map(String.init).joined(separator: ","))
+    } else {
+        let bridge = PhotoCraftBridge(port: UInt16(args[1])!, tokenFile: URL(fileURLWithPath: args[2]),
+                                      workspace: URL(fileURLWithPath: args[3]))
+        let applied = try bridge.processLayer(filterName: "Bridge Smoke Test") { input, output in
+            let image = try UXPPixels(input: input)
+            precondition(image.width == 1 && image.height == 1)
+            try image.save(rgba: Data([213, 100, 200, 255]), output: output)
+            FileHandle.standardOutput.write(Data("ready\n".utf8))
+            return readLine() == "apply"
+        }
+        guard applied else { exit(3) }
+    }
+} catch {
+    FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
+    exit(2)
+}
+'''
+
+
+def png_chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+
+def fixture(path):
+    path.write_bytes(b"\x89PNG\r\n\x1a\n"
+                     + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+                     + png_chunk(b"sRGB", b"\0")
+                     + png_chunk(b"IDAT", zlib.compress(bytes([0, 40, 100, 200, 255])))
+                     + png_chunk(b"IEND", b""))
+
+
+def control(port, token, method, params=None):
+    # A connection per call keeps both the fixture and the bridge independent of idle timeouts.
+    with socket.create_connection(("127.0.0.1", port), timeout=30) as conn, conn.makefile("rwb") as wire:
+        def request(name, arguments):
+            wire.write(json.dumps({"id": name, "method": name, "params": arguments}).encode() + b"\n")
+            wire.flush()
+            reply = json.loads(wire.readline())
+            assert reply["id"] == name and reply["ok"], reply
+            return reply["result"]
+
+        nonce = secrets.token_hex(32)
+        challenge = request("auth.challenge", {"clientNonce": nonce})
+        server_nonce = challenge["serverNonce"]
+
+        def proof(role):
+            message = f"photocraft-control-v1 {role}\n{nonce}\n{server_nonce}".encode()
+            return hmac.new(token.encode(), message, hashlib.sha256).hexdigest()
+
+        assert hmac.compare_digest(challenge["serverProof"], proof("server"))
+        request("auth", {"proof": proof("client")})
+        return request(method, params or {})
+
+
+with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
+    root = Path(directory).resolve()
+    exchange = root / "Exchange"
+    exchange.mkdir()
+    fixture(exchange / "Reselected.png")
+    fixture(exchange / "Edited.png")
+    harness = root / "main.swift"
+    harness.write_text(HARNESS)
+    runner = root / "bridge-smoke"
+    subprocess.run([
+        "xcrun", "swiftc", "-O", "-swift-version", "6",
+        "Sources/PhotoCraftBridge.swift", "Sources/UXPPixels.swift", "Shared/UXPWire.swift",
+        harness, "-o", runner,
+    ], check=True)
+
+    token_file = root / "control.token"
+    token = secrets.token_hex(32)
+    with os.fdopen(os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
+        handle.write(token)
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("PLUGINCRAFT_HOST_", "PHOTOCRAFT_CONTROL_TOKEN"))}
+    env.update(PHOTOCRAFT_CONFIG_DIR=str(root / "Settings"),
+               PLUGINCRAFT_HOST_COMMAND_FILE=str(exchange / "command"))
+    log_path = root / "editor.log"
+    with log_path.open("w") as log:
+        editor = subprocess.Popen([
+            sys.argv[1], "--new-instance", "--control", str(port), "--control-token-file", token_file,
+            "--automation-read-root", exchange, "--automation-write-root", exchange,
+        ], env=env, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        deadline = time.monotonic() + 30
+        while True:
+            assert editor.poll() is None, "The isolated PhotoCraft instance exited."
+            try:
+                control(port, token, "ui.inspect")
+                break
+            except ConnectionRefusedError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+
+        def command(name, params=None):
+            return control(port, token, "engine.execute", {"command": name, "params": params or {}})
+
+        def document():
+            return control(port, token, "ui.inspect")["document"]
+
+        for name, edit_pixels in [("Reselected.png", False), ("Edited.png", True)]:
+            control(port, token, "app.open", {"path": name})
+            base = document()
+            source = base["activeLayer"]
+            with subprocess.Popen([runner, str(port), token_file, exchange], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
+                try:
+                    assert select.select([run.stdout], [], [], 40)[0], "Bridge did not open its filter callback."
+                    ready = run.stdout.readline()
+                    assert ready == "ready\n", run.stderr.read()
+                    if edit_pixels:
+                        command("image.adjustments.invert")
+                    else:
+                        command("layer.select", {"layer": source})
+                    changed = document()
+                    assert changed["revision"] > base["revision"] and changed["activeLayer"] == source, changed
+                    assert (changed["history"] != base["history"]) == edit_pixels, changed
+                    _, error = run.communicate("apply\n", timeout=40)
+                finally:
+                    if run.poll() is None:
+                        run.kill()
+            after = document()
+            if edit_pixels:
+                assert run.returncode == 2 and after == changed, (run.returncode, error, after)
+            else:
+                assert run.returncode == 0, error
+                result, original = after["layers"]
+                assert result["id"] == after["activeLayer"] and result["name"].endswith("— Bridge Smoke Test"), after
+                assert original["id"] == source and not original["visible"] and result["visible"], after
+                control(port, token, "app.save", {"path": "Verified.png"})
+                actual = subprocess.check_output([runner, "--read-result", exchange / "Verified.png"], text=True)
+                assert actual.strip() == "213,100,200,255", actual
+
+        print("PhotoCraft applied the result after reselecting the layer, preserved its exact RGBA, and rejected a stale filter after a pixel edit.")
+    except Exception:
+        print(log_path.read_text(), file=sys.stderr)
+        raise
+    finally:
+        if editor.poll() is None:
+            editor.terminate()
+            try:
+                editor.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                editor.kill()
+                editor.wait()
+PY
