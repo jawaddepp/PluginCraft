@@ -2,7 +2,7 @@ import Foundation
 
 struct CCXInspection: Encodable {
     enum Route: String, Encodable {
-        case filterArchiveCompanion
+        case directPanel
         case directCommand
         case requiresPhotoshopUXP
         case requiresNativeUXP
@@ -10,8 +10,8 @@ struct CCXInspection: Encodable {
 
         var explanation: String {
             switch self {
-            case .filterArchiveCompanion:
-                "PluginCraft can run Filter Archive through its signed macOS adapter. Choose the matching Filter Archive for Affinity ZIP from your purchase."
+            case .directPanel:
+                "PluginCraft can open this HTML panel from the CCX directly. Features depend on the supported UXP and Photoshop APIs."
             case .directCommand:
                 "This package declares JavaScript commands. Commands using the supported Photoshop imaging APIs can run directly in PluginCraft."
             case .requiresPhotoshopUXP:
@@ -36,8 +36,9 @@ struct CCXInspection: Encodable {
             route = .requiresNativeUXP
         } else if package.main.lowercased().hasSuffix(".js"), package.entrypoints.contains(where: { $0.type == "command" }) {
             route = .directCommand
-        } else if package.id == "com.filtered.photoshop", package.version == FilterArchiveAdapter.version {
-            route = .filterArchiveCompanion
+        } else if ["html", "htm"].contains((package.main as NSString).pathExtension.lowercased()),
+                  package.entrypoints.filter({ $0.type == "panel" }).count == 1 {
+            route = .directPanel
         } else {
             route = .requiresPhotoshopUXP
         }

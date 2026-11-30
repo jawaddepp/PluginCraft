@@ -4,6 +4,8 @@ import UniformTypeIdentifiers
 private let photoCraftID = "ai.storyteller.photocraft"
 private let port: UInt16 = 48277
 private let archiveKey = "filterArchiveZIP"
+private let filterArchiveCCXKey = "filterArchiveCCX"
+private let filterArchiveID = "com.filtered.photoshop"
 
 private struct SetupError: LocalizedError {
     let errorDescription: String?
@@ -39,10 +41,12 @@ private final class PluginCraftApp: NSObject, NSApplicationDelegate {
         item.button?.toolTip = "PluginCraft for PhotoCraft"
         let menu = NSMenu()
         for (title, action) in [
+            ("Open CCX Panel…", #selector(chooseCCXPanel)),
             ("Run CCX Command…", #selector(chooseCCXCommand)),
             ("Run Filter Archive…", #selector(applyFilter)),
             ("Inspect CCX…", #selector(inspectCCX)),
             ("Open PhotoCraft", #selector(openPhotoCraft)),
+            ("Run Filter Archive (Affinity ZIP)…", #selector(applyFilterWithZIP)),
             ("Choose Filter Archive ZIP…", #selector(chooseArchive)),
             ("Quit PluginCraft", #selector(quit))
         ] {
@@ -65,6 +69,12 @@ private final class PluginCraftApp: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { self.chooseCCXCommand() }
     }
 
+    @objc(openCCXPanel:userData:error:)
+    func openCCXPanel(_ pasteboard: NSPasteboard, userData: String?,
+                      error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        DispatchQueue.main.async { self.chooseCCXPanel() }
+    }
+
     @objc private func chooseArchive() {
         _ = pickArchive()
     }
@@ -81,6 +91,13 @@ private final class PluginCraftApp: NSObject, NSApplicationDelegate {
         guard let archive = pickCCX(title: "Run a CCX command",
                                    message: "Choose a CCX package with a JavaScript command for the selected PhotoCraft layer.") else { return }
         loadInspection(archive) { self.runCCXCommand($0, from: archive) }
+    }
+
+    @objc private func chooseCCXPanel() {
+        guard !busy, checkPhotoCraftSession() else { return }
+        guard let archive = pickCCX(title: "Open a CCX panel",
+                                   message: "Choose an HTML panel package for the selected PhotoCraft layer.") else { return }
+        loadInspection(archive) { self.runCCXPanel($0, from: archive) }
     }
 
     private func pickCCX(title: String, message: String) -> URL? {
@@ -112,15 +129,32 @@ private final class PluginCraftApp: NSObject, NSApplicationDelegate {
         let alert = NSAlert()
         alert.messageText = inspection.package.name
         alert.informativeText = inspection.summary
-        let hasCompanion = inspection.route == .filterArchiveCompanion
+        let hasPanel = inspection.route == .directPanel
         let hasCommand = inspection.route == .directCommand
-        if hasCompanion { alert.addButton(withTitle: "Choose Companion ZIP…") }
+        if hasPanel { alert.addButton(withTitle: "Open Panel…") }
         if hasCommand { alert.addButton(withTitle: "Run Command…") }
-        alert.addButton(withTitle: (hasCompanion || hasCommand) ? "Done" : "OK")
+        alert.addButton(withTitle: (hasPanel || hasCommand) ? "Done" : "OK")
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        if hasCompanion { _ = pickArchive(in: archive.deletingLastPathComponent()) }
+        if hasPanel { runCCXPanel(inspection, from: archive) }
         if hasCommand { runCCXCommand(inspection, from: archive) }
+    }
+
+    private func runCCXPanel(_ inspection: CCXInspection, from archive: URL) {
+        guard inspection.route == .directPanel else {
+            showError(SetupError("Choose a Photoshop CCX with an HTML panel."))
+            return
+        }
+        guard checkPhotoCraftSession() else { return }
+        let id = inspection.package.id
+        let version = inspection.package.version
+        let name = inspection.package.name
+        if id == filterArchiveID { UserDefaults.standard.set(archive.path, forKey: filterArchiveCCXKey) }
+        performFilter(named: name, maxPixels: UXPPanelHost.maxPixels) { input, output in
+            let panel = try CCXPackage.loadPanel(archive)
+            guard panel.id == id, panel.name == name, panel.version == version else { throw SetupError("The CCX changed while it was selected. Choose it again.") }
+            return try UXPPanelHost(panel: panel).apply(input: input, output: output)
+        }
     }
 
     private func runCCXCommand(_ inspection: CCXInspection, from archive: URL) {
@@ -202,6 +236,21 @@ private final class PluginCraftApp: NSObject, NSApplicationDelegate {
 
     @objc private func applyFilter() {
         guard !busy, checkPhotoCraftSession() else { return }
+        let configured = UserDefaults.standard.string(forKey: filterArchiveCCXKey).map { URL(fileURLWithPath: $0) }
+        let readable = configured.flatMap { FileManager.default.isReadableFile(atPath: $0.path) ? $0 : nil }
+        guard let file = readable ?? pickCCX(title: "Choose Filter Archive CCX",
+                                             message: "Select Filter-Archive.ccx from your SesoHQ purchase.") else { return }
+        loadInspection(file) { inspection in
+            guard inspection.package.id == filterArchiveID else {
+                self.showError(SetupError("Choose the Filter Archive CCX from SesoHQ."))
+                return
+            }
+            self.runCCXPanel(inspection, from: file)
+        }
+    }
+
+    @objc private func applyFilterWithZIP() {
+        guard !busy, checkPhotoCraftSession() else { return }
         let configured = UserDefaults.standard.string(forKey: archiveKey).map { URL(fileURLWithPath: $0) }
         let readable = configured.flatMap { FileManager.default.isReadableFile(atPath: $0.path) ? $0 : nil }
         guard let archive = readable ?? pickArchive() else { return }
@@ -282,6 +331,25 @@ struct Main {
             return
         }
         let app = NSApplication.shared
+        if arguments.first == "--open-ccx-panel" {
+            guard arguments.count == 4 else {
+                FileHandle.standardError.write(Data("Usage: PluginCraft --open-ccx-panel package.ccx input.png output.png\n".utf8))
+                exit(1)
+            }
+            app.setActivationPolicy(.accessory)
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let panel = try CCXPackage.loadPanel(URL(fileURLWithPath: arguments[1]))
+                    let applied = try UXPPanelHost(panel: panel).apply(input: URL(fileURLWithPath: arguments[2]), output: URL(fileURLWithPath: arguments[3]))
+                    exit(applied ? 0 : 3)
+                } catch {
+                    FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
+                    exit(1)
+                }
+            }
+            app.run()
+            return
+        }
         let delegate = PluginCraftApp()
         app.delegate = delegate
         app.setActivationPolicy(.accessory)

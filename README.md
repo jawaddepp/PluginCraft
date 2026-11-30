@@ -1,6 +1,6 @@
 # PluginCraft
 
-PluginCraft runs a subset of Photoshop UXP commands directly from CCX packages and supports SesoHQ Filter Archive 1.7.0 through the vendor’s signed panel. Both routes return the result as a new PhotoCraft layer over its authenticated local control API.
+PluginCraft runs supported Photoshop UXP commands and HTML panels directly from CCX packages. Both routes return the result as a new PhotoCraft layer over its authenticated local control API.
 
 ## Run locally
 
@@ -8,7 +8,7 @@ Requires macOS 13 or newer and PhotoCraft 0.23.1. Building from source requires 
 
 1. Run `./build.sh` and open `.build/PluginCraft.app`.
 2. If local control has been disabled in PhotoCraft, enable **Allow agent control** in its integration preferences. Save and quit any regular PhotoCraft session, then choose **Open PhotoCraft** from the PluginCraft menu to start it with the local connection.
-3. Select a visible, normal 8-bit RGB pixel layer. Choose **PhotoCraft → Services → PluginCraft: Run CCX Command…** or **Run CCX Command…** from the PluginCraft menu bar item. Choose your CCX and select a command if the package contains several. If macOS hides the Service, enable it under **System Settings → Keyboard → Keyboard Shortcuts → Services**.
+3. Select a visible, normal 8-bit RGB pixel layer. Choose **Open CCX Panel…** or **Run CCX Command…** from PluginCraft, or use the equivalent command in PhotoCraft’s **Services** menu. If macOS hides the Service, enable it under **System Settings → Keyboard → Keyboard Shortcuts → Services**.
 
 PluginCraft adds the result above the selected layer and hides the original so semitransparent pixels do not composite twice. With PhotoCraft’s default history settings, undo twice to restore the original state. PhotoCraft’s read and write roots are limited to PluginCraft’s private exchange folder. Use a plain top-level pixel layer without a canvas selection, masks, clipping, or styles.
 
@@ -29,15 +29,23 @@ The command line can run the same CCX on an 8-bit RGB PNG, with an optional fina
 ./.build/PluginCraft.app/Contents/MacOS/PluginCraft --run-ccx .build/Invert.ccx input.png result.png
 ```
 
-## Filter Archive
+## HTML panels and Filter Archive
 
-Filter Archive’s CCX declares an HTML panel. Use **Choose Filter Archive ZIP…** once with `Filter-Archive-for-Affinity.zip` from your purchase, then choose **Run Filter Archive…** or **PhotoCraft → Services → PluginCraft: Filter Archive**. PluginCraft verifies and runs the signed vendor panel as a separate process. Sign in there if prompted, then apply the filter.
+Choose **Run Filter Archive…** or **PhotoCraft → Services → PluginCraft: Filter Archive**, then select the original `Filter-Archive.ccx` from your purchase once. PluginCraft opens the original HTML, scripts, and bundled assets in a local WebKit window. Sign in through the panel’s original SesoHQ flow. Apply returns the panel’s result as one PhotoCraft layer. The Affinity package remains available through **Run Filter Archive (Affinity ZIP)…**.
+
+The HTML host supports one non-native panel per CCX, a 4-megapixel RGBA8 canvas, virtual Photoshop layers and preview writes, and plugin-private settings scoped to the package contents. SesoHQ sign-in uses the manifest-declared vendor HTTPS service through the host. The original panel was verified through its sign-in screen. Layer output was verified with a synthetic HTML package. Individual licensed effects, subject-selection workflows, and nested vendor webviews need separate verification.
+
+Open a panel with a local PNG to test outside PhotoCraft. Exit status 3 means the panel was closed without applying.
+
+```sh
+./.build/PluginCraft.app/Contents/MacOS/PluginCraft --open-ccx-panel /path/to/panel.ccx input.png result.png
+```
 
 ## Inspect a CCX package
 
 Choose **PluginCraft → Inspect CCX…** from the macOS menu bar. PluginCraft reads the package manifest and shows its Adobe host requirements, entry point types, declared permissions, and available execution route. The inspection does not run the package’s code or install it in Adobe Creative Cloud.
 
-Filter Archive 1.7.0 is recognized and offers **Choose Companion ZIP…**. The signed macOS panel from your purchase still does the filtering. Other CCX packages can be inspected, including packages that declare native UXP add-ons.
+Filter Archive 1.7.0 is recognized and offers **Open Panel…**. Packages that declare native UXP add-ons can be inspected for compatibility.
 
 The same report is available as JSON for development and testing.
 
@@ -46,7 +54,7 @@ The same report is available as JSON for development and testing.
 ./.build/PluginCraft.app/Contents/MacOS/PluginCraft --inspect-ccx /path/to/plugin.ccx
 ```
 
-Run `./Tests/CCXSmoke.sh` to test valid and malformed packages. Pass a local `.ccx` path as an optional argument to inspect it in the same run. Run `./Tests/UXPSmoke.sh` to verify direct execution, RGBA output, failure handling, and the deadline. The tests require Python 3 and Swift 6.
+Run `./Tests/CCXSmoke.sh` to test valid and malformed packages. Pass a local `.ccx` path as an optional argument to inspect it in the same run. Run `./Tests/UXPSmoke.sh` to verify direct command execution and `./Tests/PanelSmoke.sh` to verify packaged HTML and exact RGBA output in WebKit. The tests require Python 3 and Swift 6. The panel test opens a window in the macOS desktop session.
 
 Run `./Tests/UXPBenchmark.sh` to measure the Invert example through the CLI, including PNG decoding and encoding. It reports medians on fixed test images. Use `--large` to include a 6000 × 4000 canvas or pass the executable from another PluginCraft build to measure it with the same inputs.
 
@@ -54,8 +62,9 @@ Run `./Tests/UXPBenchmark.sh` to measure the Invert example through the CLI, inc
 
 | Package or host interface | Status |
 | --- | --- |
-| SesoHQ Filter Archive for Affinity 1.7.0, signed macOS panel | First adapter |
+| SesoHQ Filter Archive 1.7.0 | Direct CCX panel and optional signed Affinity adapter |
 | Photoshop `.ccx` / UXP | Manifest inspection and direct execution for a subset of JavaScript imaging commands |
+| Photoshop UXP HTML panels | Direct panel hosting with a limited UXP and Photoshop API surface |
 | Adobe CEP / ExtendScript | Requires a separate panel host and scripting bridge |
 | Native `.8BF` and `.plugin` | Requires a native filter ABI host per OS and CPU architecture |
 | PhotoCraft `.wasm` | Authored against PhotoCraft’s own filter ABI. A port requires the filter implementation or an equivalent implementation |

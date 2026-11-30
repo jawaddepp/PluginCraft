@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import zlib
@@ -30,6 +31,47 @@ struct CCXPackage: Encodable {
 
     static func inspect(_ archive: URL) throws -> CCXPackage {
         try inspect(CCXFile(archive))
+    }
+
+    struct Panel: Sendable {
+        let id: String
+        let name: String
+        let version: String
+        let main: String
+        let panelID: String
+        let assets: [String: Data]
+        let fingerprint: String
+        let permissions: [String: JSONValue]
+    }
+
+    static func loadPanel(_ archive: URL) throws -> Panel {
+        let file = try CCXFile(archive)
+        let package = try inspect(file)
+        let panels = package.entrypoints.filter { $0.type == "panel" }
+        guard package.targetsPhotoshop, !package.isHybrid, panels.count == 1, let panel = panels.first,
+              ["html", "htm"].contains((package.main as NSString).pathExtension.lowercased()) else {
+            throw CCXError("Choose a Photoshop CCX with one HTML panel and no native add-ons.")
+        }
+        let extensions: Set<String> = ["html", "htm", "css", "js", "mjs", "json", "png", "jpg", "jpeg", "gif", "svg", "webp", "ico", "woff", "woff2", "ttf", "txt", "q8", "wasm", "mp4", "webm", "bin"]
+        let memberLimit = 32 * 1_024 * 1_024
+        let totalLimit = 80 * 1_024 * 1_024
+        var total = 0
+        var hash = SHA256()
+        var assets: [String: Data] = [:]
+        for name in file.members.keys.sorted() {
+            guard let member = file.members[name], !member.isDirectory,
+                  extensions.contains((name as NSString).pathExtension.lowercased()) else { continue }
+            guard member.size <= totalLimit - total else { throw CCXError("The CCX panel exceeds the asset limit.") }
+            let data = try file.contents(name, label: "panel asset", maxSize: memberLimit, allowEmpty: true)
+            total += data.count
+            hash.update(data: Data("\(name.utf8.count):\(name):\(data.count):".utf8))
+            hash.update(data: data)
+            assets[name] = data
+        }
+        guard assets[package.main]?.isEmpty == false else { throw CCXError("The CCX panel’s HTML is missing.") }
+        let key = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        return Panel(id: package.id, name: package.name, version: package.version, main: package.main, panelID: panel.id,
+                     assets: assets, fingerprint: key, permissions: package.requiredPermissions)
     }
 
     static func loadCommand(_ archive: URL, id: String?) throws -> (package: CCXPackage, command: Entrypoint, script: String) {
@@ -116,7 +158,7 @@ struct CCXPackage: Encodable {
     }
 }
 
-enum JSONValue: Codable {
+enum JSONValue: Codable, Sendable {
     case null
     case boolean(Bool)
     case integer(Int64)
@@ -333,11 +375,12 @@ private struct CCXFile {
         return try contents("manifest.json", label: "manifest")
     }
 
-    func contents(_ name: String, label: String) throws -> Data {
+    func contents(_ name: String, label: String, maxSize: Int = 1_048_576, allowEmpty: Bool = false) throws -> Data {
         guard let member = members[name], !member.isDirectory else {
             throw CCXError("The CCX does not contain its \(label).")
         }
-        guard (1...1_048_576).contains(member.size), (1...2_097_152).contains(member.packedSize),
+        let minimum = allowEmpty ? 0 : 1
+        guard (minimum...maxSize).contains(member.size), (minimum...(maxSize + 1_048_576)).contains(member.packedSize),
               [0, 8].contains(member.method), member.flags & 0x2041 == 0 else {
             throw CCXError("The CCX \(label) is oversized or uses unsupported ZIP encoding.")
         }
