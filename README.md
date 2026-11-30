@@ -111,9 +111,9 @@ Panel scripts can also use CommonJS `require` for JavaScript and JSON files bund
 
 The UXP storage bridge supports scoped entry URLs, session tokens, folder creation, bundled folder enumeration, and lazy binary reads of PSD and RAW templates. The macOS panel runtime provides `os.platform()` and `os.homedir()`. The home path resolves to the panel's own data directory, including `Library/Application Support`.
 
-Texturelabs Retratone 1.0.6 activated through its official Verify form inside PhotoCraft. Reopening the package after restarting PhotoCraft retained activation. The original Presets button opens a separate gallery under the main panel. Print Dots and Poster Shop applied to a 640 × 420 test image using the original CCX. PhotoCraft adds a rendered pixel layer and keeps the source underneath it.
+Texturelabs Retratone 1.0.6 activated through its official Verify form inside PhotoCraft. Reopening the package after restarting PhotoCraft retained activation. The original Presets button opens a separate gallery under the main panel. With an 8-bit RGB source at native resolution, Apply creates an editable Smart Object and hides the source underneath it. Move the Scale slider to update the existing object. To resume editing, save as PSD, select the Smart Object after reopening the document, and open the original CCX again.
 
-The patched editor runs supported Photoshop Smart Object, layer style, and imaging actions in a disposable native engine session. Its RGB8 workspace supports up to 16,777,216 pixels. The guarded Apply handoff runs after the workspace completes successfully. Retratone's editable reconfiguration controls and Photoshop pixel parity remain unverified.
+The patched editor runs supported Photoshop Smart Object, layer style, and imaging actions in a disposable native engine session. Its RGB8 workspace supports up to 16,777,216 pixels and 384 MiB per editable PSD. The guarded handoff updates only the selected effect after the workspace completes. Retratone settings persist in PhotoCraft's PSD metadata. Scale has been verified on Print Dots across a PSD reopen. Full Photoshop pixel parity and the remaining control combinations need separate verification.
 
 Open a panel with a local PNG to test outside PhotoCraft. Exit status 3 means the panel was closed without applying.
 

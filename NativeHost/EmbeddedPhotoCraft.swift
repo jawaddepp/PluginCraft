@@ -68,12 +68,8 @@ private final class EmbeddedPhotoCraft: NSObject {
                 let panel = try CCXPackage.loadPanel(file)
                 let host = UXPPanelHost(panel: panel)
                 let session = try bridge.prepareLayer(filterName: panel.name, maxPixels: UXPPanelHost.maxPixels,
-                                                      approvedReduction: approvedReduction)
-                try host.openEmbedded(input: session.input, output: session.output, resolution: session.resolution,
-                                      document: .init(name: session.documentName, layerName: session.sourceName, zoom: session.sourceZoom),
-                                      regionDescription: session.regionDescription,
-                                      editorWindowNumber: windowNumber,
-                                      apply: { try session.apply() }) { [weak self] error in
+                                                      approvedReduction: approvedReduction, allowsEditable: true)
+                try host.openEmbedded(session: session, editorWindowNumber: windowNumber) { [weak self] error in
                     self?.panelClosed(in: windowNumber, error: error)
                 }
             } catch let resolution as ReducedFilterResolution {

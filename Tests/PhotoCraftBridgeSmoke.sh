@@ -42,7 +42,39 @@ do {
     } else {
         let bridge = PhotoCraftBridge(port: UInt16(args[1])!, tokenFile: URL(fileURLWithPath: args[2]),
                                       workspace: URL(fileURLWithPath: args[3]))
-        if args.count > 4, args[4] == "--capture-input" {
+        if args.count > 4, args[4] == "--editable" {
+            let executable = URL(fileURLWithPath: args[5])
+            let revision = Int64(args[6])!
+            let session = try bridge.prepareLayer(filterName: "Editable Test", allowsEditable: true)
+            let source = session.actionSource()
+            precondition((source.layerIndex != nil) == (revision > 1))
+            let worker = try NativeActionWorkspace(executable: executable, source: source)
+            let opened = try worker.perform([:], command: "begin")
+            if revision > 1 {
+                let layer = try NativeActionWorkspace.EditableLayer(state: opened.result?.state)
+                if case .object(let settings) = layer.generatorSettings,
+                   case .integer(let prior) = settings["revision"] {
+                    precondition(prior == revision - 1)
+                } else {
+                    preconditionFailure("Saved generator settings were lost.")
+                }
+            } else {
+                _ = try worker.perform(["descriptor": .object(["_obj": .string("newPlacedLayer")])], command: "step")
+            }
+            _ = try worker.perform(["descriptor": .object([
+                "_obj": .string("set"),
+                "_target": .array([
+                    .object(["_ref": .string("property"), "_property": .string("generatorSettings")]),
+                    .object(["_ref": .string("layer"), "_enum": .string("ordinal"), "_value": .string("targetEnum")])
+                ]),
+                "to": .object(["_obj": .string("generatorSettings"), "revision": .integer(revision)])
+            ])], command: "step")
+            if revision < 3 {
+                let result = try worker.perform([:], command: "finish")
+                precondition(result.editableResult != nil)
+                guard case .object = try session.applyNative(result) else { preconditionFailure("Expected an editable result.") }
+            }
+        } else if args.count > 4, args[4] == "--capture-input" {
             let session = try bridge.prepareLayer(filterName: "Bridge Smoke Test")
             let image = try UXPPixels(input: session.input)
             print("\(image.width)x\(image.height)")
@@ -189,14 +221,16 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
         "Reopened.png": "reopen",
     }
     persistent = "Persistent.png"
-    for name in (*cases, persistent):
+    editable = "Editable.png"
+    for name in (*cases, persistent, editable):
         fixture(exchange / name)
     harness = root / "main.swift"
     harness.write_text(HARNESS)
     runner = root / "bridge-smoke"
     subprocess.run([
         "xcrun", "swiftc", "-O", "-swift-version", "6",
-        "Sources/PhotoCraftBridge.swift", "Sources/UXPPixels.swift", "Shared/UXPWire.swift",
+        "Sources/PhotoCraftBridge.swift", "Sources/UXPPixels.swift", "Sources/NativeActionWorkspace.swift",
+        "Sources/CCXPackage.swift", "Shared/UXPWire.swift",
         harness, "-o", runner,
     ], check=True)
 
@@ -341,6 +375,26 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
         actual = subprocess.check_output([runner, "--read-result", exchange / verified], text=True)
         *colors, alpha = map(int, actual.strip().split(","))
         assert alpha == 128 and all(abs(a - b) <= 1 for a, b in zip(colors, (37, 181, 62), strict=True)), actual
+
+        control(port, token, "app.open", {"path": editable})
+        source = document()["activeLayer"]
+        editable_args = [runner, str(port), token_file, exchange, "--editable", sys.argv[1]]
+        subprocess.run([*editable_args, "1"], check=True, timeout=75)
+        first = document()
+        effect, original = first["layers"]
+        assert effect["kind"] == "Smart Object" and first["activeLayer"] == effect["id"], first
+        assert original["id"] == source and not original["visible"], first
+        subprocess.run([*editable_args, "2"], check=True, timeout=75)
+        second = document()
+        assert [layer["id"] for layer in second["layers"]] == [effect["id"], source], second
+        assert second["activeLayer"] == effect["id"] and second["revision"] > first["revision"], second
+        path = "Editable Reopen.psd"
+        control(port, token, "app.save", {"path": path})
+        command("file.close", {"save": "ask"})
+        control(port, token, "app.open", {"path": path})
+        assert len(document()["layers"]) == 2, document()
+        subprocess.run([*editable_args, "3"], check=True, timeout=75)
+        print("Editable Smart Object Apply kept its layer ID and retained settings after a PSD reopen.")
 
         def run_format(name, mode, depth, makes_rgb_document=False):
             if makes_rgb_document:

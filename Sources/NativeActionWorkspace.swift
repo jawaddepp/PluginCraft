@@ -5,6 +5,7 @@ import Foundation
 /// exchange directory is visible to its document and pixel operations.
 final class NativeActionWorkspace: @unchecked Sendable {
     static let maxPixels = 16_777_216
+    static let maxPSDBytes = 384 * 1_024 * 1_024
     private static let maxRequestBytes = 65_536
     private static let maxMessageBytes = 2 * 1_024 * 1_024
     private static let maxSteps = 512
@@ -26,6 +27,42 @@ final class NativeActionWorkspace: @unchecked Sendable {
         let result: ResultBody?
         var pixels: Data?
         var renderedFile: URL?
+        var editableResult: EditableResult?
+    }
+
+    struct Source: Sendable {
+        let file: URL
+        var layerIndex: Int? = nil
+    }
+
+    struct EditableResult: Sendable {
+        let source: Source
+        let layer: EditableLayer
+    }
+
+    struct EditableLayer: Encodable, Sendable {
+        let name: String
+        let generatorSettings: JSONValue?
+
+        init(state: JSONValue?) throws {
+            guard case .object(let document) = state, case .integer(let active) = document["activeLayer"],
+                  case .array(let layers) = document["layers"] else {
+                throw WorkspaceFailure("The Photoshop worker did not identify the active Smart Object.")
+            }
+            for case .object(let layer) in layers {
+                guard case .integer(active) = layer["id"],
+                      case .string("Smart Object") = layer["kind"],
+                      case .string(let name) = layer["name"] else { continue }
+                self.name = name
+                if case .object(let properties) = layer["actionProperties"] {
+                    generatorSettings = properties["generatorSettings"]
+                } else {
+                    generatorSettings = nil
+                }
+                return
+            }
+            throw WorkspaceFailure("The Photoshop worker did not identify the active Smart Object.")
+        }
     }
 
     struct Asset: Sendable {
@@ -34,7 +71,7 @@ final class NativeActionWorkspace: @unchecked Sendable {
     }
 
     private let executable: URL
-    private let input: URL
+    private let source: Source
     private let directory: URL
     private let process = Process()
     private var socket: FileHandle?
@@ -43,10 +80,14 @@ final class NativeActionWorkspace: @unchecked Sendable {
     private var stagedBytes = 0
     private var nextID: UInt64 = 0
 
-    init(executable: URL, input: URL) throws {
+    convenience init(executable: URL, input: URL) throws {
+        try self.init(executable: executable, source: Source(file: input))
+    }
+
+    init(executable: URL, source: Source) throws {
         self.executable = executable
-        self.input = input
-        let base = input.deletingLastPathComponent()
+        self.source = source
+        let base = source.file.deletingLastPathComponent()
         directory = base.appendingPathComponent("actions-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(
             at: directory, withIntermediateDirectories: false,
@@ -73,6 +114,9 @@ final class NativeActionWorkspace: @unchecked Sendable {
                 if upload != nil { try? FileManager.default.removeItem(at: directory.appendingPathComponent("write.rgba")) }
             }
             var request = fields
+            if command == "begin", let layerIndex = source.layerIndex {
+                request["sourceLayerIndex"] = .integer(Int64(layerIndex))
+            }
             if let asset { request["file"] = .string(try stage(asset)) }
             if upload != nil { request["file"] = .string("write.rgba") }
             nextID += 1
@@ -88,13 +132,21 @@ final class NativeActionWorkspace: @unchecked Sendable {
             guard reply.ok else { throw WorkspaceFailure(reply.error ?? "The Photoshop action could not run.") }
             if command == "finish" {
                 let file = directory.appendingPathComponent("result.png")
-                let properties = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
-                guard properties.isRegularFile == true, properties.isSymbolicLink == false,
-                      let length = properties.fileSize, (1...(128 * 1_024 * 1_024)).contains(length) else {
-                    throw WorkspaceFailure("The Photoshop worker returned an invalid image file.")
+                try Self.checkFile(file, maxBytes: 128 * 1_024 * 1_024)
+                var answer = Answer(result: reply.result, renderedFile: file)
+                if case .object(let value) = reply.result?.value, let claimedIndex = value["resultLayerIndex"] {
+                    guard case .integer(let index) = claimedIndex, index >= 0, index < 32_768,
+                          case .integer(let length) = value["psdBytes"],
+                          (1...Int64(Self.maxPSDBytes)).contains(length) else {
+                        throw WorkspaceFailure("The Photoshop worker returned an invalid Smart Object.")
+                    }
+                    let psd = directory.appendingPathComponent("result.psd")
+                    try Self.checkFile(psd, maxBytes: Int(length), exactBytes: Int(length))
+                    answer.editableResult = EditableResult(source: Source(file: psd, layerIndex: Int(index)),
+                                                          layer: try EditableLayer(state: reply.result?.state))
                 }
                 stop()
-                return Answer(result: reply.result, renderedFile: file)
+                return answer
             }
             if command == "readPixels" {
                 guard case .object(let details) = reply.result?.value,
@@ -136,7 +188,10 @@ final class NativeActionWorkspace: @unchecked Sendable {
         guard socket == nil, nextID == 0, FileManager.default.isExecutableFile(atPath: executable.path) else {
             throw WorkspaceFailure("The PhotoCraft Photoshop worker is unavailable.")
         }
-        try FileManager.default.copyItem(at: input, to: directory.appendingPathComponent("source.png"))
+        let native = source.layerIndex != nil
+        try Self.checkFile(source.file, maxBytes: native ? Self.maxPSDBytes : 64 * 1_024 * 1_024)
+        let input = directory.appendingPathComponent(native ? "source.psd" : "source.png")
+        try FileManager.default.copyItem(at: source.file, to: input)
         var descriptors = [Int32](repeating: -1, count: 2)
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0 else {
             throw WorkspaceFailure("The PhotoCraft Photoshop worker connection could not be created.")
@@ -160,6 +215,15 @@ final class NativeActionWorkspace: @unchecked Sendable {
         try process.run()
         try child.close()
         socket = local
+    }
+
+    private static func checkFile(_ file: URL, maxBytes: Int, exactBytes: Int? = nil) throws {
+        let properties = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+        guard properties.isRegularFile == true, properties.isSymbolicLink == false,
+              let length = properties.fileSize, (1...maxBytes).contains(length),
+              exactBytes == nil || exactBytes == length else {
+            throw WorkspaceFailure("The Photoshop workspace received an invalid image file.")
+        }
     }
 
     private func stop() {

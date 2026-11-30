@@ -27,21 +27,30 @@ struct UXPPanelHost {
         return true
     }
 
-    func openEmbedded(input: URL, output: URL, resolution: Double?, document: DocumentInfo, regionDescription: String? = nil, editorWindowNumber: Int,
-                      apply: @escaping @Sendable () throws -> Void,
+    func openEmbedded(session: PhotoCraftBridge.LayerSession, editorWindowNumber: Int,
                       onClose: @escaping @MainActor (Error?) -> Void) throws {
-        let image = try UXPPixels(input: input)
+        let image = try UXPPixels(input: session.input)
         let panel = panel
+        let document = DocumentInfo(name: session.documentName, layerName: session.sourceName, zoom: session.sourceZoom)
+        let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/PhotoCraft")
+        let source = session.actionSource()
+        let editableLayer: NativeActionWorkspace.EditableLayer?
+        if source.layerIndex != nil {
+            let workspace = try NativeActionWorkspace(executable: executable, source: source)
+            let answer = try workspace.perform([:], command: "begin")
+            editableLayer = try NativeActionWorkspace.EditableLayer(state: answer.result?.state)
+        } else {
+            editableLayer = nil
+        }
         DispatchQueue.main.async {
-            PanelWindow(panel: panel, image: image, resolution: resolution, document: document, regionDescription: regionDescription,
-                        editorWindowNumber: editorWindowNumber, actionInput: input, apply: { rgba in
-                defer { try? FileManager.default.removeItem(at: output) }
-                try image.save(rgba: rgba, output: output)
-                try apply()
-            }, applyActionResult: { file in
-                defer { try? FileManager.default.removeItem(at: output) }
-                try FileManager.default.copyItem(at: file, to: output)
-                try apply()
+            PanelWindow(panel: panel, image: image, resolution: session.resolution, document: document,
+                        regionDescription: session.regionDescription, editorWindowNumber: editorWindowNumber,
+                        editableLayer: editableLayer, actionSource: { session.actionSource() }, apply: { rgba in
+                defer { try? FileManager.default.removeItem(at: session.output) }
+                try image.save(rgba: rgba, output: session.output)
+                try session.apply()
+            }, applyActionResult: { answer in
+                try session.applyNative(answer)
             }) { outcome in
                 switch outcome {
                 case .success: onClose(nil)
@@ -89,10 +98,11 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private let regionDescription: String?
     private let pixels: Data
     private let editorWindowNumber: Int?
-    private let actionInput: URL?
+    private let editableLayer: NativeActionWorkspace.EditableLayer?
+    private let actionSource: (@Sendable () -> NativeActionWorkspace.Source)?
     private let actionExecutable: URL?
     private let apply: (@Sendable (Data) throws -> Void)?
-    private let applyActionResult: (@Sendable (URL) throws -> Void)?
+    private let applyActionResult: (@Sendable (NativeActionWorkspace.Answer) throws -> JSONValue)?
     private let onFinish: @MainActor (Result<Data?, Error>) -> Void
     private var window: NSWindow?
     private var embeddedView: EditorPanelDock?
@@ -121,9 +131,11 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private var finished = false
 
     init(panel: CCXPackage.Panel, image: UXPPixels, resolution: Double? = nil, document: UXPPanelHost.DocumentInfo? = nil,
-         regionDescription: String? = nil, editorWindowNumber: Int? = nil, actionInput: URL? = nil,
+         regionDescription: String? = nil, editorWindowNumber: Int? = nil,
+         editableLayer: NativeActionWorkspace.EditableLayer? = nil,
+         actionSource: (@Sendable () -> NativeActionWorkspace.Source)? = nil,
          apply: (@Sendable (Data) throws -> Void)? = nil,
-         applyActionResult: (@Sendable (URL) throws -> Void)? = nil,
+         applyActionResult: (@Sendable (NativeActionWorkspace.Answer) throws -> JSONValue)? = nil,
          onFinish: @escaping @MainActor (Result<Data?, Error>) -> Void) {
         self.panel = panel
         self.selectedPanelID = panel.entrypoints[0].id
@@ -134,8 +146,9 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         self.regionDescription = regionDescription
         self.pixels = image.rgba
         self.editorWindowNumber = editorWindowNumber
-        self.actionInput = actionInput
-        actionExecutable = actionInput.map { _ in Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/PhotoCraft") }
+        self.editableLayer = editableLayer
+        self.actionSource = actionSource
+        actionExecutable = actionSource.map { _ in Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/PhotoCraft") }
         self.apply = apply
         self.applyActionResult = applyActionResult
         self.onFinish = onFinish
@@ -179,6 +192,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             let permissions: [String: JSONValue]
             let persistentApply: Bool
             let nativeActions: Bool
+            let editableLayer: NativeActionWorkspace.EditableLayer?
         }
         let paths = panel.assetPaths
         let config = Configuration(width: width, height: height, dpi: dpi, layerName: document?.layerName ?? "PhotoCraft layer",
@@ -187,7 +201,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                                    manifestVersion: panel.manifestVersion, panels: panel.entrypoints,
                                    assets: paths, modules: localModules(paths), webStorage: (try? readWebStorage()) ?? [],
                                    permissions: panel.permissions, persistentApply: apply != nil,
-                                   nativeActions: actionExecutable != nil)
+                                   nativeActions: actionExecutable != nil, editableLayer: editableLayer)
         let json = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
         controller.addUserScript(WKUserScript(source: "globalThis.pluginCraftConfig = \(json);", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         var resources = ["presentation", "bootstrap", "photoshop", "uxp"]
@@ -566,10 +580,13 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             end(.success(rgba))
             return
         }
-        deliverToEditor({ try apply(rgba) }, replyHandler: replyHandler)
+        deliverToEditor({
+            try apply(rgba)
+            return .boolean(true)
+        }, replyHandler: replyHandler)
     }
 
-    private func deliverToEditor(_ delivery: @escaping @Sendable () throws -> Void,
+    private func deliverToEditor(_ delivery: @escaping @Sendable () throws -> JSONValue,
                                  replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
         applyInFlight = true
         DispatchQueue.global(qos: .userInitiated).async {
@@ -577,7 +594,9 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             DispatchQueue.main.async {
                 self.applyInFlight = false
                 switch outcome {
-                case .success: replyHandler(true, nil)
+                case .success(let value):
+                    do { replyHandler(try Self.bridgeValue(value), nil) }
+                    catch { replyHandler(nil, error.localizedDescription) }
                 case .failure(let error): replyHandler(nil, error.localizedDescription)
                 }
                 if let finish = self.pendingFinish {
@@ -612,7 +631,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private func handleActionWorkspace(_ parameters: [String: Any],
                                        replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
         do {
-            guard let input = actionInput, let executable = actionExecutable,
+            guard let actionSource, let executable = actionExecutable,
                   let command = parameters["command"] as? String, !actionInFlight, !applyInFlight,
                   commitBuffer == nil else {
                 throw PanelError("The Photoshop action workspace is unavailable or busy.")
@@ -631,10 +650,13 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                 guard actionWorkspace == nil, height <= NativeActionWorkspace.maxPixels / width else {
                     throw PanelError("The Photoshop action workspace needs a canvas of at most \(NativeActionWorkspace.maxPixels.formatted()) pixels.")
                 }
-                workspace = try NativeActionWorkspace(executable: executable, input: input)
+                let source = actionSource()
+                workspace = try NativeActionWorkspace(executable: executable, source: source)
                 actionWorkspace = workspace
                 fields["documentName"] = document.map { .string($0.name) }
-                fields["sourceName"] = document.map { .string($0.layerName) }
+                if source.layerIndex == nil {
+                    fields["sourceName"] = document.map { .string($0.layerName) }
+                }
                 fields["zoom"] = document?.zoom.map { .number($0) }
                 fields["dpi"] = .number(dpi)
             } else {
@@ -703,11 +725,11 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                             switch command {
                             case "finish":
                                 self.clearActionWorkspace()
-                                guard let file = answer.renderedFile, let applyActionResult = self.applyActionResult else {
+                                guard let applyActionResult = self.applyActionResult else {
                                     throw PanelError("The Photoshop action returned no image.")
                                 }
                                 self.deliverToEditor({
-                                    try withExtendedLifetime(workspace) { try applyActionResult(file) }
+                                    try withExtendedLifetime(workspace) { try applyActionResult(answer) }
                                 }, replyHandler: replyHandler)
                             case "readPixels":
                                 self.actionPixels = answer.pixels

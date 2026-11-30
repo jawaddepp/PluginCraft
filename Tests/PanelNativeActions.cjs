@@ -24,6 +24,7 @@ async function main() {
     let commits = 0;
     let aborts = 0;
     let expectedWriteOffset;
+    let editableLayer;
 
     async function postMessage(message) {
         const {operation, params} = copy(message);
@@ -47,7 +48,8 @@ async function main() {
         switch (params.command) {
         case 'begin':
             assert.equal(open, false);
-            activeDocument = root;
+            activeDocument = editableLayer ? {...root, layers: [{...pixel, kind: 'Smart Object', name: editableLayer.name,
+                actionProperties: {generatorSettings: editableLayer.generatorSettings}}]} : root;
             open = true;
             return {state: activeDocument};
         case 'step': {
@@ -99,7 +101,7 @@ async function main() {
             assert.equal(open, true);
             open = false;
             commits++;
-            return true;
+            return editableLayer ? {editableLayer} : true;
         case 'abort':
             assert.equal(open, true);
             open = false;
@@ -113,7 +115,7 @@ async function main() {
     const location = new URL('plugincraft://panel/index.html');
     const context = {
         window: {fetch, webkit: {messageHandlers: {pluginCraft: {postMessage}}}},
-        location, URL, TextEncoder, TextDecoder, crypto: webcrypto, Uint8Array, atob, btoa,
+        location, URL, TextEncoder, TextDecoder, crypto: webcrypto, Uint8Array, atob, btoa, setTimeout,
         navigator: {language: 'en'}, pluginCraftConfig: {
             width: 2, height: 2, dpi: 96, documentName: 'Original document', layerName: 'Original',
             pluginID: 'test', nativeActions: true, persistentApply: true,
@@ -207,6 +209,39 @@ async function main() {
     assert.equal(commits, 1);
     assert.equal(requests.filter(row => row.assetPath).length, stagedBeforeInvalidToken);
     assert.equal(requests.some(row => row.descriptor?.null?._path === token), false);
+    editableLayer = {name: 'Editable result', generatorSettings: {amount: 40}};
+    await core.executeAsModal(async () => {
+        await action.batchPlay([makeSmart]);
+        await core.executeAsModal(() => assert.equal(originalLayer.kind, constants.LayerKind.SMARTOBJECT));
+    });
+    assert.equal(commits, 2);
+    assert.equal(originalLayer.kind, constants.LayerKind.SMARTOBJECT);
+    assert.equal(originalLayer.name, editableLayer.name);
+    const settings = {_obj: 'get', _target: [{_property: 'generatorSettings'}, layerRef(originalLayer.id)]};
+    assert.deepEqual(copy(action.batchPlay([settings], {synchronousExecution: true})[0].generatorSettings), {amount: 40});
+    const [appearance] = action.batchPlay([{_obj: 'get', _target: [layerRef(originalLayer.id)]}], {synchronousExecution: true});
+    assert.deepEqual(copy(appearance.mode), {_enum: 'blendMode', _value: 'normal'});
+    assert.equal(appearance.opacity, 255);
+    assert.equal(appearance.fillOpacity, 255);
+    await core.executeAsModal(async () => {
+        assert.equal(original.activeLayers[0].id, originalLayer.id);
+        assert.deepEqual(copy((await action.batchPlay([settings]))[0].generatorSettings), {amount: 40});
+    });
+    assert.equal(commits, 2);
+    const reopened = vm.createContext({...context, window: {...context.window},
+        pluginCraftConfig: {...context.pluginCraftConfig, editableLayer}});
+    for (const file of ['bootstrap.js', 'photoshop.js', 'uxp.js']) {
+        const path = require.resolve('../PanelRuntime/' + file);
+        vm.runInContext(fs.readFileSync(path, 'utf8'), reopened, {filename: path});
+    }
+    const reopenedPS = reopened.require('photoshop');
+    assert.equal(reopenedPS.app.activeDocument.activeLayers[0].name, editableLayer.name);
+    const selectedOnOpen = new Promise(resolve => reopenedPS.action.addNotificationListener(['select'], resolve));
+    assert.equal(await selectedOnOpen, 'select');
+    const initial = reopenedPS.action.batchPlay([settings], {synchronousExecution: true});
+    assert.deepEqual(copy(initial[0].generatorSettings), {amount: 40});
+    await reopenedPS.core.executeAsModal(() => reopenedPS.action.batchPlay([makeSmart]));
+    assert.equal(commits, 3);
     console.log('Native Photoshop modal routing, stable IDs, scoped PSD tokens, pixel transfers, and rollback passed.');
 }
 

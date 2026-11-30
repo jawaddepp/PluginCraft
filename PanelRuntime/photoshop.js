@@ -34,6 +34,23 @@
     let history = { id: 1, name: 'Open' };
     let records = new Map([[sourceID, newLayer(job.layerName || 'Active layer', 'pixel')]]);
 
+    const notificationListeners = new Map();
+    function notifyEditableSelection(listener) {
+        const events = notificationListeners.get(listener);
+        if (!events?.has('select') && !events?.has('all')) return;
+        const descriptor = {_obj: 'select', _target: [{_ref: 'layer', _id: sourceID}], layerID: [sourceID]};
+        Promise.resolve().then(() => listener('select', descriptor)).catch(() => {});
+    }
+    let editableLayer = job.editableLayer;
+    function setEditableLayer(metadata) {
+        editableLayer = metadata;
+        const layer = records.get(sourceID);
+        layer.kind = 'smartObject';
+        layer.name = metadata.name;
+        layer.actionProperties = metadata.generatorSettings == null ? {} : {generatorSettings: metadata.generatorSettings};
+    }
+    if (editableLayer) setEditableLayer(editableLayer);
+
     function rectangle(left, top, right, bottom) {
         return { left, top, right, bottom, width: right - left, height: bottom - top };
     }
@@ -343,7 +360,7 @@
     async function startWorkspace(modal) {
         if (modal.workspace) return modal.workspace;
         const source = records.get(sourceID);
-        if (modal.wrote || records.size !== 1 || !source || source.name !== (job.layerName || 'Active layer') ||
+        if (modal.wrote || records.size !== 1 || !source || source.name !== (editableLayer?.name || job.layerName || 'Active layer') ||
             !source.visible || source.opacity !== 100 || source.blendMode !== 'normal' || pixelSelection) {
             throw new Error('Start native Photoshop actions before editing the captured image in this modal operation.');
         }
@@ -432,6 +449,7 @@
         }
         const params = descriptorForWorkspace(descriptor, active);
         const { state, result } = await job.request('actionWorkspace', {command: 'step', ...params});
+        if (descriptor._obj !== 'get' && result?._obj !== 'error') transaction.nativeChanged = true;
         const next = state ? captureWorkspaceState(workspace, state) : active;
         if (descriptor._obj === 'close' && result?._obj !== 'error' && next.id !== target.id) {
             workspace.documents.delete(target.id);
@@ -708,6 +726,7 @@
             const outcome = await job.writeWorkspacePixels(imageBytes(input), {
                 ...location, width: input.width, height: input.height, components: input.components, targetBounds, replace
             });
+            modal.nativeChanged = true;
             if (outcome?.state) captureWorkspaceState(modal.workspace, outcome.state);
         });
     }
@@ -791,6 +810,13 @@
 
     const core = Object.freeze({
         async executeAsModal(fn, options = {}) {
+            if (transaction?.context && transaction.workspace && !transaction.finishing) {
+                try { return await fn(transaction.context, options.descriptor); }
+                catch (error) {
+                    transaction.workspaceFailure ??= error;
+                    throw error;
+                }
+            }
             if (transaction) throw new Error('A panel operation is already running.');
             if (committed) throw new Error('The panel has finished applying its result.');
             const saved = snapshot();
@@ -827,15 +853,24 @@
                 }
             });
             try {
-                const result = await fn(Object.freeze({ hostControl, isCancelled: false, reportProgress() {} }), options.descriptor);
+                if (editableLayer && job.nativeActions) {
+                    transaction.workspaceRequested = true;
+                    await startWorkspace(transaction);
+                }
+                transaction.context = Object.freeze({ hostControl, isCancelled: false, reportProgress() {} });
+                const result = await fn(transaction.context, options.descriptor);
                 transaction.finishing = true;
                 await transaction.workspaceQueue;
                 if (transaction.workspaceFailure) throw transaction.workspaceFailure;
                 if (transaction.unsupportedAction) throw new Error(transaction.unsupportedAction.message);
                 if (transaction.suspended) throw new Error('The operation did not finish its history transaction.');
-                if (transaction.workspace && !transaction.preview) {
+                if (transaction.workspace && transaction.nativeChanged && !transaction.preview) {
                     const outcome = await job.request('actionWorkspace', { command: 'finish' });
-                    if (outcome !== true) throw new Error('PhotoCraft did not apply the native workspace result.');
+                    if (outcome?.editableLayer) {
+                        setEditableLayer(outcome.editableLayer);
+                        transaction.notifySelection = true;
+                    }
+                    else if (outcome !== true) throw new Error('PhotoCraft did not apply the native workspace result.');
                     transaction.workspaceFinished = true;
                     if (!job.persistentApply) committed = true;
                 } else if (transaction.wrote) {
@@ -866,7 +901,11 @@
                 if (transaction.workspaceAttempted && !transaction.workspaceFinished) {
                     await job.request('actionWorkspace', { command: 'abort' }).catch(() => {});
                 }
+                const notifySelection = transaction.notifySelection;
                 transaction = null;
+                if (notifySelection) {
+                    for (const listener of notificationListeners.keys()) notifyEditableSelection(listener);
+                }
                 for (const id of handles.keys()) {
                     if (!records.has(id)) handles.delete(id);
                 }
@@ -925,6 +964,8 @@
             const group = layer.kind === 'group';
             const kinds = { adjustment: 2, text: 3, shape: 4, smartObject: 5, group: 7, solidColor: 11 };
             result = {
+                mode: actionEnum('blendMode', layer.blendMode),
+                opacity: Math.round(layer.opacity * 255 / 100), fillOpacity: 255,
                 ...layer.actionProperties, layerID: target, name: layer.name, visible: layer.visible,
                 background: layer.background ?? false, layerKind: kinds[layer.kind] ?? 1,
                 layerSection: actionEnum('layerSectionType', group ? 'layerSectionStart' : 'layerSectionContent'),
@@ -1019,8 +1060,22 @@
     }
 
     const action = Object.freeze({
-        async addNotificationListener() {},
-        async removeNotificationListener() {},
+        async addNotificationListener(events, listener) {
+            if (!Array.isArray(events) || typeof listener !== 'function') return;
+            const registered = notificationListeners.get(listener) ?? new Set();
+            const alreadyObservedSelection = registered.has('select') || registered.has('all');
+            for (const event of events) registered.add(event?.event ?? event);
+            notificationListeners.set(listener, registered);
+            if (editableLayer && !alreadyObservedSelection && (registered.has('select') || registered.has('all'))) {
+                setTimeout(() => notifyEditableSelection(listener), 0);
+            }
+        },
+        async removeNotificationListener(events, listener) {
+            const registered = notificationListeners.get(listener);
+            if (!registered) return;
+            for (const event of events) registered.delete(event?.event ?? event);
+            if (!registered.size) notificationListeners.delete(listener);
+        },
         batchPlay(descriptors, options = {}) {
             if (!Array.isArray(descriptors)) throw new TypeError('Photoshop actions must be an array of descriptors.');
             if (options.synchronousExecution === true && descriptors.every(descriptor => descriptor?._obj === 'get')) {
