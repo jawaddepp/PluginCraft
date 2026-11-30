@@ -23,6 +23,7 @@
     let nextHistoryID = 2;
     let roots = [sourceID];
     let selection = [sourceID];
+    let pixelSelection = null;
     let sourcePromise;
     let transaction;
     let committed = false;
@@ -370,7 +371,10 @@
             layer.preview = transaction.preview;
             transaction.wrote = true;
         },
-        async getSelection(options = {}) { verifyDocument(options.documentID); return null; },
+        async getSelection(options = {}) {
+            verifyDocument(options.documentID);
+            return pixelSelection ? readTile(pixelSelection, options) : null;
+        },
         async getLayerMask(options) {
             verifyDocument(options.documentID);
             const tile = state(options.layerID).mask;
@@ -388,12 +392,12 @@
     });
 
     function snapshot() {
-        return { roots: roots.slice(), selection: selection.slice(), history,
+        return { roots: roots.slice(), selection: selection.slice(), history, pixelSelection,
             records: new Map(Array.from(records, ([id, layer]) => [id, { ...layer, children: layer.children.slice() }])) };
     }
 
     function restore(saved) {
-        ({ roots, selection, history, records } = saved);
+        ({ roots, selection, history, records, pixelSelection } = saved);
     }
 
     const core = Object.freeze({
@@ -429,7 +433,13 @@
                     history = { id: nextHistoryID++, name };
                     if (!transaction.preview) {
                         await job.commit(await renderLayers(roots, false));
-                        committed = true;
+                        if (job.persistentApply) {
+                            // The editor owns the output layer. Keep the panel on its captured
+                            // input so a second Apply uses that source and its current settings.
+                            restore(saved);
+                        } else {
+                            committed = true;
+                        }
                     }
                 }
                 return result;
@@ -442,23 +452,43 @@
         }
     });
 
+    async function playDescriptor(descriptor) {
+        const target = descriptor._target?.find(item => item._ref === 'layer');
+        if (descriptor._obj === 'get' && target?._id != null) {
+            return { boundsNoMask: { ...state(target._id).bounds } };
+        }
+        if (descriptor._obj === 'select' && target?._id != null) {
+            state(target._id);
+            selection = [target._id];
+            return {};
+        }
+        if (descriptor._obj === 'autoCutout') {
+            try {
+                requireModal();
+                if (selection.length !== 1 || selection[0] !== sourceID) {
+                    throw new Error('Select Subject uses the captured source layer.');
+                }
+                const bytes = await job.subjectMask();
+                if (!(bytes instanceof Uint8Array) || bytes.length !== width * height) {
+                    throw new Error('The host returned an invalid subject mask.');
+                }
+                pixelSelection = { bytes, bounds: canvas, components: 1 };
+                return {};
+            } catch (error) {
+                return { _obj: 'error', message: error.message };
+            }
+        }
+        return { _obj: 'error', message: 'The Photoshop action is unavailable in this panel host.' };
+    }
+
     const action = Object.freeze({
         async addNotificationListener() {},
         async removeNotificationListener() {},
         async batchPlay(descriptors) {
-            return descriptors.map(descriptor => {
-                const target = descriptor._target?.find(item => item._ref === 'layer');
-                if (descriptor._obj === 'get' && target?._id != null) {
-                    return { boundsNoMask: { ...state(target._id).bounds } };
-                }
-                if (descriptor._obj === 'select' && target?._id != null) {
-                    state(target._id);
-                    selection = [target._id];
-                    return {};
-                }
-                return { _obj: 'error', message: 'The Photoshop action is unavailable in this panel host.' };
-            });
-        }
+            const results = [];
+            for (const descriptor of descriptors) results.push(await playDescriptor(descriptor));
+            return results;
+        },
     });
 
     globalThis.pluginCraftPhotoshop = Object.freeze({

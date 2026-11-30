@@ -41,16 +41,22 @@
         baseURL: location.origin === 'null' ? `${location.protocol}//${location.host}/` : `${location.origin}/`,
         request,
         pixels: () => readChunks('pixels', {}),
+        subjectMask: () => readChunks('subjectMask', {}),
         asset: path => readChunks('assetRead', { path }),
         async commit(bytes) {
             if (!(bytes instanceof Uint8Array) || bytes.length !== config.width * config.height * 4) {
                 throw new Error('The panel returned an invalid RGBA buffer.');
             }
             await request('beginCommit');
-            for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-                await request('commitChunk', { offset, base64: encode(bytes.subarray(offset, offset + chunkSize)) });
+            try {
+                for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+                    await request('commitChunk', { offset, base64: encode(bytes.subarray(offset, offset + chunkSize)) });
+                }
+                await request('finishCommit');
+            } catch (error) {
+                await request('abortCommit').catch(() => {});
+                throw error;
             }
-            await request('finishCommit');
         },
     });
     Object.defineProperty(globalThis, 'pluginCraftJob', { value: job });

@@ -40,14 +40,26 @@ do {
     } else {
         let bridge = PhotoCraftBridge(port: UInt16(args[1])!, tokenFile: URL(fileURLWithPath: args[2]),
                                       workspace: URL(fileURLWithPath: args[3]))
-        let applied = try bridge.processLayer(filterName: "Bridge Smoke Test") { input, output in
-            let image = try UXPPixels(input: input)
+        if args.count > 4, args[4] == "--persistent" {
+            let session = try bridge.prepareLayer(filterName: "Bridge Smoke Test")
+            let image = try UXPPixels(input: session.input)
             precondition(image.width == 1 && image.height == 1)
-            try image.save(rgba: Data([213, 100, 200, 255]), output: output)
-            FileHandle.standardOutput.write(Data("ready\n".utf8))
-            return readLine() == "apply"
+            try image.save(rgba: Data([213, 100, 200, 255]), output: session.output)
+            try session.apply()
+            FileHandle.standardOutput.write(Data("applied\n".utf8))
+            guard readLine() == "apply" else { exit(3) }
+            try image.save(rgba: Data([37, 181, 62, 255]), output: session.output)
+            try session.apply()
+        } else {
+            let applied = try bridge.processLayer(filterName: "Bridge Smoke Test") { input, output in
+                let image = try UXPPixels(input: input)
+                precondition(image.width == 1 && image.height == 1)
+                try image.save(rgba: Data([213, 100, 200, 255]), output: output)
+                FileHandle.standardOutput.write(Data("ready\n".utf8))
+                return readLine() == "apply"
+            }
+            guard applied else { exit(3) }
         }
-        guard applied else { exit(3) }
     }
 } catch {
     FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
@@ -101,7 +113,8 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
         "Edited.png": "pixels",
         "Reopened.png": "reopen",
     }
-    for name in cases:
+    persistent = "Persistent.png"
+    for name in (*cases, persistent):
         fixture(exchange / name)
     harness = root / "main.swift"
     harness.write_text(HARNESS)
@@ -206,7 +219,43 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
                 actual = subprocess.check_output([runner, "--read-result", exchange / verified], text=True)
                 assert actual.strip() == "213,100,200,255", actual
 
+        control(port, token, "app.open", {"path": persistent})
+        source = document()["activeLayer"]
+        unrelated = command("layer.duplicate", {"layer": source, "name": "Unrelated"})["layer"]
+        command("layer.select", {"layer": source})
+        with subprocess.Popen([runner, str(port), token_file, exchange, "--persistent"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True) as run:
+            try:
+                assert select.select([run.stdout], [], [], 40)[0], "First persistent Apply did not finish."
+                assert run.stdout.readline() == "applied\n", run.stderr.read()
+                first = document()
+                other, first_result, original = first["layers"]
+                assert other["id"] == unrelated and other["visible"], first
+                assert first_result["id"] == first["activeLayer"] and first_result["visible"], first
+                assert original["id"] == source and not original["visible"], first
+                command("layer.setProps", {"layer": unrelated, "visible": False})
+                changed = document()
+                assert changed["revision"] > first["revision"] and not changed["layers"][0]["visible"], changed
+                _, error = run.communicate("apply\n", timeout=40)
+            finally:
+                if run.poll() is None:
+                    run.kill()
+        assert run.returncode == 0, error
+        after = document()
+        other, second_result, previous_result, original = after["layers"]
+        assert other["id"] == unrelated and not other["visible"], after
+        assert previous_result["id"] == first_result["id"], after
+        assert original["id"] == source and not original["visible"], after
+        assert second_result["id"] == after["activeLayer"] and second_result["id"] != first_result["id"], after
+        assert second_result["name"] == first_result["name"] and second_result["visible"], after
+        verified = "Verified-" + persistent
+        control(port, token, "app.save", {"path": verified})
+        actual = subprocess.check_output([runner, "--read-result", exchange / verified], text=True)
+        assert actual.strip() == "37,181,62,255", actual
+
         print("PhotoCraft applied exact RGBA after reselecting or hiding another layer, and rejected stale output after editing the source or reopening the file.")
+        print("Two Applies in one session retained both results and the source, with the second result visible after another layer changed.")
     except Exception:
         print(log_path.read_text(), file=sys.stderr)
         raise

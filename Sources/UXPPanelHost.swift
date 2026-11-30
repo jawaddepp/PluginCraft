@@ -1,27 +1,51 @@
 import AppKit
+import CoreVideo
 import Darwin
 import UniformTypeIdentifiers
+import Vision
 import WebKit
 
 struct UXPPanelHost {
     static let maxPixels = 4_000_000
     let panel: CCXPackage.Panel
 
-    func apply(input: URL, output: URL, editorWindowNumber: Int? = nil) throws -> Bool {
-        let image = try UXPPixels(input: input)
-        guard image.height <= Self.maxPixels / image.width else { throw PanelError("HTML panels currently support canvases up to 4 megapixels.") }
+    func apply(input: URL, output: URL) throws -> Bool {
+        let image = try readInput(input)
         let result = PanelResult()
         let panel = panel
-        let width = image.width
-        let height = image.height
-        let pixels = image.rgba
         DispatchQueue.main.async {
-            PanelWindow(panel: panel, width: width, height: height, pixels: pixels,
-                        result: result, editorWindowNumber: editorWindowNumber).open()
+            PanelWindow(panel: panel, image: image) { result.finish($0) }.open()
         }
         guard let rgba = try result.wait() else { return false }
         try image.save(rgba: rgba, output: output)
         return true
+    }
+
+    func openEmbedded(input: URL, output: URL, editorWindowNumber: Int,
+                      apply: @escaping @Sendable () throws -> Void,
+                      onClose: @escaping @MainActor (Error?) -> Void) throws {
+        let image = try readInput(input)
+        let panel = panel
+        DispatchQueue.main.async {
+            PanelWindow(panel: panel, image: image, editorWindowNumber: editorWindowNumber, apply: { rgba in
+                defer { try? FileManager.default.removeItem(at: output) }
+                try image.save(rgba: rgba, output: output)
+                try apply()
+            }) { outcome in
+                switch outcome {
+                case .success: onClose(nil)
+                case .failure(let error): onClose(error)
+                }
+            }.open()
+        }
+    }
+
+    private func readInput(_ input: URL) throws -> UXPPixels {
+        let image = try UXPPixels(input: input)
+        guard image.height <= Self.maxPixels / image.width else {
+            throw PanelError("HTML panels currently support canvases up to 4 megapixels.")
+        }
+        return image
     }
 }
 
@@ -56,21 +80,29 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private let width: Int
     private let height: Int
     private let pixels: Data
-    private let result: PanelResult
     private let editorWindowNumber: Int?
+    private let apply: (@Sendable (Data) throws -> Void)?
+    private let onFinish: @MainActor (Result<Data?, Error>) -> Void
     private var window: NSWindow?
     private var embeddedView: EditorPanelDock?
     private var webView: WKWebView?
-    private var committed: Data?
+    private var subjectMaskWork: Task<Data, Error>?
+    private var subjectMaskWaiters = 0
+    private var commitBuffer: Data?
+    private var applyInFlight = false
+    private var pendingFinish: Result<Data?, Error>?
     private var finished = false
 
-    init(panel: CCXPackage.Panel, width: Int, height: Int, pixels: Data, result: PanelResult, editorWindowNumber: Int?) {
+    init(panel: CCXPackage.Panel, image: UXPPixels, editorWindowNumber: Int? = nil,
+         apply: (@Sendable (Data) throws -> Void)? = nil,
+         onFinish: @escaping @MainActor (Result<Data?, Error>) -> Void) {
         self.panel = panel
-        self.width = width
-        self.height = height
-        self.pixels = pixels
-        self.result = result
+        self.width = image.width
+        self.height = image.height
+        self.pixels = image.rgba
         self.editorWindowNumber = editorWindowNumber
+        self.apply = apply
+        self.onFinish = onFinish
     }
 
     func open() {
@@ -99,9 +131,10 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             let panelID: String
             let assets: [String]
             let permissions: [String: JSONValue]
+            let persistentApply: Bool
         }
         let config = Configuration(width: width, height: height, layerName: "PhotoCraft layer", panelID: panel.panelID,
-                                   assets: panel.assets.keys.sorted(), permissions: panel.permissions)
+                                   assets: panel.assets.keys.sorted(), permissions: panel.permissions, persistentApply: apply != nil)
         let json = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
         controller.addUserScript(WKUserScript(source: "globalThis.pluginCraftConfig = \(json);", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         for resource in ["bootstrap", "photoshop", "uxp"] {
@@ -169,7 +202,15 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         if close { window?.close() }
         webView = nil
         window = nil
-        result.finish(outcome)
+        subjectMaskWork?.cancel()
+        subjectMaskWork = nil
+        commitBuffer = nil
+        if applyInFlight {
+            // The dock can disappear immediately while its current transaction retains the session.
+            pendingFinish = outcome
+        } else {
+            onFinish(outcome)
+        }
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
@@ -211,11 +252,74 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             } catch { replyHandler(nil, error.localizedDescription) }
             return
         }
+        if operation == "finishCommit" {
+            finishCommit(replyHandler)
+            return
+        }
+        if operation == "subjectMask" {
+            readSubjectMask(parameters, replyHandler: replyHandler)
+            return
+        }
         do {
             let answer = try handle(operation, parameters: parameters)
             replyHandler(answer, nil)
-            if operation == "finishCommit", let committed { end(.success(committed)) }
         } catch { replyHandler(nil, error.localizedDescription) }
+    }
+
+    private func readSubjectMask(_ parameters: [String: Any],
+                                 replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
+        do {
+            let range = try chunkRange(width * height, parameters)
+            guard subjectMaskWaiters < 8 else { throw PanelError("Too many pending subject mask requests.") }
+            let work = subjectMaskWork ?? Task.detached(priority: .userInitiated) { [pixels, width, height] in
+                try ForegroundSubjectMask.make(pixels: pixels, width: width, height: height)
+            }
+            subjectMaskWork = work
+            subjectMaskWaiters += 1
+            Task { @MainActor [weak self] in
+                let outcome = await work.result
+                guard let self, !self.finished else {
+                    replyHandler(nil, "The panel was closed.")
+                    return
+                }
+                self.subjectMaskWaiters -= 1
+                switch outcome {
+                case .success(let mask):
+                    replyHandler(["size": mask.count, "base64": mask[range].base64EncodedString()], nil)
+                case .failure(let error):
+                    replyHandler(nil, error.localizedDescription)
+                }
+            }
+        } catch { replyHandler(nil, error.localizedDescription) }
+    }
+
+    private func finishCommit(_ replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
+        guard let rgba = commitBuffer, rgba.count == pixels.count else {
+            commitBuffer = nil
+            replyHandler(nil, "Apply returned an incomplete image.")
+            return
+        }
+        commitBuffer = nil
+        guard let apply else {
+            replyHandler(true, nil)
+            end(.success(rgba))
+            return
+        }
+        applyInFlight = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome = Result { try apply(rgba) }
+            DispatchQueue.main.async {
+                self.applyInFlight = false
+                switch outcome {
+                case .success: replyHandler(true, nil)
+                case .failure(let error): replyHandler(nil, error.localizedDescription)
+                }
+                if let finish = self.pendingFinish {
+                    self.pendingFinish = nil
+                    self.onFinish(finish)
+                }
+            }
+        }
     }
 
     private func handle(_ operation: String, parameters p: [String: Any]) throws -> Any {
@@ -225,18 +329,19 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             guard let path = p["path"] as? String, let asset = panel.assets[path] else { throw PanelError("Panel asset not found.") }
             return try chunk(asset, p)
         case "beginCommit":
-            guard committed == nil else { throw PanelError("An Apply operation is already in progress.") }
-            committed = Data(capacity: pixels.count)
+            guard !applyInFlight, commitBuffer == nil else { throw PanelError("An Apply operation is already in progress.") }
+            commitBuffer = Data(capacity: pixels.count)
         case "commitChunk":
-            guard let offset = p["offset"] as? Int, offset == committed?.count,
+            guard let offset = p["offset"] as? Int, offset == commitBuffer?.count,
                   let encoded = p["base64"] as? String, encoded.utf8.count <= 4 * (Self.chunkLimit + 2) / 3,
-                  let bytes = Data(base64Encoded: encoded), let count = committed?.count,
+                  let bytes = Data(base64Encoded: encoded), let count = commitBuffer?.count,
                   !bytes.isEmpty, bytes.count <= min(Self.chunkLimit, pixels.count - count) else {
+                commitBuffer = nil
                 throw PanelError("Invalid Apply pixel chunk.")
             }
-            committed?.append(bytes)
-        case "finishCommit":
-            guard committed?.count == pixels.count else { throw PanelError("Apply returned an incomplete image.") }
+            commitBuffer?.append(bytes)
+        case "abortCommit":
+            commitBuffer = nil
         case "storageRead":
             let path = try storagePath(p)
             if !FileManager.default.fileExists(atPath: path.path) { return NSNull() }
@@ -291,12 +396,16 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     }
 
     private func chunk(_ data: Data, _ parameters: [String: Any]) throws -> [String: Any] {
-        guard let offset = parameters["offset"] as? Int, (0...data.count).contains(offset),
+        let range = try chunkRange(data.count, parameters)
+        return ["size": data.count, "base64": data[range].base64EncodedString()]
+    }
+
+    private func chunkRange(_ count: Int, _ parameters: [String: Any]) throws -> Range<Int> {
+        guard let offset = parameters["offset"] as? Int, (0...count).contains(offset),
               let length = parameters["length"] as? Int, (1...Self.chunkLimit).contains(length) else {
             throw PanelError("Invalid panel buffer range.")
         }
-        let end = offset + min(length, data.count - offset)
-        return ["size": data.count, "base64": data[offset..<end].base64EncodedString()]
+        return offset..<(offset + min(length, count - offset))
     }
 
     private func networkRequest(_ p: [String: Any]) throws -> URLRequest {
@@ -347,6 +456,88 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         }
         let headers = response.value(forHTTPHeaderField: "Content-Type").map { ["content-type": $0] } ?? [:]
         return ["status": response.statusCode, "headers": headers, "base64": data.base64EncodedString()]
+    }
+}
+
+private enum ForegroundSubjectMask {
+    static func make(pixels: Data, width: Int, height: Int) throws -> Data {
+        guard #available(macOS 14, *) else {
+            throw PanelError("Automatic subject selection requires macOS 14 or later. Use a cutout layer with transparency.")
+        }
+        try Task.checkCancellation()
+        guard let provider = CGDataProvider(data: pixels as CFData),
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                                  bytesPerRow: width * 4, space: colorSpace,
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+                                  provider: provider, decode: nil, shouldInterpolate: false,
+                                  intent: .defaultIntent) else {
+            throw PanelError("The layer could not be read for automatic subject selection.")
+        }
+        let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
+        let request = VNGenerateForegroundInstanceMaskRequest()
+        try handler.perform([request])
+        try Task.checkCancellation()
+        guard let observation = request.results?.first, !observation.allInstances.isEmpty else {
+            throw PanelError("No subject was found in this layer. Use a cutout layer with transparency.")
+        }
+        let buffer = try observation.generateScaledMaskForImage(forInstances: observation.allInstances, from: handler)
+        let mask = try grayscale(buffer, width: width, height: height)
+        try Task.checkCancellation()
+        guard mask.contains(where: { $0 != 0 }) else {
+            throw PanelError("No subject was found in this layer. Use a cutout layer with transparency.")
+        }
+        return mask
+    }
+
+    private static func grayscale(_ buffer: CVPixelBuffer, width: Int, height: Int) throws -> Data {
+        let format = CVPixelBufferGetPixelFormatType(buffer)
+        let bytesPerSample: Int
+        switch format {
+        case kCVPixelFormatType_OneComponent8: bytesPerSample = 1
+        case kCVPixelFormatType_OneComponent16Half: bytesPerSample = 2
+        case kCVPixelFormatType_OneComponent32Float: bytesPerSample = 4
+        default: throw PanelError("Automatic subject selection returned an unsupported mask format.")
+        }
+        guard !CVPixelBufferIsPlanar(buffer), CVPixelBufferGetWidth(buffer) == width,
+              CVPixelBufferGetHeight(buffer) == height,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
+            throw PanelError("Automatic subject selection returned an invalid mask.")
+        }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+        guard rowBytes >= width * bytesPerSample, let base = CVPixelBufferGetBaseAddress(buffer) else {
+            throw PanelError("The automatic subject mask could not be read.")
+        }
+        var mask = Data(count: width * height)
+        mask.withUnsafeMutableBytes { (output: UnsafeMutableRawBufferPointer) in
+            for y in 0..<height {
+                // The upright Vision image buffer and the captured RGBA share top-first rows.
+                // Use the buffer stride since Vision can pad each row.
+                let row = base.advanced(by: y * rowBytes)
+                if format == kCVPixelFormatType_OneComponent8 {
+                    let start = y * width
+                    output[start..<(start + width)].copyBytes(from: UnsafeRawBufferPointer(start: row, count: width))
+                    continue
+                }
+                for x in 0..<width {
+                    let offset = x * bytesPerSample
+                    let sample = format == kCVPixelFormatType_OneComponent32Float
+                        ? row.loadUnaligned(fromByteOffset: offset, as: Float.self)
+                        : halfSample(row.loadUnaligned(fromByteOffset: offset, as: UInt16.self))
+                    output[y * width + x] = sample.isFinite ? UInt8((min(1, max(0, sample)) * 255).rounded()) : 0
+                }
+            }
+        }
+        return mask
+    }
+
+    // Decode the half-precision Core Video channel on Intel as well as Apple silicon.
+    private static func halfSample(_ bits: UInt16) -> Float {
+        let exponent = Int32((bits >> 10) & 0x1f)
+        guard bits & 0x8000 == 0, exponent != 0x1f else { return 0 }
+        let fraction = bits & 0x03ff
+        return exponent == 0 ? scalbnf(Float(fraction), -24) : scalbnf(Float(fraction | 0x0400), exponent - 25)
     }
 }
 

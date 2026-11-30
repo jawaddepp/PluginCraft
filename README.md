@@ -22,6 +22,8 @@ After updating PhotoCraft, run `./install-native.sh --check` again. For a suppor
 
 The local PhotoCraft derivative adds **Filter → Plug-ins → Open Photoshop CCX…**. With a pixel layer selected, choose an HTML `.ccx` to open it in a dock along the right edge of the editor. PhotoCraft keeps the canvas and its own panels alongside the dock. Drag the dock’s left divider to set its width, or click the chevron to collapse and expand it.
 
+Click the diagonal arrows in the dock header to switch between compact and wide layouts. With enough room, Filter Archive shows its original preview, filter catalog, and settings side by side. Use the catalog’s grid toggle for two columns of filters. Drag the handles in the **Rim Light** preview to change the light direction. **Apply to new layer** adds a result layer and keeps the panel and its settings open for another Apply.
+
 The app has its own settings directory and hosts the single-panel HTML CCX subset described below, including the original Filter Archive sign-in. The standard PhotoCraft app's **Filter → Plug-ins → Install Plug-in…** command installs WebAssembly pixel filters. [PhotoCraft’s plug-in API](https://github.com/storytold/photocraft/blob/v0.23.1/docs/plugins.md)
 
 ### Build from a local PhotoCraft checkout
@@ -64,7 +66,7 @@ The command line can run the same CCX on an 8-bit RGB PNG, with an optional fina
 
 Choose **Run Filter Archive…** or **PhotoCraft → Services → PluginCraft: Filter Archive**, then select the original `Filter-Archive.ccx` from your purchase once. PluginCraft opens the original HTML, scripts, and bundled assets in a local WebKit window. Sign in through the panel’s original SesoHQ flow. Apply returns the panel’s result as one PhotoCraft layer. The Affinity package remains available through **Run Filter Archive (Affinity ZIP)…**.
 
-The HTML host supports one non-native panel per CCX, a 4-megapixel RGBA8 canvas, virtual Photoshop layers and preview writes, and plugin-private settings scoped to the package contents. SesoHQ sign-in uses the manifest-declared vendor HTTPS service through the host. The original panel was verified through its sign-in screen. Layer output was verified with a synthetic HTML package. Individual licensed effects, subject-selection workflows, and nested vendor webviews need separate verification.
+The HTML host supports one non-native panel per CCX, a 4-megapixel RGBA8 canvas, virtual Photoshop layers and preview writes, and plugin-private settings scoped to the package contents. SesoHQ sign-in uses the manifest-declared vendor HTTPS service through the host. Filter Archive’s Rim Light direction controls and repeated layer output were verified in the embedded panel. For an opaque source image, the host uses Apple Vision on macOS 14 or newer for Rim Light’s subject mask. Compatibility with other licensed effects and nested vendor webviews is unverified.
 
 Open a panel with a local PNG to test outside PhotoCraft. Exit status 3 means the panel was closed without applying.
 
@@ -87,7 +89,7 @@ The same report is available as JSON for development and testing.
 
 Run `./Tests/CCXSmoke.sh` to test valid and malformed packages. Pass a local `.ccx` path as an optional argument to inspect it in the same run. Run `./Tests/UXPSmoke.sh` to verify direct command execution and `./Tests/PanelSmoke.sh` to verify packaged HTML and exact RGBA output in WebKit. The tests require Python 3 and Swift 6. The panel test opens a window in the macOS desktop session.
 
-Run `./Tests/PhotoCraftBridgeSmoke.sh "$HOME/Applications/PhotoCraft with PluginCraft.app/Contents/MacOS/PhotoCraft"` to verify Apply after reselecting the source or changing another layer's visibility. The test uses an isolated PhotoCraft session and also verifies that source pixel edits and reopening the same file reject stale output.
+Run `./Tests/PhotoCraftBridgeSmoke.sh "$HOME/Applications/PhotoCraft with PluginCraft.app/Contents/MacOS/PhotoCraft"` to verify repeated Apply in one session, including after reselecting the source or changing another layer's visibility. The test uses an isolated PhotoCraft session and also verifies that source pixel edits and reopening the same file reject stale output.
 
 Run `./Tests/UXPBenchmark.sh` to measure the Invert example through the CLI, including PNG decoding and encoding. It reports medians on fixed test images. Use `--large` to include a 6000 × 4000 canvas or pass the executable from another PluginCraft build to measure it with the same inputs.
 

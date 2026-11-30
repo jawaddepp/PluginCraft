@@ -17,7 +17,7 @@ private final class EmbeddedPhotoCraft: NSObject {
         let command = URL(fileURLWithPath: path)
         let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self, !self.running, NSApp.modalWindow == nil,
+                guard let self, NSApp.modalWindow == nil,
                       (try? FileManager.default.removeItem(at: command)) != nil else { return }
                 self.openCCX()
             }
@@ -36,8 +36,8 @@ private final class EmbeddedPhotoCraft: NSObject {
         picker.allowedContentTypes = [UTType(filenameExtension: "ccx") ?? .data]
         running = true
         guard picker.runModal() == .OK, let file = picker.url else { running = false; return }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result {
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            do {
                 let panel = try CCXPackage.loadPanel(file)
                 let environment = ProcessInfo.processInfo.environment
                 guard let port = environment["PLUGINCRAFT_HOST_PORT"].flatMap(UInt16.init),
@@ -48,16 +48,23 @@ private final class EmbeddedPhotoCraft: NSObject {
                 let bridge = PhotoCraftBridge(port: port, tokenFile: URL(fileURLWithPath: token),
                                              workspace: URL(fileURLWithPath: exchange))
                 let host = UXPPanelHost(panel: panel)
-                return try bridge.processLayer(filterName: panel.name, maxPixels: UXPPanelHost.maxPixels) { input, output in
-                    try host.apply(input: input, output: output, editorWindowNumber: windowNumber)
+                let session = try bridge.prepareLayer(filterName: panel.name, maxPixels: UXPPanelHost.maxPixels)
+                try host.openEmbedded(input: session.input, output: session.output, editorWindowNumber: windowNumber,
+                                      apply: { try session.apply() }) { [weak self] error in
+                    self?.panelClosed(in: windowNumber, error: error)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.panelClosed(in: windowNumber, error: error)
                 }
             }
-            DispatchQueue.main.async {
-                self.running = false
-                if case .failure(let error) = result, let editor = NSApp.window(withWindowNumber: windowNumber) {
-                    NSAlert(error: error).beginSheetModal(for: editor)
-                }
-            }
+        }
+    }
+
+    private func panelClosed(in windowNumber: Int, error: Error?) {
+        running = false
+        if let error, let editor = NSApp.window(withWindowNumber: windowNumber) {
+            NSAlert(error: error).beginSheetModal(for: editor)
         }
     }
 }

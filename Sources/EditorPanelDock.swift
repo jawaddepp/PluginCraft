@@ -4,19 +4,26 @@ import WebKit
 @MainActor
 final class EditorPanelDock: NSVisualEffectView {
     private static let collapsedWidth: CGFloat = 48
+    private static let minimumWideWidth: CGFloat = 744
     private let requestedWidth: URL
     private let allocatedRect: URL
     private let webView: WKWebView
     private let onClose: () -> Void
     private let heading: NSTextField
+    private let widthButton = NSButton()
     private let toggle = NSButton()
     private let close = NSButton()
     private let divider = DockDivider()
     private var frameTimer: Timer?
-    private var width: CGFloat = 360
+    private var compactWidth: CGFloat = 360
+    private var wideWidth: CGFloat = 960
     private var dragWidth: CGFloat = 360
     private var collapsed = false
+    private var usesWideLayout = false
     private var onFirstLayout: (() -> Void)?
+
+    private var expandedWidth: CGFloat { usesWideLayout ? wideWidth : compactWidth }
+    private var widthButtonLabel: String { usesWideLayout ? "Use compact panel layout" : "Use wide panel layout" }
 
     init(webView: WKWebView, title: String, onFirstLayout: @escaping () -> Void, onClose: @escaping () -> Void) throws {
         let env = ProcessInfo.processInfo.environment
@@ -44,7 +51,10 @@ final class EditorPanelDock: NSVisualEffectView {
         toggle.target = self
         toggle.action = #selector(toggleCollapsed)
         configureToggle()
-        for button in [toggle, close] {
+        widthButton.target = self
+        widthButton.action = #selector(toggleWideLayout)
+        configureWidthButton()
+        for button in [widthButton, toggle, close] {
             button.bezelStyle = .recessed
             button.controlSize = .small
         }
@@ -61,14 +71,14 @@ final class EditorPanelDock: NSVisualEffectView {
             self.resize(to: self.bounds.width + delta)
         }
         webView.translatesAutoresizingMaskIntoConstraints = false
-        for view in [webView, heading, close, toggle, divider] { addSubview(view) }
+        for view in [webView, heading, widthButton, toggle, close, divider] { addSubview(view) }
         NSLayoutConstraint.activate([
             webView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
             webView.trailingAnchor.constraint(equalTo: trailingAnchor),
             webView.topAnchor.constraint(equalTo: topAnchor, constant: 34),
             webView.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
-        try request(width: self.width)
+        try request(width: expandedWidth)
     }
 
     @available(*, unavailable)
@@ -102,9 +112,14 @@ final class EditorPanelDock: NSVisualEffectView {
                               y: y + 4, width: min(26, bounds.width), height: 26)
         close.frame = NSRect(x: rail ? max(0, (bounds.width - 26) / 2) : bounds.width - 31,
                              y: rail ? max(0, y - 24) : y + 4, width: min(26, bounds.width), height: 26)
-        heading.frame = NSRect(x: 12, y: y + 10, width: max(0, bounds.width - 80), height: 16)
+        widthButton.frame = NSRect(x: bounds.width - 89, y: y + 4, width: 26, height: 26)
+        heading.frame = NSRect(x: 12, y: y + 10, width: max(0, bounds.width - 108), height: 16)
         divider.frame = NSRect(x: 0, y: 0, width: 6, height: bounds.height)
         heading.isHidden = rail
+        widthButton.isHidden = rail
+        widthButton.toolTip = usesWideLayout && bounds.width < Self.minimumWideWidth
+            ? "Widen the editor window for the wide panel layout. Click to use the compact panel."
+            : widthButtonLabel
         close.isHidden = collapsed
         divider.isHidden = rail
         webView.isHidden = rail
@@ -138,14 +153,19 @@ final class EditorPanelDock: NSVisualEffectView {
     }
 
     private func resize(to candidate: CGFloat) {
-        let next = min(540, max(300, candidate)).rounded()
-        guard next != width, (try? request(width: next)) != nil else { return }
-        width = next
+        let range: ClosedRange<CGFloat> = usesWideLayout ? Self.minimumWideWidth...1200 : 300...540
+        let next = min(range.upperBound, max(range.lowerBound, candidate)).rounded()
+        guard next != expandedWidth, (try? request(width: next)) != nil else { return }
+        if usesWideLayout {
+            wideWidth = next
+        } else {
+            compactWidth = next
+        }
     }
 
     @objc private func toggleCollapsed() {
         let next = !collapsed
-        guard (try? request(width: next ? Self.collapsedWidth : width)) != nil else { return }
+        guard (try? request(width: next ? Self.collapsedWidth : expandedWidth)) != nil else { return }
         collapsed = next
         configureToggle()
         needsLayout = true
@@ -156,6 +176,21 @@ final class EditorPanelDock: NSVisualEffectView {
         toggle.image = NSImage(systemSymbolName: collapsed ? "chevron.left" : "chevron.right", accessibilityDescription: nil)
         toggle.toolTip = label
         toggle.setAccessibilityLabel(label)
+    }
+
+    @objc private func toggleWideLayout() {
+        let next = !usesWideLayout
+        guard (try? request(width: next ? wideWidth : compactWidth)) != nil else { return }
+        usesWideLayout = next
+        configureWidthButton()
+        needsLayout = true
+    }
+
+    private func configureWidthButton() {
+        let symbol = usesWideLayout ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+        widthButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        widthButton.toolTip = widthButtonLabel
+        widthButton.setAccessibilityLabel(widthButtonLabel)
     }
 
     @objc private func closeDock() { onClose() }
