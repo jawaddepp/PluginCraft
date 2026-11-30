@@ -8,7 +8,7 @@ PluginCraft runs supported Photoshop UXP commands and HTML panels directly from 
 2. Save your work and quit **PhotoCraft**. Open **PhotoCraft PluginCraft Patcher** and click **Apply Patch**. The patcher uses the installed `/Applications/PhotoCraft.app` by default. Use **Choose App…** to select another copy in a folder you can write to.
 3. Open **PhotoCraft** at its usual location. Its icon, bundle ID, and settings are preserved. If **Allow Agent Control** is disabled in PhotoCraft under **Preferences → Integrations**, enable it and relaunch PhotoCraft to use PluginCraft.
 
-The patcher includes a binary delta and the PluginCraft files. It verifies the official app and keeps the original bundle in a hidden backup folder next to it. To undo the patch, quit PhotoCraft, open the patcher again, select the same app, and click **Restore**. To update PluginCraft, restore the official app, then reopen the new patcher and click **Apply Patch**. Restore before applying an official PhotoCraft update. Patching a newer PhotoCraft build requires a matching patch.
+The patcher includes a binary delta and the PluginCraft files. It verifies the official app and keeps the original bundle in a hidden backup folder next to it. To undo the patch, quit PhotoCraft, open the patcher again, select the same app, and click **Restore**. Restore before applying an official PhotoCraft update. Patching a newer PhotoCraft build requires a matching patch.
 
 To update an existing PluginCraft installation, quit PhotoCraft and open the new patcher. Click **Restore** and **Done**. Open the new patcher again and click **Apply Patch** to install the update.
 
@@ -20,7 +20,7 @@ Terminal, Xcode, and Rust are unnecessary for the graphical patcher. The patcher
 2. Download and extract the PluginCraft source ZIP from [GitHub Releases](https://github.com/jawaddepp/PluginCraft/releases/latest), then open Terminal in the extracted folder. To get the source with Git, run:
 
    ```sh
-   git clone --branch v0.4.3 --depth 1 https://github.com/jawaddepp/PluginCraft.git
+   git clone --branch v0.4.4 --depth 1 https://github.com/jawaddepp/PluginCraft.git
    cd PluginCraft
    ```
 
