@@ -365,7 +365,7 @@ index a86f3de..027d54e 100644
 @@ -48,0 +49 @@ mod params;
 +mod plugincraft;
 diff --git a/crates/ui-egui/src/control/dispatch.rs b/crates/ui-egui/src/control/dispatch.rs
-index d4e90ff..375a10c 100644
+index d4e90ff..dcaa9ef 100644
 --- a/crates/ui-egui/src/control/dispatch.rs
 +++ b/crates/ui-egui/src/control/dispatch.rs
 @@ -6,0 +7 @@ use super::params::{
@@ -377,7 +377,7 @@ index d4e90ff..375a10c 100644
 +    if let Some(outcome) = plugincraft::execute(app, ctx, req, id, &mut params, wait) {
 +        return outcome;
 +    }
-@@ -1581,8 +1585,21 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+@@ -1581,8 +1585,20 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
 -        "app.open" => match str_param(p, "path") {
 -            Some(path) => match p.get("approveHighMemory") {
 -                None | Some(Value::Null) => app_open(app, path, false),
@@ -391,11 +391,10 @@ index d4e90ff..375a10c 100644
 +                Ok(guard) => guard,
 +                Err(error) => return Some(err(error)),
 +            };
-+            if let Some(guard) = &guard {
-+                crate::type_box_preview::end_drag(app);
-+                if let Err(error) = guard.verify(app, ctx).and_then(|()| guard.covers_active(app)) {
-+                    return Some(err(error));
-+                }
++            if let Some(guard) = &guard
++                && let Err(error) = guard.verify(app, ctx).and_then(|()| guard.covers_active(app))
++            {
++                return Some(err(error));
 +            }
 +            let outcome = match str_param(p, "path") {
 +                Some(path) => match p.get("approveHighMemory") {
@@ -407,15 +406,20 @@ index d4e90ff..375a10c 100644
 +            };
 +            if guard.is_some() { plugincraft::reply_state(app, ctx, outcome) } else { outcome }
 +        }
-@@ -1590,0 +1608,4 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+@@ -1590,0 +1607,4 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
 +                let guard = match Guard::read(ctx, p) {
 +                    Ok(guard) => guard,
 +                    Err(error) => return Some(err(error)),
 +                };
-@@ -1594,0 +1616,4 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+@@ -1593,2 +1613,7 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+-                    // Saving bypasses `menus::invoke`: a Type box drag in progress applies its box first.
+-                    crate::type_box_preview::end_drag(app);
 +                    if let Some(guard) = guard {
 +                        guard.verify(app, ctx)?;
 +                        guard.covers_active(app)?;
++                    } else {
++                        // Direct saves bypass `menus::invoke`, where the box would be applied first.
++                        crate::type_box_preview::end_drag(app);
 +                    }
 diff --git a/crates/ui-egui/src/control/inspect.rs b/crates/ui-egui/src/control/inspect.rs
 index 5d73b00..a370e76 100644
@@ -469,10 +473,10 @@ index 5d73b00..a370e76 100644
 +            .collect()
 diff --git a/crates/ui-egui/src/control/plugincraft.rs b/crates/ui-egui/src/control/plugincraft.rs
 new file mode 100644
-index 0000000..d0e3c47
+index 0000000..c43a268
 --- /dev/null
 +++ b/crates/ui-egui/src/control/plugincraft.rs
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,294 @@
 +//! Atomic compare-and-edit handoff for the embedded PluginCraft host.
 +
 +use super::inspect::plugincraft_content_stamps;
@@ -568,7 +572,6 @@ index 0000000..d0e3c47
 +        return Some(err(error));
 +    }
 +    let outcome = run_waiting(app, wait, |app| {
-+        crate::type_box_preview::end_drag(app);
 +        guard.verify(app, ctx)?;
 +        guard.covers_command(app, id, params)?;
 +        if let Some(hide) = hide {
@@ -655,9 +658,15 @@ index 0000000..d0e3c47
 +    }
 +
 +    pub(super) fn verify(&self, app: &PhotocraftApp, ctx: &egui::Context) -> Result<(), String> {
-+        // A pending edit can be applied by a command before it changes the document. Do not let a
-+        // guarded operation implicitly commit that edit after comparing the document revisions.
-+        if modal(app) || app.ui.transform.is_some() || app.ui.text_edit.is_some() || app.drag.is_some() || app.jobs.focus.is_some() {
++        // A Type box preview can outlive its active tab or edit session. Guarded commands must
++        // let the user's gesture finish on its own without committing the box as a side effect.
++        if modal(app)
++            || app.ui.transform.is_some()
++            || app.ui.text_edit.is_some()
++            || app.type_box_preview.is_some()
++            || app.drag.is_some()
++            || app.jobs.focus.is_some()
++        {
 +            return Err("Finish the open PhotoCraft edit or dialog before using PluginCraft.".into());
 +        }
 +        if app.session.actions.recording.is_some() || app.session.actions.playing != 0 {
@@ -763,10 +772,10 @@ index 0000000..d0e3c47
 +    outcome
 +}
 diff --git a/crates/ui-egui/src/control/tests.rs b/crates/ui-egui/src/control/tests.rs
-index e6191dc..8a5d9f0 100644
+index e6191dc..77ff683 100644
 --- a/crates/ui-egui/src/control/tests.rs
 +++ b/crates/ui-egui/src/control/tests.rs
-@@ -10,0 +11,143 @@ fn call(app: &mut PhotocraftApp, ctx: &egui::Context, method: &str, params: Valu
+@@ -10,0 +11,189 @@ fn call(app: &mut PhotocraftApp, ctx: &egui::Context, method: &str, params: Valu
 +fn plugincraft_guard(app: &mut PhotocraftApp, ctx: &egui::Context) -> Value {
 +    let inspected = call(app, ctx, "ui.inspect", json!({}));
 +    let state = &inspected["result"];
@@ -821,6 +830,52 @@ index e6191dc..8a5d9f0 100644
 +    let state = &reply["result"]["pluginCraftState"];
 +    assert_eq!(state["document"]["width"], 8);
 +    assert_eq!(state["pluginCraftOpenStamps"][0], plugincraft_guard(&mut app, &ctx)["documents"][0]["openStamp"]);
++}
++
++#[test]
++fn plugincraft_stale_requests_leave_a_live_type_box_drag_untouched() {
++    let ctx = egui::Context::default();
++    super::plugincraft::enable_for_test(&ctx);
++    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
++    app.run("file.new", json!({"width": 16, "height": 16})).unwrap();
++    let stale = plugincraft_guard(&mut app, &ctx);
++
++    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
++    app.ui.extras.rulers = false;
++    app.ui.extras.snap = false;
++    app.ui.tool = Tool::Type;
++    app.background_jobs = true;
++    let layer = app.run("type.create", json!({"text": "Paragraph text", "size": 32, "x": 300, "y": 420, "box": [300, 300, 240, 180]})).unwrap()["layer"]
++        .as_u64()
++        .unwrap();
++    app.run("type.edit", json!({"layer": layer, "transform": [1.0, 0.0, 0.0, 1.0, 300.0, 300.0]})).unwrap();
++    crate::type_tool::edit_active(&mut app).unwrap();
++    let revision = app.session.active().unwrap().revision;
++    let before = app.session.active().unwrap().doc.clone();
++    tool_event(&mut app, ToolEvent::Down { x: 420.0, y: 480.0, pressure: 1.0 }, egui::Modifiers::NONE);
++    tool_event(&mut app, ToolEvent::Move { x: 420.0, y: 560.0, pressure: 1.0 }, egui::Modifiers::NONE);
++    assert!(app.type_box_preview.is_some());
++    assert!(app.ui.text_edit.as_ref().unwrap().resize.is_some());
++
++    for (method, params) in [
++        ("engine.execute", json!({"command": "file.close", "params": {"document": 0, "save": "discard"}, "pluginCraftGuard": stale.clone()})),
++        ("app.open", json!({"path": "result.png", "pluginCraftGuard": stale.clone()})),
++        ("app.save", json!({"path": "source.png", "pluginCraftGuard": stale})),
++    ] {
++        let reply = call(&mut app, &ctx, method, params);
++        assert_eq!(reply["ok"], false, "{reply}");
++        assert!(reply["error"].as_str().unwrap().contains("Finish the open PhotoCraft edit"), "{reply}");
++        assert_eq!(app.session.active_index(), Some(1));
++        assert_eq!(app.session.documents().len(), 2);
++        assert_eq!(app.session.active().unwrap().revision, revision);
++        assert!(std::sync::Arc::ptr_eq(&app.session.active().unwrap().doc, &before));
++        assert!(app.type_box_preview.is_some());
++        assert!(app.ui.text_edit.as_ref().unwrap().resize.is_some());
++    }
++
++    tool_event(&mut app, ToolEvent::Up { x: 420.0, y: 560.0 }, egui::Modifiers::NONE);
++    assert_eq!(app.session.active().unwrap().revision, revision + 1);
++    assert!(app.type_box_preview.is_none());
 +}
 +
 +#[test]
