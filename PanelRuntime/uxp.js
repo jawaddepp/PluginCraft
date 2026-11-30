@@ -403,13 +403,76 @@
         host: Object.freeze({ name: 'PluginCraft', uiLocale: navigator.language || 'en' }),
         // The panel-only nested webview API introduced in UXP 8 isn't part of this shim.
         versions: Object.freeze({ uxp: '7.0.0-pluginCraft' }),
-        storage: Object.freeze({ formats, localFileSystem }),
+        storage: Object.freeze({ formats, localFileSystem, localStorage: globalThis.localStorage }),
         shell
     });
-    globalThis.pluginCraftUXP = uxp;
-    globalThis.require = (name) => {
+
+    const moduleSources = new Map(Object.entries(job.modules ?? {}));
+    const loadedModules = new Map();
+
+    function callingScriptPath() {
+        const page = new URL(location.href);
+        const script = new URL(document.currentScript?.src || page.href, page);
+        if (script.protocol !== page.protocol || script.host !== page.host) {
+            throw new Error('Only packaged scripts can require local UXP modules.');
+        }
+        return decodeURIComponent(script.pathname.slice(1));
+    }
+
+    function resolveModule(name, caller) {
+        const parts = caller.split('/');
+        parts.pop();
+        for (const part of name.split('/')) {
+            if (!part || part === '.') continue;
+            if (part === '..') {
+                if (!parts.length) throw new Error('A UXP module path cannot leave its package.');
+                parts.pop();
+            } else {
+                parts.push(part);
+            }
+        }
+        const path = parts.join('/');
+        const folder = path ? `${path}/` : '';
+        const directoryOnly = name.endsWith('/') || /(?:^|\/)\.{1,2}$/.test(name);
+        const candidates = path && !directoryOnly ? [path, `${path}.js`, `${path}.json`] : [];
+        candidates.push(`${folder}index.js`, `${folder}index.json`);
+        const match = candidates.find(candidate => /\.(?:js|json)$/i.test(candidate) &&
+            typeof moduleSources.get(candidate) === 'string');
+        if (!match) throw new Error(`UXP package module not found: ${name}`);
+        return match;
+    }
+
+    function requireModule(name, caller) {
         if (name === 'uxp') return uxp;
         if (name === 'photoshop') return globalThis.pluginCraftPhotoshop;
-        throw new Error(`Unsupported UXP module: ${name}`);
-    };
+        if (typeof name !== 'string') throw new TypeError('A UXP module name must be a string.');
+        if (!/^\.{1,2}(?:\/|$)/.test(name) || /[\x00-\x1f\x7f:\\]/.test(name)) {
+            throw new Error(`Unsupported UXP module: ${name}`);
+        }
+        const path = resolveModule(name, caller ?? callingScriptPath());
+        if (loadedModules.has(path)) return loadedModules.get(path).exports;
+
+        const module = {exports: {}};
+        loadedModules.set(path, module);
+        try {
+            const source = moduleSources.get(path).replace(/^\uFEFF/, '');
+            if (path.toLowerCase().endsWith('.json')) {
+                module.exports = JSON.parse(source);
+            } else {
+                const run = new Function('exports', 'require', 'module', '__filename', '__dirname',
+                    source.replace(/^#![^\r\n]*/, ''));
+                const folderEnd = path.lastIndexOf('/');
+                const dirname = folderEnd < 0 ? '.' : path.slice(0, folderEnd);
+                const requireFromModule = dependency => requireModule(dependency, path);
+                run.call(module.exports, module.exports, requireFromModule, module, path, dirname);
+            }
+            return module.exports;
+        } catch (error) {
+            loadedModules.delete(path);
+            throw error;
+        }
+    }
+
+    globalThis.pluginCraftUXP = uxp;
+    globalThis.require = name => requireModule(name);
 })();

@@ -68,6 +68,8 @@ private final class PanelResult: @unchecked Sendable {
 private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHandlerWithReply {
     private static let scheme = "plugincraft"
     private static let chunkLimit = 256 * 1_024
+    private static let webStorageLimit = 256 * 1_024
+    private static let webStorageFile = ".browser-local-storage.json"
     nonisolated private static let textLimit = 2 * 1_024 * 1_024
     private let panel: CCXPackage.Panel
     private let width: Int
@@ -130,7 +132,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private func show(rules: WKContentRuleList) throws {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
-        configuration.setURLSchemeHandler(PanelAssets(assets: panel.assets), forURLScheme: Self.scheme)
+        configuration.setURLSchemeHandler(PanelAssets(panel: panel), forURLScheme: Self.scheme)
         let controller = configuration.userContentController
         controller.add(rules)
         controller.addScriptMessageHandler(self, contentWorld: .page, name: "pluginCraft")
@@ -146,13 +148,17 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             let manifestVersion: Int
             let panels: [CCXPackage.Entrypoint]
             let assets: [String]
+            let modules: [String: String]
+            let webStorage: [[String]]
             let permissions: [String: JSONValue]
             let persistentApply: Bool
         }
+        let paths = panel.assets.keys.sorted()
         let config = Configuration(width: width, height: height, dpi: dpi, layerName: "PhotoCraft layer", pluginID: panel.id,
                                    pluginName: panel.name, pluginVersion: panel.version,
                                    manifestVersion: panel.manifestVersion, panels: panel.entrypoints,
-                                   assets: panel.assets.keys.sorted(), permissions: panel.permissions, persistentApply: apply != nil)
+                                   assets: paths, modules: localModules(paths), webStorage: (try? readWebStorage()) ?? [],
+                                   permissions: panel.permissions, persistentApply: apply != nil)
         let json = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
         controller.addUserScript(WKUserScript(source: "globalThis.pluginCraftConfig = \(json);", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         var resources = ["bootstrap", "photoshop", "uxp"]
@@ -222,6 +228,20 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             window.makeKeyAndOrderFront(nil)
             webView.load(URLRequest(url: url))
         }
+    }
+
+    private func localModules(_ paths: [String]) -> [String: String] {
+        // CommonJS require is synchronous. Make bounded package sources available before the
+        // page loads, while letting ordinary HTML script tags load large assets as before.
+        var bytesRemaining = 16 * 1_024 * 1_024
+        var modules: [String: String] = [:]
+        for path in paths where path.hasSuffix(".js") || path.hasSuffix(".json") {
+            guard let data = panel.assets[path], data.count <= bytesRemaining,
+                  let source = String(data: data, encoding: .utf8) else { continue }
+            modules[path] = source
+            bytesRemaining -= data.count
+        }
+        return modules
     }
 
     private func installStandalonePanel(_ webView: WKWebView, in content: NSView) {
@@ -557,17 +577,12 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             commitBuffer?.append(bytes)
         case "abortCommit":
             commitBuffer = nil
+        case "webStorageUpdate":
+            try updateWebStorage(p)
         case "storageRead":
             let path = try storagePath(p)
-            if !FileManager.default.fileExists(atPath: path.path) { return NSNull() }
-            let fd = Darwin.open(path.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
-            guard fd >= 0 else { throw PanelError("Panel data could not be read.") }
-            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            defer { try? handle.close() }
-            var info = stat()
-            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-                  let data = try handle.read(upToCount: Self.textLimit + 1), data.count <= Self.textLimit,
-                  let value = String(data: data, encoding: .utf8) else { throw PanelError("Invalid panel data.") }
+            guard let data = try readPanelData(at: path, limit: Self.textLimit) else { return NSNull() }
+            guard let value = String(data: data, encoding: .utf8) else { throw PanelError("Invalid panel data.") }
             return value
         case "storageWrite":
             guard let value = p["value"] as? String, value.utf8.count <= Self.textLimit else { throw PanelError("Panel data is too large.") }
@@ -596,6 +611,65 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         default: throw PanelError("Unsupported UXP panel operation.")
         }
         return true
+    }
+
+    private func readPanelData(at path: URL, limit: Int) throws -> Data? {
+        if !FileManager.default.fileExists(atPath: path.path) { return nil }
+        let fd = Darwin.open(path.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw PanelError("Panel data could not be read.") }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_size <= limit else { throw PanelError("Invalid panel data.") }
+        let data = try handle.read(upToCount: limit + 1) ?? Data()
+        guard data.count <= limit else { throw PanelError("Invalid panel data.") }
+        return data
+    }
+
+    private func readWebStorage() throws -> [[String]] {
+        let path = try storagePath(["path": Self.webStorageFile])
+        guard let data = try readPanelData(at: path, limit: Self.webStorageLimit) else { return [] }
+        let entries = try JSONDecoder().decode([[String]].self, from: data)
+        guard entries.count <= 512, entries.allSatisfy({ $0.count == 2 }),
+              Set(entries.map { Data($0[0].utf8) }).count == entries.count else { throw PanelError("Invalid panel web storage.") }
+        return entries
+    }
+
+    private func updateWebStorage(_ parameters: [String: Any]) throws {
+        let key = parameters["key"] as? String
+        guard let kind = parameters["kind"] as? String, ["set", "remove", "clear"].contains(kind),
+              kind == "clear" || (key.map { $0.utf8.count <= Self.webStorageLimit } ?? false) else {
+            throw PanelError("Invalid panel web storage update.")
+        }
+        let lockPath = try storagePath(["path": ".browser-local-storage.lock"])
+        let lock = Darwin.open(lockPath.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_EXLOCK, 0o600)
+        guard lock >= 0 else { throw PanelError("The panel web storage could not be locked.") }
+        defer { Darwin.close(lock) }
+        var info = stat()
+        guard fstat(lock, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+            throw PanelError("Invalid panel web storage lock.")
+        }
+        // Merge the operation under a file lock so independently opened panels do not
+        // discard one another's updates to other keys.
+        var entries = kind == "clear" ? [] : (try? readWebStorage()) ?? []
+        if let key, kind != "clear" {
+            let index = entries.firstIndex { $0[0].utf8.elementsEqual(key.utf8) }
+            if kind == "set" {
+                guard let value = parameters["value"] as? String, value.utf8.count <= Self.webStorageLimit else {
+                    throw PanelError("Panel web storage value is too large.")
+                }
+                if let index { entries[index][1] = value }
+                else { entries.append([key, value]) }
+            } else if let index { entries.remove(at: index) }
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let data = try encoder.encode(entries)
+        guard entries.count <= 512, data.count <= Self.webStorageLimit else { throw PanelError("Panel web storage is too large.") }
+        let path = try storagePath(["path": Self.webStorageFile])
+        try data.write(to: path, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
     }
 
     private func storagePath(_ parameters: [String: Any]) throws -> URL {
@@ -816,7 +890,18 @@ private final class RejectRedirects: NSObject, URLSessionTaskDelegate {
 @MainActor
 private final class PanelAssets: NSObject, WKURLSchemeHandler {
     let assets: [String: Data]
-    init(assets: [String: Data]) { self.assets = assets }
+    init(panel: CCXPackage.Panel) {
+        var assets = panel.assets
+        // Retratone's entry script reads controls declared further down the HTML file.
+        // Let WebKit build those controls before evaluating the script.
+        if panel.id == "df770c28", panel.main == "index.html",
+           let data = assets[panel.main], var html = String(data: data, encoding: .utf8),
+           let tag = html.range(of: #"<script src="index.js">"#) {
+            html.replaceSubrange(tag, with: #"<script defer src="index.js">"#)
+            assets[panel.main] = Data(html.utf8)
+        }
+        self.assets = assets
+    }
 
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
         guard let url = task.request.url, url.host == "panel", (task.request.httpMethod ?? "GET") == "GET",

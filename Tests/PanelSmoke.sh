@@ -21,9 +21,10 @@ manifest = {
 script = '''
 const { entrypoints, storage } = require('uxp');
 const { app, core, imaging } = require('photoshop');
+const field = document.querySelector('sp-textfield');
 entrypoints.setup({ panels: { test: { async show() {
+    if (!field) throw new Error('The main script ran before the panel controls were parsed.');
     if (Math.abs(app.activeDocument.resolution - 300) > 0.1) throw new Error('The panel did not receive the image resolution.');
-    const field = document.querySelector('sp-textfield');
     if (field.value !== 'Échantillon') throw new Error('The panel did not read the UTF-8 field value.');
     const input = field.shadowRoot.querySelector('input');
     let observed;
@@ -97,6 +98,85 @@ entrypoints.setup({panels: {test: {
         }, {commandName: 'Apply Mask Only'});
     }
 }}});
+'''
+
+commonjs_main = '''
+const {entrypoints} = require('uxp');
+const {app, imaging} = require('photoshop');
+let apply, startupError;
+try {
+    apply = require('./src/commands');
+    if (apply !== require('./src/commands/index.js') || typeof apply !== 'function' || apply.placeholder) {
+        throw new Error('The directory import did not use the cached replacement exports.');
+    }
+} catch (error) {
+    startupError = error;
+}
+function checkStorage(phase) {
+    const storage = window.localStorage;
+    if (phase === 42) {
+        if (storage.length !== 0 || storage.key(0) !== null || storage.getItem('preset') !== null) {
+            throw new Error('Cleared or unrelated storage exposed another panel session’s settings.');
+        }
+        return;
+    }
+    if (phase === 40) {
+        storage.clear();
+        storage.setItem(42, 17);
+        storage.preset = 'Éclairage';
+        storage.setItem(42, 18);
+    }
+    if (storage.length !== 2 || storage.key(0) !== '42' || storage.key(1) !== 'preset' ||
+        storage.key(2) !== null || storage.getItem(42) !== '18' || storage.preset !== 'Éclairage') {
+        throw new Error('Panel settings did not retain their string values and keys.');
+    }
+    if (phase === 41) {
+        storage.removeItem(42);
+        if (storage.length !== 1 || storage.getItem(42) !== null || !('preset' in storage)) {
+            throw new Error('Removing a key changed other panel settings.');
+        }
+        delete storage.preset;
+        if (storage.length !== 0) throw new Error('Deleting a named storage key failed.');
+        storage.setItem('discarded', 'temporary');
+        storage.clear();
+        if (storage.length !== 0 || storage.getItem('discarded') !== null) throw new Error('Storage did not clear.');
+    }
+}
+entrypoints.setup({panels: {test: {async show() {
+    if (startupError) throw startupError;
+    const {imageData} = await imaging.getPixels({layerID: app.activeDocument.activeLayers[0].id});
+    // The red channel selects the test phase without changing the CCX storage fingerprint.
+    const pixel = await imageData.getData();
+    imageData.dispose();
+    checkStorage(pixel[0]);
+    await apply();
+}}}});
+'''
+
+commonjs_commands = '''
+exports.placeholder = true;
+for (const specifier of ['../../../../outside', 'fs']) {
+    let rejected = false;
+    try { require(specifier); } catch { rejected = true; }
+    if (!rejected) throw new Error('The module loader accepted ' + specifier);
+}
+module.exports = async () => {
+    await Promise.resolve();
+    const {red, blue} = require('../shared.json');
+    const {writePixel} = require('./util');
+    await writePixel([red, 100, blue, 128]);
+};
+'''
+
+commonjs_util = '''
+const {app, core, imaging} = require('photoshop');
+exports.writePixel = async pixel => {
+    await core.executeAsModal(async () => {
+        const imageData = await imaging.createImageDataFromBuffer(new Uint8Array(pixel),
+            {width: 1, height: 1, components: 4, colorSpace: 'RGB'});
+        await imaging.putPixels({layerID: app.activeDocument.activeLayers[0].id, imageData});
+    }, {commandName: 'Apply module result'});
+};
 '''
 
 multi_script = '''
@@ -225,8 +305,8 @@ entrypoints.setup({
 def make_chunk(name, content):
     return struct.pack('>I', len(content)) + name + content + struct.pack('>I', zlib.crc32(name + content))
 
-def write_input(path, width, height):
-    row = b'\0' + bytes([40, 100, 200, 128]) * width
+def write_input(path, width, height, pixel=(40, 100, 200, 128)):
+    row = b'\0' + bytes(pixel) * width
     compressor = zlib.compressobj(1)
     compressed = b''.join(compressor.compress(row) for _ in range(height)) + compressor.flush()
     path.write_bytes(b'\x89PNG\r\n\x1a\n'
@@ -240,9 +320,10 @@ with tempfile.TemporaryDirectory(prefix='plugincraft-panel-') as directory:
     archive = root / 'Panel.ccx'
     with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as package:
         package.writestr('manifest.json', json.dumps({**manifest, 'id': 'df770c28'}))
-        package.writestr('index.html', '<!doctype html><sp-textfield aria-label="Sample" value="Échantillon"></sp-textfield>'
-                         '<sp-checkbox>Check</sp-checkbox><sp-slider label="Intensity" max="10"></sp-slider><script src="main.js"></script>')
-        package.writestr('main.js', script)
+        package.writestr('index.html', '<!doctype html><head><script src="index.js"></script></head>'
+                         '<sp-textfield aria-label="Sample" value="Échantillon"></sp-textfield>'
+                         '<sp-checkbox>Check</sp-checkbox><sp-slider label="Intensity" max="10"></sp-slider>')
+        package.writestr('index.js', script)
         package.writestr('pattern.txt', '213')
     source, output = root / 'source.png', root / 'result.png'
     (root / 'main.swift').write_text('''
@@ -276,6 +357,25 @@ guard pixels.width == Int(CommandLine.arguments[2]), pixels.height == Int(Comman
     subprocess.run([check, output, '1', '1', 'mask-only'], check=True)
     output.unlink()
     print('The HTML panel can hide and reopen, restore layer handles, and apply a mask-only edit.')
+
+    modules = root / 'CommonJS.ccx'
+    isolated = root / 'Isolated.ccx'
+    for path, plugin_id in [(modules, 'org.plugincraft.storage-test'), (isolated, 'org.plugincraft.storage-isolation-test')]:
+        with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as package:
+            package.writestr('manifest.json', json.dumps({**manifest, 'id': plugin_id}))
+            package.writestr('index.html', '<!doctype html><script src="scripts/main.js"></script>')
+            package.writestr('scripts/main.js', commonjs_main)
+            package.writestr('scripts/src/commands/index.js', commonjs_commands)
+            package.writestr('scripts/src/commands/util.js', commonjs_util)
+            package.writestr('scripts/src/shared.json', json.dumps({'red': 213, 'blue': 89}))
+            package.writestr('outside.js', 'module.exports = {};')
+    for path, phase in [(modules, 40), (isolated, 42), (modules, 41), (modules, 42)]:
+        write_input(source, 1, 1, (phase, 100, 200, 255))
+        result = subprocess.run([app, '--open-ccx-panel', path, source, output], capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0 and output.is_file(), (path.name, phase, result.stderr)
+        subprocess.run([check, output, '1', '1'], check=True)
+        output.unlink()
+    print('The HTML panel resolved CommonJS modules, reopened and cleared scoped localStorage, and applied exact RGBA.')
 
     multi = root / 'Multiple panels.ccx'
     multi_manifest = dict(manifest, requiredPermissions={'ipc': {'enablePluginCommunication': True}},

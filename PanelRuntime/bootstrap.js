@@ -35,7 +35,88 @@
         }
     }
 
-    const config = globalThis.pluginCraftConfig;
+    function installLocalStorage(initial) {
+        const byteLimit = 256 * 1024;
+        const entryLimit = 512;
+        const encoder = new TextEncoder();
+        const fits = items => items.size <= entryLimit &&
+            encoder.encode(JSON.stringify([...items])).byteLength <= byteLimit;
+        let entries = new Map(Array.isArray(initial) && initial.length <= entryLimit ?
+            initial.filter(pair => Array.isArray(pair) && pair.length === 2 &&
+                typeof pair[0] === 'string' && typeof pair[1] === 'string') : []);
+        if (!fits(entries)) entries.clear();
+
+        let pending = Promise.resolve();
+        function persist(update) {
+            // Keep synchronous reads consistent while sending disk mutations in call order.
+            pending = pending.then(() => request('webStorageUpdate', update)).catch(() => {});
+        }
+
+        const methods = Object.freeze({
+            [Symbol.toStringTag]: 'Storage',
+            get length() { return entries.size; },
+            key(index) {
+                if (arguments.length === 0) throw new TypeError('Storage.key requires an index.');
+                return [...entries.keys()][+index >>> 0] ?? null;
+            },
+            getItem(key) {
+                if (arguments.length === 0) throw new TypeError('Storage.getItem requires a key.');
+                return entries.get(`${key}`) ?? null;
+            },
+            setItem(key, value) {
+                if (arguments.length < 2) throw new TypeError('Storage.setItem requires a key and a value.');
+                const name = `${key}`;
+                const text = `${value}`;
+                if (entries.get(name) === text) return;
+                const tooLarge = () => new DOMException('The panel storage quota was exceeded.', 'QuotaExceededError');
+                if (name.length + text.length > byteLimit) throw tooLarge();
+                const next = new Map(entries).set(name, text);
+                if (!fits(next)) throw tooLarge();
+                entries = next;
+                persist({kind: 'set', key: name, value: text});
+            },
+            removeItem(key) {
+                if (arguments.length === 0) throw new TypeError('Storage.removeItem requires a key.');
+                const name = `${key}`;
+                if (entries.delete(name)) persist({kind: 'remove', key: name});
+            },
+            clear() {
+                if (entries.size === 0) return;
+                entries.clear();
+                persist({kind: 'clear'});
+            }
+        });
+
+        const named = (target, key) => typeof key === 'string' && !Reflect.has(target, key);
+        const storage = new Proxy(Object.create(methods), {
+            get(target, key, receiver) {
+                return named(target, key) ? entries.get(key) : Reflect.get(target, key, receiver);
+            },
+            set(target, key, value) {
+                if (typeof key !== 'string') return false;
+                methods.setItem(key, value);
+                return true;
+            },
+            deleteProperty(target, key) {
+                if (named(target, key)) methods.removeItem(key);
+                return true;
+            },
+            has(target, key) { return Reflect.has(target, key) || entries.has(key); },
+            ownKeys(target) { return [...entries.keys()].filter(key => named(target, key)); },
+            getOwnPropertyDescriptor(target, key) {
+                if (!named(target, key) || !entries.has(key)) return undefined;
+                return {value: entries.get(key), writable: true, enumerable: true, configurable: true};
+            },
+            defineProperty() { return false; },
+            preventExtensions() { return false; },
+            setPrototypeOf() { return false; }
+        });
+        Object.defineProperty(globalThis, 'localStorage', {get: () => storage, configurable: true, enumerable: true});
+        return () => pending;
+    }
+
+    const {webStorage, ...config} = globalThis.pluginCraftConfig;
+    const finishStorageWrites = installLocalStorage(webStorage);
     const job = Object.freeze({
         ...config,
         baseURL: location.origin === 'null' ? `${location.protocol}//${location.host}/` : `${location.origin}/`,
@@ -47,6 +128,7 @@
             if (!(bytes instanceof Uint8Array) || bytes.length !== config.width * config.height * 4) {
                 throw new Error('The panel returned an invalid RGBA buffer.');
             }
+            await finishStorageWrites();
             await request('beginCommit');
             try {
                 for (let offset = 0; offset < bytes.length; offset += chunkSize) {

@@ -105,7 +105,9 @@ The HTML host supports CCX packages with multiple non-native panels, a 24-megapi
 
 When a panel declares a UXP flyout menu, its header shows a **Panel menu** button. The menu uses the plug-in’s labels, submenus, check marks, and enabled states. Choosing an item calls the plug-in’s handler for the active panel.
 
-Texturelabs Retratone 1.0.6 opens to its license form in the embedded panel. The host supports its text, checkbox, and slider controls and the package’s declared activation hosts. License activation, Apply, and editable results remain unverified.
+Panel scripts can also use CommonJS `require` for JavaScript and JSON files bundled in the same CCX. The synchronous loader preloads up to 16 MiB of UTF-8 module sources. Regular HTML script tags can load from the package’s full asset budget. `localStorage` is scoped to the package and persists up to 256 KiB of settings across panel launches.
+
+Texturelabs Retratone 1.0.6 opens to its license form in the embedded panel. The host supports its text, checkbox, and slider controls and the package’s declared activation hosts. In a Verify test, the activation service replied, and the panel then stopped while reading a missing folder value. License activation, Apply, and editable results remain unverified.
 
 Open a panel with a local PNG to test outside PhotoCraft. Exit status 3 means the panel was closed without applying.
 
