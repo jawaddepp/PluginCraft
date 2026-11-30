@@ -34,9 +34,13 @@ struct UXPPanelHost {
         let panel = panel
         DispatchQueue.main.async {
             PanelWindow(panel: panel, image: image, resolution: resolution, document: document, regionDescription: regionDescription,
-                        editorWindowNumber: editorWindowNumber, apply: { rgba in
+                        editorWindowNumber: editorWindowNumber, actionInput: input, apply: { rgba in
                 defer { try? FileManager.default.removeItem(at: output) }
                 try image.save(rgba: rgba, output: output)
+                try apply()
+            }, applyActionResult: { file in
+                defer { try? FileManager.default.removeItem(at: output) }
+                try FileManager.default.copyItem(at: file, to: output)
                 try apply()
             }) { outcome in
                 switch outcome {
@@ -85,7 +89,10 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private let regionDescription: String?
     private let pixels: Data
     private let editorWindowNumber: Int?
+    private let actionInput: URL?
+    private let actionExecutable: URL?
     private let apply: (@Sendable (Data) throws -> Void)?
+    private let applyActionResult: (@Sendable (URL) throws -> Void)?
     private let onFinish: @MainActor (Result<Data?, Error>) -> Void
     private var window: NSWindow?
     private var embeddedView: EditorPanelDock?
@@ -105,13 +112,18 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private var subjectMaskWork: Task<Data, Error>?
     private var subjectMaskWaiters = 0
     private var commitBuffer: Data?
+    private var actionWorkspace: NativeActionWorkspace?
+    private var actionInFlight = false
+    private var actionPixels: Data?
+    private var pixelUpload: PixelUpload?
     private var applyInFlight = false
     private var pendingFinish: Result<Data?, Error>?
     private var finished = false
 
     init(panel: CCXPackage.Panel, image: UXPPixels, resolution: Double? = nil, document: UXPPanelHost.DocumentInfo? = nil,
-         regionDescription: String? = nil, editorWindowNumber: Int? = nil,
+         regionDescription: String? = nil, editorWindowNumber: Int? = nil, actionInput: URL? = nil,
          apply: (@Sendable (Data) throws -> Void)? = nil,
+         applyActionResult: (@Sendable (URL) throws -> Void)? = nil,
          onFinish: @escaping @MainActor (Result<Data?, Error>) -> Void) {
         self.panel = panel
         self.selectedPanelID = panel.entrypoints[0].id
@@ -122,7 +134,10 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         self.regionDescription = regionDescription
         self.pixels = image.rgba
         self.editorWindowNumber = editorWindowNumber
+        self.actionInput = actionInput
+        actionExecutable = actionInput.map { _ in Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/PhotoCraft") }
         self.apply = apply
+        self.applyActionResult = applyActionResult
         self.onFinish = onFinish
         desiredVisibility = editorWindowNumber == nil
     }
@@ -163,6 +178,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             let webStorage: [[String]]
             let permissions: [String: JSONValue]
             let persistentApply: Bool
+            let nativeActions: Bool
         }
         let paths = panel.assetPaths
         let config = Configuration(width: width, height: height, dpi: dpi, layerName: document?.layerName ?? "PhotoCraft layer",
@@ -170,7 +186,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                                    pluginName: panel.name, pluginVersion: panel.version,
                                    manifestVersion: panel.manifestVersion, panels: panel.entrypoints,
                                    assets: paths, modules: localModules(paths), webStorage: (try? readWebStorage()) ?? [],
-                                   permissions: panel.permissions, persistentApply: apply != nil)
+                                   permissions: panel.permissions, persistentApply: apply != nil,
+                                   nativeActions: actionExecutable != nil)
         let json = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
         controller.addUserScript(WKUserScript(source: "globalThis.pluginCraftConfig = \(json);", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         var resources = ["presentation", "bootstrap", "photoshop", "uxp"]
@@ -410,6 +427,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         subjectMaskWork = nil
         cancelNetworkTasks()
         commitBuffer = nil
+        clearActionWorkspace()
         if applyInFlight {
             // The dock can disappear immediately while its current transaction retains the session.
             pendingFinish = outcome
@@ -429,6 +447,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        clearActionWorkspace()
         loadedNavigation = nil
         deliveredVisibility = nil
         visibilityInFlight = false
@@ -494,6 +513,10 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             readSubjectMask(parameters, replyHandler: replyHandler)
             return
         }
+        if operation == "actionWorkspace" {
+            handleActionWorkspace(parameters, replyHandler: replyHandler)
+            return
+        }
         do {
             let answer = try handle(operation, parameters: parameters)
             replyHandler(answer, nil)
@@ -534,14 +557,23 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             return
         }
         commitBuffer = nil
+        deliver(rgba, replyHandler: replyHandler)
+    }
+
+    private func deliver(_ rgba: Data, replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
         guard let apply else {
             replyHandler(true, nil)
             end(.success(rgba))
             return
         }
+        deliverToEditor({ try apply(rgba) }, replyHandler: replyHandler)
+    }
+
+    private func deliverToEditor(_ delivery: @escaping @Sendable () throws -> Void,
+                                 replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
         applyInFlight = true
         DispatchQueue.global(qos: .userInitiated).async {
-            let outcome = Result { try apply(rgba) }
+            let outcome = Result { try delivery() }
             DispatchQueue.main.async {
                 self.applyInFlight = false
                 switch outcome {
@@ -556,8 +588,174 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         }
     }
 
+    private struct PixelUpload {
+        let options: JSONValue
+        let count: Int
+        var bytes: Data
+    }
+
+    private func clearActionWorkspace() {
+        actionWorkspace = nil
+        actionPixels = nil
+        pixelUpload = nil
+    }
+
+    private func actionFields(_ input: Any?) throws -> [String: JSONValue] {
+        guard let object = input as? [String: Any], JSONSerialization.isValidJSONObject(object) else {
+            throw PanelError("The Photoshop action options are invalid.")
+        }
+        let encoded = try JSONSerialization.data(withJSONObject: object)
+        guard encoded.count <= 64 * 1_024 else { throw PanelError("The Photoshop action options are too large.") }
+        return try JSONDecoder().decode([String: JSONValue].self, from: encoded)
+    }
+
+    private func handleActionWorkspace(_ parameters: [String: Any],
+                                       replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
+        do {
+            guard let input = actionInput, let executable = actionExecutable,
+                  let command = parameters["command"] as? String, !actionInFlight, !applyInFlight,
+                  commitBuffer == nil else {
+                throw PanelError("The Photoshop action workspace is unavailable or busy.")
+            }
+            if command == "abort" {
+                clearActionWorkspace()
+                replyHandler(true, nil)
+                return
+            }
+            let workspace: NativeActionWorkspace
+            var fields: [String: JSONValue] = [:]
+            var asset: NativeActionWorkspace.Asset?
+            var upload: Data?
+            var workerCommand = command
+            if command == "begin" {
+                guard actionWorkspace == nil, height <= NativeActionWorkspace.maxPixels / width else {
+                    throw PanelError("The Photoshop action workspace needs a canvas of at most \(NativeActionWorkspace.maxPixels.formatted()) pixels.")
+                }
+                workspace = try NativeActionWorkspace(executable: executable, input: input)
+                actionWorkspace = workspace
+                fields["documentName"] = document.map { .string($0.name) }
+                fields["sourceName"] = document.map { .string($0.layerName) }
+                fields["zoom"] = document?.zoom.map { .number($0) }
+                fields["dpi"] = .number(dpi)
+            } else {
+                guard let current = actionWorkspace else { throw PanelError("The Photoshop action workspace has closed.") }
+                workspace = current
+            }
+            switch command {
+            case "begin", "finish":
+                guard pixelUpload == nil else { throw PanelError("There is an incomplete Photoshop pixel write.") }
+            case "step":
+                guard pixelUpload == nil else { throw PanelError("There is an incomplete Photoshop pixel write.") }
+                let descriptor = try actionFields(parameters["descriptor"])
+                fields["descriptor"] = .object(descriptor)
+                if case .string("placeEvent") = descriptor["_obj"] {
+                    guard let path = parameters["assetPath"] as? String, path.utf8.count <= 4_096,
+                          (path as NSString).pathExtension.lowercased() == "psd",
+                          let data = try panel.asset(path) else {
+                        throw PanelError("This Photoshop placement needs a bundled PSD file.")
+                    }
+                    asset = .init(path: path, data: data)
+                }
+            case "readPixels":
+                guard pixelUpload == nil else { throw PanelError("There is an incomplete Photoshop pixel write.") }
+                fields["options"] = .object(try actionFields(parameters["options"]))
+            case "beginPutPixels":
+                let options = try actionFields(parameters["options"])
+                let limit = Int64(NativeActionWorkspace.maxPixels)
+                guard pixelUpload == nil, case .integer(let width) = options["width"], (1...limit).contains(width),
+                      case .integer(let height) = options["height"], (1...(limit / width)).contains(height),
+                      case .integer(let components) = options["components"], components == 3 || components == 4 else {
+                    throw PanelError("The Photoshop pixel write has invalid dimensions.")
+                }
+                let count = Int(width * height * components)
+                pixelUpload = PixelUpload(options: .object(options), count: count, bytes: Data(capacity: count))
+                replyHandler(true, nil)
+                return
+            case "finishPutPixels":
+                guard let staged = pixelUpload, staged.bytes.count == staged.count else {
+                    throw PanelError("The Photoshop pixel write is incomplete.")
+                }
+                pixelUpload = nil
+                fields["options"] = staged.options
+                workerCommand = "writePixels"
+                upload = staged.bytes
+            default:
+                throw PanelError("The Photoshop action workspace operation is unsupported.")
+            }
+            actionPixels = nil
+            actionInFlight = true
+            let work = (fields, workerCommand, asset, upload)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let outcome = Result { try workspace.perform(work.0, command: work.1, asset: work.2, upload: work.3) }
+                DispatchQueue.main.async {
+                    self.actionInFlight = false
+                    guard !self.finished, self.actionWorkspace === workspace else {
+                        replyHandler(nil, "The Photoshop action workspace has closed.")
+                        return
+                    }
+                    switch outcome {
+                    case .failure(let error):
+                        self.clearActionWorkspace()
+                        self.showActionFailure(error.localizedDescription)
+                        replyHandler(nil, error.localizedDescription)
+                    case .success(let answer):
+                        do {
+                            switch command {
+                            case "finish":
+                                self.clearActionWorkspace()
+                                guard let file = answer.renderedFile, let applyActionResult = self.applyActionResult else {
+                                    throw PanelError("The Photoshop action returned no image.")
+                                }
+                                self.deliverToEditor({
+                                    try withExtendedLifetime(workspace) { try applyActionResult(file) }
+                                }, replyHandler: replyHandler)
+                            case "readPixels":
+                                self.actionPixels = answer.pixels
+                                replyHandler(try Self.bridgeValue(answer.result?.value ?? .null), nil)
+                            default:
+                                var response: [String: JSONValue] = [:]
+                                response["result"] = answer.result?.value
+                                response["state"] = answer.result?.state
+                                replyHandler(try Self.bridgeValue(.object(response)), nil)
+                            }
+                        } catch {
+                            self.clearActionWorkspace()
+                            replyHandler(nil, error.localizedDescription)
+                        }
+                    }
+                }
+            }
+        } catch {
+            replyHandler(nil, error.localizedDescription)
+        }
+    }
+
+    private static func bridgeValue(_ value: JSONValue) throws -> Any {
+        try JSONSerialization.jsonObject(with: JSONEncoder().encode(value), options: [.fragmentsAllowed])
+    }
+
+    private func showActionFailure(_ message: String) {
+        webView?.callAsyncJavaScript("globalThis.pluginCraftShowActionError(title, message)",
+            arguments: ["title": "\(panel.name) could not finish Apply", "message": String(message.prefix(480))],
+            in: nil, in: .page, completionHandler: nil)
+    }
+
+    private func workspacePixels(_ p: [String: Any]) throws -> Any {
+        guard actionWorkspace != nil, !actionInFlight else { throw PanelError("The Photoshop pixel transfer is unavailable.") }
+        if p["kind"] as? String == "read", let actionPixels { return try chunk(actionPixels, p) }
+        guard p["kind"] as? String == "write", let offset = p["offset"] as? Int, offset == pixelUpload?.bytes.count,
+              let encoded = p["base64"] as? String, encoded.utf8.count <= 4 * (Self.chunkLimit + 2) / 3,
+              let bytes = Data(base64Encoded: encoded), let staged = pixelUpload, !bytes.isEmpty,
+              bytes.count <= min(Self.chunkLimit, staged.count - offset) else {
+            throw PanelError("Invalid Photoshop pixel chunk.")
+        }
+        pixelUpload?.bytes.append(bytes)
+        return true
+    }
+
     private func handle(_ operation: String, parameters p: [String: Any]) throws -> Any {
         switch operation {
+        case "actionWorkspacePixels": return try workspacePixels(p)
         case "stackedPanelLayout":
             if panel.entrypoints.count > 1, let minimumWidth = panel.entrypoints.compactMap(\.minimumWidth).max() {
                 embeddedView?.setMinimumContentWidth(minimumWidth)
@@ -566,15 +764,13 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         case "unsupportedPhotoshopAction":
             let rawName = p["name"] as? String
             let name = rawName.flatMap { $0.range(of: #"^[A-Za-z][A-Za-z0-9]{0,63}$"#, options: .regularExpression) != nil ? $0 : nil }
-            guard let webView else { return false }
+            guard webView != nil else { return false }
             let message = switch name {
             case "newPlacedLayer": "This operation requires Photoshop Smart Object conversion."
             case let action?: "PluginCraft does not support the Photoshop action \(action) yet."
             case nil: "This operation requires a Photoshop action that PluginCraft does not support yet."
             }
-            webView.callAsyncJavaScript("globalThis.pluginCraftShowActionError(title, message)",
-                arguments: ["title": "\(panel.name) could not finish Apply", "message": message],
-                in: nil, in: .page, completionHandler: nil)
+            showActionFailure(message)
             return true
         case "panelMenuChanged":
             guard let id = p["panelID"] as? String, id == selectedPanelID, let available = p["hasMenu"] as? Bool else { return false }
@@ -595,7 +791,9 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             guard let path = p["path"] as? String, let asset = try panel.asset(path) else { throw PanelError("Panel asset not found.") }
             return try chunk(asset, p)
         case "beginCommit":
-            guard !applyInFlight, commitBuffer == nil else { throw PanelError("An Apply operation is already in progress.") }
+            guard !applyInFlight, !actionInFlight, actionWorkspace == nil, commitBuffer == nil else {
+                throw PanelError("An Apply operation is already in progress.")
+            }
             commitBuffer = Data(capacity: pixels.count)
         case "commitChunk":
             guard let offset = p["offset"] as? Int, offset == commitBuffer?.count,

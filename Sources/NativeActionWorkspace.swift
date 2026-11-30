@@ -1,0 +1,221 @@
+import Darwin
+import Foundation
+
+/// A PhotoCraft engine running in a private process. Only this worker's scoped
+/// exchange directory is visible to its document and pixel operations.
+final class NativeActionWorkspace: @unchecked Sendable {
+    static let maxPixels = 16_777_216
+    private static let maxRequestBytes = 65_536
+    private static let maxMessageBytes = 2 * 1_024 * 1_024
+    private static let maxSteps = 512
+    private static let timeout: UInt64 = 45_000_000_000
+
+    struct ResultBody: Decodable, Sendable {
+        let value: JSONValue?
+        let state: JSONValue?
+    }
+
+    private struct Reply: Decodable {
+        let id: UInt64
+        let ok: Bool
+        let result: ResultBody?
+        let error: String?
+    }
+
+    struct Answer: Sendable {
+        let result: ResultBody?
+        var pixels: Data?
+        var renderedFile: URL?
+    }
+
+    struct Asset: Sendable {
+        let path: String
+        let data: Data
+    }
+
+    private let executable: URL
+    private let input: URL
+    private let directory: URL
+    private let process = Process()
+    private var socket: FileHandle?
+    private var pending = Data()
+    private var stagedAssets: [String: String] = [:]
+    private var stagedBytes = 0
+    private var nextID: UInt64 = 0
+
+    init(executable: URL, input: URL) throws {
+        self.executable = executable
+        self.input = input
+        let base = input.deletingLastPathComponent()
+        directory = base.appendingPathComponent("actions-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700]
+        )
+    }
+
+    deinit {
+        stop()
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    /// PanelWindow serializes requests and retains the worker until the current
+    /// call completes, including if its WebKit panel closes during a step.
+    func perform(_ fields: [String: JSONValue], command: String, asset: Asset? = nil,
+                 upload: Data? = nil) throws -> Answer {
+        do {
+            if command == "begin" { try start() }
+            guard let socket else { throw WorkspaceFailure("The Photoshop action workspace has closed.") }
+            if let upload {
+                try upload.write(to: directory.appendingPathComponent("write.rgba"), options: .atomic)
+            }
+            defer {
+                if upload != nil { try? FileManager.default.removeItem(at: directory.appendingPathComponent("write.rgba")) }
+            }
+            var request = fields
+            if let asset { request["file"] = .string(try stage(asset)) }
+            if upload != nil { request["file"] = .string("write.rgba") }
+            nextID += 1
+            guard nextID <= Self.maxSteps else { throw WorkspaceFailure("The panel exceeded the Photoshop action limit.") }
+            request["command"] = .string(command)
+            request["id"] = .integer(Int64(nextID))
+            let encoded = try JSONEncoder().encode(request)
+            guard encoded.count < Self.maxRequestBytes else { throw WorkspaceFailure("The Photoshop action request is too large.") }
+            let deadline = DispatchTime.now().uptimeNanoseconds + Self.timeout
+            try send(encoded + Data([10]), descriptor: socket.fileDescriptor, deadline: deadline)
+            let reply = try JSONDecoder().decode(Reply.self, from: readLine(descriptor: socket.fileDescriptor, deadline: deadline))
+            guard reply.id == nextID else { throw WorkspaceFailure("The Photoshop action worker returned an invalid reply.") }
+            guard reply.ok else { throw WorkspaceFailure(reply.error ?? "The Photoshop action could not run.") }
+            if command == "finish" {
+                let file = directory.appendingPathComponent("result.png")
+                let properties = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+                guard properties.isRegularFile == true, properties.isSymbolicLink == false,
+                      let length = properties.fileSize, (1...(128 * 1_024 * 1_024)).contains(length) else {
+                    throw WorkspaceFailure("The Photoshop worker returned an invalid image file.")
+                }
+                stop()
+                return Answer(result: reply.result, renderedFile: file)
+            }
+            if command == "readPixels" {
+                guard case .object(let details) = reply.result?.value,
+                      case .integer(let width) = details["width"], width > 0, width <= Int64(Self.maxPixels),
+                      case .integer(let height) = details["height"], height > 0, height <= Int64(Self.maxPixels) / width,
+                      case .integer(let components) = details["components"], components == 3 || components == 4 else {
+                    throw WorkspaceFailure("The Photoshop action worker returned invalid pixel dimensions.")
+                }
+                let location = directory.appendingPathComponent("read.rgba")
+                defer { try? FileManager.default.removeItem(at: location) }
+                let expected = Int(width * height * components)
+                let properties = try location.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+                guard properties.isRegularFile == true, properties.isSymbolicLink == false,
+                      properties.fileSize == expected else { throw WorkspaceFailure("The worker's Photoshop pixel data is incomplete.") }
+                let bytes = try Data(contentsOf: location)
+                guard bytes.count == expected else { throw WorkspaceFailure("The worker's Photoshop pixel data changed.") }
+                return Answer(result: reply.result, pixels: bytes)
+            }
+            return Answer(result: reply.result)
+        } catch {
+            stop()
+            throw error
+        }
+    }
+
+    private func stage(_ asset: Asset) throws -> String {
+        if let name = stagedAssets[asset.path] { return name }
+        guard asset.data.count <= 256 * 1_024 * 1_024 - stagedBytes, stagedAssets.count < 256 else {
+            throw WorkspaceFailure("The panel exceeded the Photoshop template storage limit.")
+        }
+        let name = "asset-\(UUID().uuidString).psd"
+        try asset.data.write(to: directory.appendingPathComponent(name), options: .withoutOverwriting)
+        stagedAssets[asset.path] = name
+        stagedBytes += asset.data.count
+        return name
+    }
+
+    private func start() throws {
+        guard socket == nil, nextID == 0, FileManager.default.isExecutableFile(atPath: executable.path) else {
+            throw WorkspaceFailure("The PhotoCraft Photoshop worker is unavailable.")
+        }
+        try FileManager.default.copyItem(at: input, to: directory.appendingPathComponent("source.png"))
+        var descriptors = [Int32](repeating: -1, count: 2)
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0 else {
+            throw WorkspaceFailure("The PhotoCraft Photoshop worker connection could not be created.")
+        }
+        let local = FileHandle(fileDescriptor: descriptors[0], closeOnDealloc: true)
+        let child = FileHandle(fileDescriptor: descriptors[1], closeOnDealloc: true)
+        let mode = fcntl(local.fileDescriptor, F_GETFL)
+        guard mode >= 0, fcntl(local.fileDescriptor, F_SETFL, mode | O_NONBLOCK) == 0,
+              fcntl(local.fileDescriptor, F_SETFD, FD_CLOEXEC) == 0,
+              fcntl(child.fileDescriptor, F_SETFD, FD_CLOEXEC) == 0,
+              fcntl(local.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+            throw WorkspaceFailure("The PhotoCraft Photoshop worker connection could not be configured.")
+        }
+        process.executableURL = executable
+        process.arguments = ["--plugincraft-workspace", directory.path]
+        // This subprocess does not need the editor's control endpoint, token or settings.
+        process.environment = [:]
+        process.standardInput = child
+        process.standardOutput = child
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        try child.close()
+        socket = local
+    }
+
+    private func stop() {
+        try? socket?.close()
+        socket = nil
+        if process.isRunning { process.terminate() }
+    }
+
+    private func wait(_ descriptor: Int32, for events: Int16, deadline: UInt64) throws {
+        var item = pollfd(fd: descriptor, events: events, revents: 0)
+        while true {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline else { throw WorkspaceFailure("The PhotoCraft Photoshop worker timed out.") }
+            let milliseconds = Int32((deadline - now + 999_999) / 1_000_000)
+            let count = poll(&item, 1, milliseconds)
+            if count > 0 { return }
+            if count < 0 && errno == EINTR { continue }
+            if count == 0 { throw WorkspaceFailure("The PhotoCraft Photoshop worker timed out.") }
+            throw WorkspaceFailure("The PhotoCraft Photoshop worker connection failed.")
+        }
+    }
+
+    private func send(_ data: Data, descriptor: Int32, deadline: UInt64) throws {
+        var sent = 0
+        while sent < data.count {
+            try wait(descriptor, for: Int16(POLLOUT), deadline: deadline)
+            let count = data.withUnsafeBytes { bytes in
+                Darwin.write(descriptor, bytes.baseAddress?.advanced(by: sent), bytes.count - sent)
+            }
+            if count < 0 && [EAGAIN, EINTR].contains(errno) { continue }
+            guard count > 0 else { throw WorkspaceFailure("The PhotoCraft Photoshop worker stopped reading requests.") }
+            sent += count
+        }
+    }
+
+    private func readLine(descriptor: Int32, deadline: UInt64) throws -> Data {
+        var bytes = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            if let end = pending.firstIndex(of: 10) {
+                let frame = Data(pending[..<end])
+                pending.removeSubrange(...end)
+                return frame
+            }
+            guard pending.count <= Self.maxMessageBytes - bytes.count else {
+                throw WorkspaceFailure("The Photoshop action reply is too large.")
+            }
+            try wait(descriptor, for: Int16(POLLIN), deadline: deadline)
+            let count = bytes.withUnsafeMutableBytes { Darwin.read(descriptor, $0.baseAddress, $0.count) }
+            if count < 0 && [EAGAIN, EINTR].contains(errno) { continue }
+            guard count > 0 else { throw WorkspaceFailure("The PhotoCraft Photoshop worker exited during an action.") }
+            pending.append(contentsOf: bytes[..<count])
+        }
+    }
+}
+
+private struct WorkspaceFailure: LocalizedError {
+    let errorDescription: String?
+    init(_ reason: String) { errorDescription = reason }
+}

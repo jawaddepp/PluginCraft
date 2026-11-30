@@ -7,15 +7,15 @@
     const documentID = 1;
     const sourceID = 2;
     const canvas = rectangle(0, 0, width, height);
-    const openDocuments = [];
     const images = new WeakMap();
     const handles = new Map();
     const constants = Object.freeze({
         ElementPlacement: Object.freeze({ PLACEBEFORE: 'placeBefore', PLACEAFTER: 'placeAfter' }),
         BlendMode: Object.freeze({ NORMAL: 'normal', MULTIPLY: 'multiply', LINEARDODGE: 'linearDodge',
             COLORDODGE: 'colorDodge', SATURATION: 'saturation', SCREEN: 'screen' }),
-        LayerKind: Object.freeze({ PIXEL: 'pixel', GROUP: 'group', SOLIDCOLOR: 'solidColor' }),
-        DocumentMode: Object.freeze({ RGB: 'RGBColor' }),
+        LayerKind: Object.freeze({ PIXEL: 'pixel', GROUP: 'group', SOLIDCOLOR: 'solidColor', SMARTOBJECT: 'smartObject' }),
+        DocumentMode: Object.freeze({ RGB: 'RGBColorMode' }),
+        SaveOptions: Object.freeze({ SAVECHANGES: 'saveChanges', DONOTSAVECHANGES: 'doNotSaveChanges' }),
         BitsPerChannelType: Object.freeze({ EIGHT: 8 })
     });
 
@@ -27,6 +27,10 @@
     let sourcePromise;
     let transaction;
     let committed = false;
+    let resolvePackageFileToken;
+    if (job.nativeActions) {
+        globalThis.pluginCraftBindPackageFileTokens = resolver => { resolvePackageFileToken = resolver; };
+    }
     let history = { id: 1, name: 'Open' };
     let records = new Map([[sourceID, newLayer(job.layerName || 'Active layer', 'pixel')]]);
 
@@ -46,6 +50,15 @@
     function newLayer(name, kind) {
         return { name, kind, visible: true, opacity: 100, blendMode: 'normal', parent: null,
             children: [], bounds: canvas, pixels: null, mask: null, preview: false };
+    }
+
+    function domBounds(bounds) {
+        const result = { ...bounds };
+        // UXP also exposes underscore-prefixed coordinates on Bounds objects.
+        for (const key of ['left', 'top', 'right', 'bottom', 'width', 'height']) {
+            Object.defineProperty(result, '_' + key, { value: bounds[key] });
+        }
+        return result;
     }
 
     function state(id) {
@@ -87,30 +100,66 @@
         state(id).parent = parent;
     }
 
-    function layerHandle(id) {
-        if (handles.has(id)) return handles.get(id);
-        const layer = {
-            id,
-            get name() { return state(id).name; }, set name(value) { state(id).name = String(value); },
-            get visible() { return state(id).visible; }, set visible(value) { state(id).visible = Boolean(value); },
-            get opacity() { return state(id).opacity; }, set opacity(value) {
-                if (!Number.isFinite(value)) throw new Error('Invalid layer opacity.');
-                state(id).opacity = Math.max(0, Math.min(100, value));
-            },
-            get blendMode() { return state(id).blendMode; }, set blendMode(value) {
-                if (!Object.values(constants.BlendMode).includes(value)) throw new Error('Unsupported blend mode.');
-                state(id).blendMode = value;
-            },
-            get kind() { return state(id).kind; },
-            get isBackgroundLayer() { return false; },
-            get bounds() { return { ...state(id).bounds }; },
-            get boundsNoEffects() { return this.bounds; },
-            get layers() { return state(id).children.map(layerHandle); },
-            get parent() { const parent = state(id).parent; return parent == null ? null : layerHandle(parent); },
-            async delete() { removeLayer(id); },
-            async move(target, placement) { moveLayer(id, target.id, placement); }
+    function layerHandle(id, docID = documentID) {
+        const doc = nativeDocument(docID);
+        const cache = docID === documentID && (!doc || id === sourceID) ? handles : doc?.handles;
+        if (!cache) throw new Error('The requested layer is unavailable.');
+        if (cache.has(id)) return cache.get(id);
+        const read = () => {
+            const native = nativeDocument(docID);
+            if (!native && docID === documentID) return state(id);
+            const layer = native?.layers.get(id);
+            if (!layer) throw new Error('The requested layer is unavailable.');
+            return layer;
         };
-        handles.set(id, Object.freeze(layer));
+        const edit = (property, value, actionValue) => {
+            const record = read();
+            if (nativeDocument(docID)) {
+                void runNativeBatch([{
+                    _obj: 'set', _target: [
+                        { _ref: 'layer', _id: id }, { _ref: 'document', _id: docID }
+                    ], to: { _obj: 'layer', [property]: actionValue }
+                }], {}).catch(() => {});
+            }
+            record[property] = value;
+        };
+        const layer = {
+            id, _id: id,
+            get name() { return read().name; }, set name(value) { edit('name', String(value), String(value)); },
+            get visible() { return read().visible; }, set visible(value) { edit('visible', Boolean(value), Boolean(value)); },
+            get opacity() { return read().opacity; }, set opacity(value) {
+                if (!Number.isFinite(value)) throw new Error('Invalid layer opacity.');
+                const opacity = Math.max(0, Math.min(100, value));
+                edit('opacity', opacity, { _unit: 'percentUnit', _value: opacity });
+            },
+            get blendMode() { return read().blendMode; }, set blendMode(value) {
+                if (!Object.values(constants.BlendMode).includes(value)) throw new Error('Unsupported blend mode.');
+                edit('blendMode', value, { _enum: 'blendMode', _value: value });
+            },
+            get kind() { return read().kind; },
+            get isBackgroundLayer() { return read().background ?? false; },
+            get bounds() { return domBounds(read().bounds); },
+            get boundsNoEffects() { return this.bounds; },
+            get layers() {
+                const layer = read();
+                return layer.kind === 'group' ? layer.children.map(child => layerHandle(child, docID)) : undefined;
+            },
+            get parent() { const parent = read().parent; return parent == null ? null : layerHandle(parent, docID); },
+            async delete() {
+                if (nativeDocument(docID)) {
+                    await nativeDocumentAction({ _obj: 'delete', _target: [
+                        { _ref: 'layer', _id: id }, { _ref: 'document', _id: docID }
+                    ] });
+                } else {
+                    removeLayer(id);
+                }
+            },
+            async move(target, placement) {
+                if (nativeDocument(docID)) throw new Error('Use a Photoshop move action in the native workspace.');
+                moveLayer(id, target.id, placement);
+            }
+        };
+        cache.set(id, Object.freeze(layer));
         return layer;
     }
 
@@ -124,46 +173,328 @@
         return layerHandle(id);
     }
 
-    const document = {
-        id: documentID,
-        width, height,
-        resolution: job.dpi || 72,
-        name: job.documentName || 'Active document',
-        bitsPerChannel: constants.BitsPerChannelType.EIGHT,
-        mode: constants.DocumentMode.RGB,
-        colorProfileName: colorProfile,
-        get layers() { return roots.map(layerHandle); },
-        get activeLayers() { return selection.map(layerHandle); },
-        set activeLayers(layers) { selection = layers.map(layer => layer.id).filter(id => records.has(id)); },
-        get activeHistoryState() { return history; },
-        get historyStates() { return [history]; },
-        async createPixelLayer(options = {}) { return createLayer(options.name || 'Layer', 'pixel'); },
-        async createLayerGroup(options = {}) {
-            const members = [...new Set((options.fromLayers || []).map(layer => layer.id))];
-            for (const id of members) state(id);
-            const group = createLayer(options.name || 'Group', 'group');
-            const groupState = state(group.id);
-            for (const id of members) {
-                detach(id);
-                state(id).parent = group.id;
-                groupState.children.push(id);
+    function documentHandle(id) {
+        if (id === documentID && document) return document;
+        const doc = nativeDocument(id);
+        if (doc?.handle) return doc.handle;
+        const getNative = () => {
+            const current = nativeDocument(id);
+            if (!current && id !== documentID) throw new Error('The native document has closed.');
+            return current;
+        };
+        const handle = Object.freeze({
+            id, _id: id,
+            get width() { return getNative()?.width ?? width; },
+            get height() { return getNative()?.height ?? height; },
+            get resolution() { return getNative()?.resolution ?? job.dpi ?? 72; },
+            get name() { return getNative()?.name ?? job.documentName ?? 'Active document'; },
+            get bitsPerChannel() { return getNative()?.depth ?? constants.BitsPerChannelType.EIGHT; },
+            mode: constants.DocumentMode.RGB,
+            get colorProfileName() { return getNative()?.profile ?? colorProfile; },
+            get layers() { return (getNative()?.roots ?? roots).map(layer => layerHandle(layer, id)); },
+            get activeLayers() { return (getNative()?.selection ?? selection).map(layer => layerHandle(layer, id)); },
+            set activeLayers(layers) {
+                if (getNative()) {
+                    if (layers.length !== 1) throw new Error('The native workspace requires one selected layer here.');
+                    void runNativeBatch([{ _obj: 'select', _target: [
+                        { _ref: 'layer', _id: layers[0].id }, { _ref: 'document', _id: id }
+                    ], makeVisible: false }], {}).catch(() => {});
+                    return;
+                }
+                selection = layers.map(layer => layer.id).filter(layer => records.has(layer));
+            },
+            get activeHistoryState() { return history; },
+            get historyStates() { return [history]; },
+            async save() {
+                requireActiveNativeDocument(id);
+                await nativeDocumentAction({ _obj: 'save' });
+            },
+            async close(saveOptions) {
+                requireActiveNativeDocument(id);
+                if (![undefined, constants.SaveOptions.SAVECHANGES, constants.SaveOptions.DONOTSAVECHANGES].includes(saveOptions)) {
+                    throw new Error('Choose whether to save changes before closing Smart Object contents.');
+                }
+                const descriptor = { _obj: 'close' };
+                if (saveOptions === constants.SaveOptions.SAVECHANGES) descriptor.saving = actionEnum('yesNo', 'yes');
+                await nativeDocumentAction(descriptor);
+            },
+            async createPixelLayer(options = {}) {
+                if (getNative()) {
+                    await nativeDocumentAction({ _obj: 'make', _target: [{ _ref: 'layer' }],
+                        using: { _obj: 'layer', name: options.name || 'Layer' } });
+                    return this.activeLayers[0];
+                }
+                return createLayer(options.name || 'Layer', 'pixel');
+            },
+            async createLayerGroup(options = {}) {
+                const members = [...new Set((options.fromLayers || []).map(layer => layer.id))];
+                if (getNative()) {
+                    if (members.length > 1) throw new Error('Select group members before using the native group action.');
+                    if (members.length) this.activeLayers = [layerHandle(members[0], id)];
+                    await nativeDocumentAction({ _obj: 'make', _target: [{ _ref: 'layerSection' }],
+                        from: { _ref: 'layer', ...actionEnum('ordinal', 'targetEnum') },
+                        using: { _obj: 'layerSection', name: options.name || 'Group' } });
+                    return this.activeLayers[0];
+                }
+                for (const layer of members) state(layer);
+                const group = createLayer(options.name || 'Group', 'group');
+                const groupState = state(group.id);
+                for (const layer of members) {
+                    detach(layer);
+                    state(layer).parent = group.id;
+                    groupState.children.push(layer);
+                }
+                return group;
             }
-            return group;
-        }
-    };
-    openDocuments.push(Object.freeze(document));
+        });
+        if (doc) doc.handle = handle;
+        return handle;
+    }
+
+    let document;
+    document = documentHandle(documentID);
 
     function verifyDocument(id) {
-        if (id != null && id !== documentID && !(Number.isInteger(id) && id < 0)) {
+        if (id != null && id !== documentID && !nativeDocument(id) && !(Number.isInteger(id) && id < 0)) {
             throw new Error('Only the active document is available in the panel.');
         }
     }
 
-    function imageData(data, w, h, components = 4) {
+    const nativeTriggers = new Set([
+        'newPlacedLayer', 'placedLayerEditContents', 'placedLayerMakeCopy',
+        'placedLayerConvertToLayers', 'placeEvent', 'open'
+    ]);
+    const fileActions = new Set(['placeEvent', 'open', 'placedLayerReplaceContents']);
+    const nativeKinds = Object.freeze({
+        Pixel: 'pixel', Group: 'group', 'Smart Object': 'smartObject',
+        Fill: 'solidColor', Adjustment: 'adjustment', Type: 'text', Shape: 'shape'
+    });
+
+    function nativeDocument(id) {
+        return transaction?.workspace?.documents.get(id);
+    }
+
+    function nativeBounds(raw, children, documentBounds) {
+        if (Array.isArray(raw) && raw.length === 4 && raw.every(Number.isFinite)) {
+            const [x, y, w, h] = raw;
+            return rectangle(x, y, x + w, y + h);
+        }
+        if (!children.length) return documentBounds;
+        return children.reduce((bounds, child) => rectangle(
+            Math.min(bounds.left, child.left), Math.min(bounds.top, child.top),
+            Math.max(bounds.right, child.right), Math.max(bounds.bottom, child.bottom)
+        ));
+    }
+
+    function captureWorkspaceState(workspace, snapshot) {
+        const { documentId: rawID, width: w, height: h, activeLayer, layers } = snapshot ?? {};
+        if (!Number.isSafeInteger(rawID) || !Number.isSafeInteger(w) || !Number.isSafeInteger(h) ||
+            w < 1 || h < 1 || !Array.isArray(layers)) {
+            throw new Error('PhotoCraft returned invalid native workspace metadata.');
+        }
+
+        let id = workspace.documentAliases.get(rawID);
+        if (id === undefined) {
+            id = workspace.nextDocumentID++;
+            if (id === documentID && (w !== width || h !== height || !Number.isSafeInteger(activeLayer))) {
+                throw new Error('The native workspace opened a different source document.');
+            }
+            workspace.documentAliases.set(rawID, id);
+            workspace.documents.set(id, {id, rawID, aliases: new Map(id === documentID ? [[activeLayer, sourceID]] : []),
+                handles: new Map()});
+        }
+        const doc = workspace.documents.get(id);
+        doc.width = w;
+        doc.height = h;
+        doc.name = snapshot.name;
+        doc.resolution = snapshot.resolution;
+        doc.profile = snapshot.colorProfileName ?? colorProfile;
+        doc.depth = snapshot.depth;
+        doc.layers = new Map();
+        doc.rawLayerIDs = new Map();
+        const documentBounds = rectangle(0, 0, w, h);
+
+        function addLayer(raw, parent, depth) {
+            if (!raw || !Number.isSafeInteger(raw.id) || depth > 64 || doc.layers.size > 65_536) {
+                throw new Error('PhotoCraft returned an invalid native layer tree.');
+            }
+            const logicalID = doc.aliases.get(raw.id) ?? workspace.nextLayerID++;
+            if (doc.layers.has(logicalID)) throw new Error('A native layer ID appeared twice.');
+            doc.aliases.set(raw.id, logicalID);
+            doc.rawLayerIDs.set(logicalID, raw.id);
+            const layer = {name: raw.name, visible: raw.visible, opacity: raw.opacity * 100,
+                blendMode: raw.blend === 'Normal' ? 'normal' : raw.blend,
+                kind: nativeKinds[raw.kind] ?? raw.kind, parent,
+                hasUserMask: raw.hasMask === true, background: raw.background === true,
+                actionProperties: raw.actionProperties};
+            doc.layers.set(logicalID, layer);
+            layer.children = (raw.children ?? []).map(child => addLayer(child, logicalID, depth + 1));
+            layer.bounds = nativeBounds(raw.bounds, layer.children.map(child => doc.layers.get(child).bounds), documentBounds);
+            return logicalID;
+        }
+
+        doc.roots = layers.map(layer => addLayer(layer, null, 0));
+        doc.selection = [...new Set([activeLayer, ...(snapshot.selectedLayers ?? [])])]
+            .map(rawLayer => doc.aliases.get(rawLayer)).filter(layer => doc.layers.has(layer));
+        workspace.activeID = id;
+        return doc;
+    }
+
+    async function startWorkspace(modal) {
+        if (modal.workspace) return modal.workspace;
+        const source = records.get(sourceID);
+        if (modal.wrote || records.size !== 1 || !source || source.name !== (job.layerName || 'Active layer') ||
+            !source.visible || source.opacity !== 100 || source.blendMode !== 'normal' || pixelSelection) {
+            throw new Error('Start native Photoshop actions before editing the captured image in this modal operation.');
+        }
+        modal.workspaceAttempted = true;
+        const { state: snapshot } = await job.request('actionWorkspace', { command: 'begin' });
+        const workspace = { documents: new Map(), documentAliases: new Map(), activeID: null,
+            nextDocumentID: documentID, nextLayerID: Math.max(nextLayerID, sourceID + 1) };
+        captureWorkspaceState(workspace, snapshot);
+        modal.workspace = workspace;
+        return workspace;
+    }
+
+    function workspaceTask(work) {
+        requireModal();
+        const modal = transaction;
+        if (modal.finishing) return Promise.reject(new Error('The native Photoshop operation is finishing.'));
+        const next = modal.workspaceQueue.then(() => {
+            if (modal.workspaceFailure) throw modal.workspaceFailure;
+            return work(modal);
+        });
+        modal.workspaceQueue = next.then(() => {}, error => { modal.workspaceFailure ??= error; });
+        return next;
+    }
+
+    function referenceDocument(target, fallback) {
+        const documentRef = Array.isArray(target) && target.find(ref => ref?._ref === 'document');
+        if (!Number.isSafeInteger(documentRef?._id)) return fallback;
+        const doc = nativeDocument(documentRef._id);
+        if (!doc) throw new Error('The referenced native document is unavailable.');
+        return doc;
+    }
+
+    function descriptorForWorkspace(descriptor, fallback) {
+        let assetPath;
+        function translate(value, doc, depth) {
+            if (depth > 64) throw new Error('The Photoshop descriptor is nested too deeply.');
+            if (Array.isArray(value)) {
+                const arrayDoc = referenceDocument(value, doc);
+                return value.map(member => translate(member, arrayDoc, depth + 1));
+            }
+            if (!value || typeof value !== 'object') return value;
+            const entries = [];
+            for (const [key, child] of Object.entries(value)) {
+                if (key === '_path') {
+                    if (assetPath || !fileActions.has(descriptor._obj)) {
+                        throw new Error('The native operation does not accept this file reference.');
+                    }
+                    assetPath = resolvePackageFileToken?.(child);
+                    if (!assetPath) throw new Error('Use a session token for a file inside the plug-in package.');
+                    entries.push([key, '']);
+                } else if (key === '_id' && Number.isSafeInteger(child) && value._ref === 'layer') {
+                    const raw = doc.rawLayerIDs.get(child);
+                    if (raw === undefined) throw new Error('The referenced native layer is unavailable.');
+                    entries.push([key, raw]);
+                } else if (key === '_id' && Number.isSafeInteger(child) && value._ref === 'document') {
+                    const target = nativeDocument(child);
+                    if (!target) throw new Error('The referenced native document is unavailable.');
+                    entries.push([key, target.rawID]);
+                } else {
+                    entries.push([key, translate(child, doc, depth + 1)]);
+                }
+            }
+            return Object.fromEntries(entries);
+        }
+        const nativeDescriptor = translate(descriptor, referenceDocument(descriptor._target, fallback), 0);
+        return assetPath ? {descriptor: nativeDescriptor, assetPath} : {descriptor: nativeDescriptor};
+    }
+
+    function workspaceResult(result, workspace, doc) {
+        if (!result || typeof result !== 'object' || Array.isArray(result)) return result ?? {};
+        const projected = { ...result };
+        if (Number.isSafeInteger(result.documentID)) projected.documentID = workspace.documentAliases.get(result.documentID) ?? result.documentID;
+        if (Number.isSafeInteger(result.layerID)) projected.layerID = doc.aliases.get(result.layerID) ?? result.layerID;
+        if (Array.isArray(result.targetLayersIDs)) {
+            projected.targetLayersIDs = result.targetLayersIDs.map(item => item?._ref === 'layer'
+                ? { ...item, _id: doc.aliases.get(item._id) ?? item._id } : item);
+        }
+        return projected;
+    }
+
+    async function stepWorkspace(descriptor, workspace) {
+        const active = workspace.documents.get(workspace.activeID);
+        const target = referenceDocument(descriptor._target, active);
+        if (descriptor._obj === 'close' && target.id === documentID) {
+            throw new Error('The workspace source document must stay open for Apply.');
+        }
+        const params = descriptorForWorkspace(descriptor, active);
+        const { state, result } = await job.request('actionWorkspace', {command: 'step', ...params});
+        const next = state ? captureWorkspaceState(workspace, state) : active;
+        if (descriptor._obj === 'close' && result?._obj !== 'error' && next.id !== target.id) {
+            workspace.documents.delete(target.id);
+            workspace.documentAliases.delete(target.rawID);
+        }
+        return workspaceResult(result, workspace, descriptor._obj === 'get' ? target : next);
+    }
+
+    function actionError(error, descriptor) {
+        const actionName = safeActionName(descriptor?._obj);
+        const message = typeof error?.message === 'string' ? error.message : 'The Photoshop action could not run.';
+        return { _obj: 'error', message, actionName };
+    }
+
+    function safeActionName(value) {
+        return typeof value === 'string' && /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(value) ? value : null;
+    }
+
+    function runNativeBatch(descriptors, options) {
+        return workspaceTask(async modal => {
+            const workspace = await startWorkspace(modal);
+            const results = [];
+            for (const descriptor of descriptors) {
+                let result;
+                try {
+                    if (descriptor._obj === 'get') {
+                        try { result = actionGet(descriptor); }
+                        catch { result = await stepWorkspace(descriptor, workspace); }
+                    } else {
+                        result = await stepWorkspace(descriptor, workspace);
+                    }
+                } catch (error) { result = actionError(error, descriptor); }
+                results.push(result);
+                if (result._obj !== 'error') continue;
+                if (descriptor?._obj !== 'get') {
+                    const name = safeActionName(descriptor?._obj);
+                    const error = new Error(result.message || 'The native Photoshop action failed.');
+                    modal.workspaceFailure ??= error;
+                    modal.unsupportedAction ??= { name, message: error.message };
+                }
+                if (options.continueOnError !== true) break;
+            }
+            return results;
+        });
+    }
+
+    function requireActiveNativeDocument(id) {
+        if (transaction?.workspace?.activeID !== id) throw new Error('Select the Smart Object contents first.');
+    }
+
+    async function nativeDocumentAction(descriptor) {
+        requireModal();
+        if (!transaction.workspace) throw new Error('This action requires a native Photoshop workspace.');
+        const [result] = await runNativeBatch([descriptor], {});
+        if (result._obj === 'error') throw new Error(result.message);
+        return result;
+    }
+
+    function imageData(data, w, h, components = 4, profile = components === 1 ? 'Gray Gamma 2.2' : colorProfile) {
         const image = Object.freeze({
             width: w, height: h, components, componentSize: 8, isChunky: true,
             hasAlpha: components === 4, colorSpace: components === 1 ? 'Grayscale' : 'RGB',
-            colorProfile: components === 1 ? 'Gray Gamma 2.2' : colorProfile,
+            colorProfile: profile,
             pixelFormat: ['Grayscale', '', 'RGB', 'RGBA'][components - 1], type: 'image/uncompressed',
             async getData(options = {}) {
                 if (options.chunky === false) throw new Error('Planar pixels are unavailable.');
@@ -339,8 +670,57 @@
         if (!transaction) throw new Error('Pixel writes require executeAsModal.');
     }
 
+    function nativeImageOptions(workspace, options) {
+        const doc = options.documentID == null
+            ? workspace.documents.get(workspace.activeID) : nativeDocument(options.documentID);
+        if (!doc) throw new Error('The requested native document is unavailable.');
+        const layerID = doc.rawLayerIDs.get(options.layerID);
+        if (options.layerID != null && layerID === undefined) throw new Error('The requested native layer is unavailable.');
+        return { documentID: doc.rawID, ...(layerID === undefined ? {} : { layerID }) };
+    }
+
+    function nativeGetPixels(options) {
+        return workspaceTask(async modal => {
+            const location = nativeImageOptions(modal.workspace, options);
+            const { colorSpace, componentSize = options.bitDepth, applyAlpha, sourceBounds, targetSize } = options;
+            const meta = await job.request('actionWorkspace', { command: 'readPixels', options: {
+                ...location, colorSpace, componentSize, applyAlpha, sourceBounds, targetSize
+            }});
+            const { width: w, height: h, components } = meta ?? {};
+            if (!Number.isSafeInteger(w) || !Number.isSafeInteger(h) || w < 1 || h < 1 || w * h > 24_000_000 ||
+                ![3, 4].includes(components)) {
+                throw new Error('PhotoCraft returned invalid native pixel dimensions.');
+            }
+            const bytes = await job.readWorkspacePixels(w * h * components);
+            if (bytes.length !== w * h * components) throw new Error('PhotoCraft returned a partial native pixel buffer.');
+            const profile = typeof meta.colorProfile === 'string' ? meta.colorProfile : colorProfile;
+            return { imageData: imageData(bytes, w, h, components, profile), sourceBounds: meta.sourceBounds, level: 0 };
+        });
+    }
+
+    function nativePutPixels(options) {
+        return workspaceTask(async modal => {
+            const { imageData: input, targetBounds, replace } = options;
+            const location = nativeImageOptions(modal.workspace, options);
+            if (!location.layerID || ![3, 4].includes(input?.components)) {
+                throw new Error('A native pixel write requires an RGB or RGBA image and destination layer.');
+            }
+            const outcome = await job.writeWorkspacePixels(imageBytes(input), {
+                ...location, width: input.width, height: input.height, components: input.components, targetBounds, replace
+            });
+            if (outcome?.state) captureWorkspaceState(modal.workspace, outcome.state);
+        });
+    }
+
+    function unsupportedNativeImaging(message) {
+        const error = new Error(message);
+        transaction.workspaceFailure ??= error;
+        throw error;
+    }
+
     const imaging = Object.freeze({
         async getPixels(options = {}) {
+            if (transaction?.workspaceRequested) return nativeGetPixels(options);
             verifyDocument(options.documentID);
             if (options.historyStateID != null || ![undefined, 8, -1].includes(options.componentSize)) {
                 throw new Error('The panel can read current 8-bit pixels only.');
@@ -363,6 +743,7 @@
         },
         async putPixels(options) {
             requireModal();
+            if (transaction.workspaceRequested) return nativePutPixels(options);
             verifyDocument(options.documentID);
             if (options.replace === false || ![3, 4].includes(options.imageData?.components)) {
                 throw new Error('The panel can replace a pixel layer with RGB or RGBA data.');
@@ -374,10 +755,12 @@
             transaction.wrote = true;
         },
         async getSelection(options = {}) {
+            if (transaction?.workspace) unsupportedNativeImaging('Native pixel masks are not available for this action.');
             verifyDocument(options.documentID);
             return pixelSelection ? readTile(pixelSelection, options) : null;
         },
         async getLayerMask(options) {
+            if (transaction?.workspace) unsupportedNativeImaging('Native pixel masks are not available for this action.');
             verifyDocument(options.documentID);
             const tile = state(options.layerID).mask;
             if (!tile || (options.kind && options.kind !== 'user')) throw new Error('This layer has no pixel mask.');
@@ -385,6 +768,7 @@
         },
         async putLayerMask(options) {
             requireModal();
+            if (transaction.workspace) unsupportedNativeImaging('Native mask writes are not available for this action.');
             verifyDocument(options.documentID);
             if (options.replace === false || options.imageData?.components !== 1 || (options.kind && options.kind !== 'user')) {
                 throw new Error('Expected replacement grayscale pixel mask data.');
@@ -412,9 +796,13 @@
             const saved = snapshot();
             const name = String(options.commandName || 'PluginCraft');
             const preview = /(?:^|\bcanvas )preview$/i.test(name);
-            transaction = { preview, wrote: false, suspended: null, unsupportedAction: null };
+            transaction = { preview, wrote: false, suspended: null, unsupportedAction: null,
+                workspace: null, workspaceRequested: false, workspaceAttempted: false, workspaceFinished: false,
+                workspaceQueue: Promise.resolve(), workspaceFailure: null };
             const hostControl = Object.freeze({
-                async suspendHistory({ documentID: id, name: title }) {
+                async suspendHistory(options) {
+                    const id = options.documentID ?? options.historyStateInfo?.target?.find(ref => ref._ref === 'document')?._id;
+                    const title = options.name ?? options.historyStateInfo?.name;
                     verifyDocument(id);
                     const suspension = {
                         id: nextHistoryID++, saved: snapshot(), wrote: transaction.wrote,
@@ -428,6 +816,9 @@
                     const suspension = transaction.suspended;
                     if (!suspension || suspension.id !== id) throw new Error('The history suspension is no longer active.');
                     if (!commit) {
+                        if (transaction.workspaceAttempted) {
+                            transaction.workspaceFailure ??= new Error('The native Photoshop operation rolled back its history.');
+                        }
                         restore(suspension.saved);
                         transaction.wrote = suspension.wrote;
                         transaction.unsupportedAction = suspension.unsupportedAction;
@@ -437,9 +828,17 @@
             });
             try {
                 const result = await fn(Object.freeze({ hostControl, isCancelled: false, reportProgress() {} }), options.descriptor);
+                transaction.finishing = true;
+                await transaction.workspaceQueue;
+                if (transaction.workspaceFailure) throw transaction.workspaceFailure;
                 if (transaction.unsupportedAction) throw new Error(transaction.unsupportedAction.message);
                 if (transaction.suspended) throw new Error('The operation did not finish its history transaction.');
-                if (transaction.wrote) {
+                if (transaction.workspace && !transaction.preview) {
+                    const outcome = await job.request('actionWorkspace', { command: 'finish' });
+                    if (outcome !== true) throw new Error('PhotoCraft did not apply the native workspace result.');
+                    transaction.workspaceFinished = true;
+                    if (!job.persistentApply) committed = true;
+                } else if (transaction.wrote) {
                     history = { id: nextHistoryID++, name };
                     if (!transaction.preview) {
                         await job.commit(await renderLayers(roots, false));
@@ -454,6 +853,7 @@
                 }
                 return result;
             } catch (error) {
+                transaction.finishing = true;
                 restore(saved);
                 if (transaction.unsupportedAction && job.request) {
                     await job.request('unsupportedPhotoshopAction', {
@@ -462,6 +862,10 @@
                 }
                 throw error;
             } finally {
+                await transaction.workspaceQueue;
+                if (transaction.workspaceAttempted && !transaction.workspaceFinished) {
+                    await job.request('actionWorkspace', { command: 'abort' }).catch(() => {});
+                }
                 transaction = null;
                 for (const id of handles.keys()) {
                     if (!records.has(id)) handles.delete(id);
@@ -491,45 +895,59 @@
                 property = ref._property;
             } else throw new Error('The Photoshop get target is unavailable in this panel.');
         }
-        if (documentReference && !(activeReference(documentReference) ||
-            (documentReference._id === documentID && documentReference._enum == null &&
-                documentReference._value == null && documentReference._name == null && documentReference._index == null))) {
-            throw new Error('The requested Photoshop document is unavailable in this panel.');
+        const activeID = transaction?.workspace?.activeID ?? documentID;
+        let id = activeID;
+        if (documentReference && !activeReference(documentReference)) {
+            id = documentReference._id;
+            if (!Number.isSafeInteger(id) || documentReference._enum != null || documentReference._value != null ||
+                documentReference._name != null || documentReference._index != null ||
+                (transaction?.workspace ? !nativeDocument(id) : id !== documentID)) {
+                throw new Error('The requested Photoshop document is unavailable in this panel.');
+            }
         }
+        const current = nativeDocument(id);
+        const layers = current?.layers ?? records;
+        const selected = current?.selection ?? selection;
+        const doc = documentHandle(id);
 
         let result;
         if (layerReference) {
-            const id = activeReference(layerReference) ? selection[0] : layerReference._id;
-            if (!Number.isInteger(id) || (layerReference._id != null &&
-                (layerReference._enum != null || layerReference._value != null || layerReference._name != null || layerReference._index != null))) {
+            const target = activeReference(layerReference) ? selected[0] : layerReference._id ??
+                [...layers].find(([, layer]) => layer.name === layerReference._name)?.[0];
+            if (!Number.isSafeInteger(target) || (!activeReference(layerReference) &&
+                (layerReference._enum != null || layerReference._value != null || layerReference._index != null ||
+                    (layerReference._name != null && layerReference._id != null)))) {
                 throw new Error('The requested Photoshop layer reference is unavailable in this panel.');
             }
-            const layer = state(id);
+            const layer = layers.get(target);
+            if (!layer) throw new Error('The requested Photoshop layer is unavailable in this panel.');
             const bounds = Object.fromEntries(Object.entries(layer.bounds).map(([key, value]) => [key, actionPixels(value)]));
             const group = layer.kind === 'group';
+            const kinds = { adjustment: 2, text: 3, shape: 4, smartObject: 5, group: 7, solidColor: 11 };
             result = {
-                layerID: id, name: layer.name, visible: layer.visible, background: false,
-                layerKind: group ? 7 : layer.kind === 'solidColor' ? 11 : 1,
+                ...layer.actionProperties, layerID: target, name: layer.name, visible: layer.visible,
+                background: layer.background ?? false, layerKind: kinds[layer.kind] ?? 1,
                 layerSection: actionEnum('layerSectionType', group ? 'layerSectionStart' : 'layerSectionContent'),
                 bounds, boundsNoEffects: bounds, boundsNoMask: { ...layer.bounds },
-                hasUserMask: Boolean(layer.mask)
+                hasUserMask: layer.hasUserMask ?? Boolean(layer.mask)
             };
-            if (property === 'json') {
-                return { json: JSON.stringify({ id: documentID, name: document.name,
-                    layers: [{ id, name: layer.name, type: group ? 'layerSection' : 'layer',
+            if (property === 'json' && !Object.hasOwn(result, property)) {
+                return { json: JSON.stringify({ id, name: doc.name,
+                    layers: [{ id: target, name: layer.name, type: group ? 'layerSection' : 'layer',
                         visible: layer.visible, bounds: { ...layer.bounds } }] }) };
             }
         } else if (documentReference) {
+            const zoom = Number.isFinite(job.zoom) && job.zoom > 0 ? job.zoom : 1;
             result = {
-                documentID, name: document.name, title: document.name,
-                width: actionPixels(width), height: actionPixels(height),
-                resolution: { _unit: 'densityUnit', _value: document.resolution },
-                depth: document.bitsPerChannel, mode: actionEnum('documentMode', document.mode),
-                profile: document.colorProfileName,
-                center: { _obj: 'paint', horizontal: actionPixels(width / 2), vertical: actionPixels(height / 2) },
-                zoom: Number.isFinite(job.zoom) && job.zoom > 0 ? job.zoom : 1,
-                targetLayersIDs: selection.map(_id => ({ _ref: 'layer', _id })),
-                numberOfLayers: records.size
+                documentID: id, name: doc.name, title: doc.name,
+                width: actionPixels(doc.width), height: actionPixels(doc.height),
+                resolution: { _unit: 'densityUnit', _value: doc.resolution },
+                depth: doc.bitsPerChannel, mode: actionEnum('documentMode', 'RGBColor'),
+                profile: doc.colorProfileName,
+                center: { _obj: 'paint', horizontal: actionPixels(doc.width / 2), vertical: actionPixels(doc.height / 2) },
+                zoom: job.nativeActions ? { _unit: 'percentUnit', _value: zoom * 100 } : zoom,
+                targetLayersIDs: selected.map(_id => ({ _ref: 'layer', _id })),
+                numberOfLayers: layers.size
             };
         } else {
             throw new Error('A Photoshop get action needs a layer or document reference.');
@@ -583,30 +1001,54 @@
                 return { _obj: 'error', message: error.message };
             }
         }
-        const name = typeof descriptor._obj === 'string' && /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(descriptor._obj)
-            ? descriptor._obj : null;
+        const name = safeActionName(descriptor._obj);
         const message = name ? `The Photoshop action ${name} is unavailable in this panel host.`
             : 'The Photoshop action is unavailable in this panel host.';
         if (transaction && !transaction.unsupportedAction) transaction.unsupportedAction = { name, message };
         return { _obj: 'error', message, unsupported: true };
     }
 
+    async function virtualBatch(descriptors, options) {
+        const results = [];
+        for (const descriptor of descriptors) {
+            try { results.push(await playDescriptor(descriptor)); }
+            catch (error) { results.push({ _obj: 'error', message: error.message }); }
+            if (results.at(-1)._obj === 'error' && options.continueOnError !== true) break;
+        }
+        return results;
+    }
+
     const action = Object.freeze({
         async addNotificationListener() {},
         async removeNotificationListener() {},
-        async batchPlay(descriptors, options = {}) {
-            const results = [];
-            for (const descriptor of descriptors) {
-                try { results.push(await playDescriptor(descriptor)); }
-                catch (error) { results.push({ _obj: 'error', message: error.message }); }
-                if (results.at(-1)._obj === 'error' && options.continueOnError !== true) break;
+        batchPlay(descriptors, options = {}) {
+            if (!Array.isArray(descriptors)) throw new TypeError('Photoshop actions must be an array of descriptors.');
+            if (options.synchronousExecution === true && descriptors.every(descriptor => descriptor?._obj === 'get')) {
+                const results = [];
+                for (const descriptor of descriptors) {
+                    try { results.push(actionGet(descriptor)); }
+                    catch (error) { results.push(actionError(error, descriptor)); }
+                    if (results.at(-1)._obj === 'error' && options.continueOnError !== true) break;
+                }
+                return results;
             }
-            return results;
-        },
+            if (job.nativeActions && transaction &&
+                (transaction.workspaceRequested || descriptors.some(descriptor => nativeTriggers.has(descriptor?._obj)))) {
+                transaction.workspaceRequested = true;
+                return runNativeBatch(descriptors, options);
+            }
+            return virtualBatch(descriptors, options);
+        }
     });
 
     globalThis.pluginCraftPhotoshop = Object.freeze({
-        app: Object.freeze({ activeDocument: document, documents: Object.freeze(openDocuments) }),
+        app: Object.freeze({
+            get activeDocument() { return documentHandle(transaction?.workspace?.activeID ?? documentID); },
+            get documents() {
+                const docs = transaction?.workspace?.documents;
+                return docs ? [...docs.keys()].map(documentHandle) : [document];
+            }
+        }),
         action, core, imaging, constants
     });
 })();

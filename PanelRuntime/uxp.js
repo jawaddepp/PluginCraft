@@ -14,8 +14,8 @@
     const sessionEntries = new Map();
     const sessionEntryLimit = 4096;
 
-    function registerEntry(entry) {
-        entryRecords.set(entry, {});
+    function registerEntry(entry, packagePath) {
+        entryRecords.set(entry, { packagePath });
         return Object.freeze(entry);
     }
 
@@ -148,7 +148,13 @@
                 return options?.format === formats.binary ? bytes.buffer : new TextDecoder().decode(bytes);
             };
         }
-        return registerEntry(entry);
+        return registerEntry(entry, folder ? undefined : path);
+    }
+
+    if (typeof globalThis.pluginCraftBindPackageFileTokens === 'function') {
+        const bind = globalThis.pluginCraftBindPackageFileTokens;
+        delete globalThis.pluginCraftBindPackageFileTokens;
+        bind(token => entryRecords.get(sessionEntries.get(token))?.packagePath);
     }
 
     let homePreparation;

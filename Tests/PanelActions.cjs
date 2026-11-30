@@ -25,6 +25,7 @@ async function main() {
     const active = _ref => ({_ref, _enum: 'ordinal', _value: 'targetEnum'});
     const document = app.activeDocument;
     const source = document.activeLayers[0];
+    assert.equal(source.layers, undefined);
     const bounds = {left: 0, top: 0, right: 640, bottom: 420, width: 640, height: 420};
 
     const layer = await get(active('layer'));
@@ -75,6 +76,7 @@ async function main() {
         ]);
         assert.equal(results.length, 3);
         assert.equal(document.activeLayers[0].name, 'Effect');
+        assert.equal(document.activeLayers[0].layers[0], source);
         assert.equal(results[2].unsupported, true);
         // Some panels ignore an error descriptor and keep writing pixels.
         await writePixel();

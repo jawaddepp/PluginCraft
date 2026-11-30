@@ -20,8 +20,9 @@
         return btoa(string);
     };
 
-    async function readChunks(operation, params) {
+    async function readChunks(operation, params, expectedSize) {
         const first = await request(operation, { ...params, offset: 0, length: chunkSize });
+        if (expectedSize !== undefined && first.size !== expectedSize) throw new Error('Invalid native pixel buffer length.');
         const result = new Uint8Array(first.size);
         let bytes = decode(first.base64);
         let offset = 0;
@@ -124,6 +125,16 @@
         pixels: () => readChunks('pixels', {}),
         subjectMask: () => readChunks('subjectMask', {}),
         asset: path => readChunks('assetRead', { path }),
+        readWorkspacePixels: size => readChunks('actionWorkspacePixels', { kind: 'read' }, size),
+        async writeWorkspacePixels(bytes, options) {
+            await request('actionWorkspace', { command: 'beginPutPixels', options });
+            for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+                await request('actionWorkspacePixels', {
+                    kind: 'write', offset, base64: encode(bytes.subarray(offset, offset + chunkSize))
+                });
+            }
+            return request('actionWorkspace', { command: 'finishPutPixels' });
+        },
         async commit(bytes) {
             if (!(bytes instanceof Uint8Array) || bytes.length !== config.width * config.height * 4) {
                 throw new Error('The panel returned an invalid RGBA buffer.');

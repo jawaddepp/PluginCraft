@@ -1,0 +1,213 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { webcrypto } = require('node:crypto');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const source = Uint8Array.from([240, 20, 10, 255, 42, 7, 18, 192, 0, 0, 0, 0, 4, 10, 64, 128]);
+const pixel = { id: 7, name: 'Original', kind: 'Pixel', visible: true, opacity: 1, blend: 'Normal', bounds: [0, 0, 2, 2] };
+const root = { documentId: 41, name: 'Original document', width: 2, height: 2, resolution: 96, layers: [pixel],
+    activeLayer: 7, selectedLayers: [7] };
+const child = { ...root, documentId: 42, name: 'Smart Object contents' };
+const documentRef = _id => ({_ref: 'document', _id});
+const layerRef = _id => ({_ref: 'layer', _id});
+const active = _ref => ({_ref, _enum: 'ordinal', _value: 'targetEnum'});
+const copy = value => JSON.parse(JSON.stringify(value));
+
+async function main() {
+    const requests = [];
+    const pixelReads = [];
+    const pixelWrites = [];
+    let activeDocument;
+    let open = false;
+    let commits = 0;
+    let aborts = 0;
+    let expectedWriteOffset;
+
+    async function postMessage(message) {
+        const {operation, params} = copy(message);
+        if (operation === 'unsupportedPhotoshopAction') return true;
+        if (operation === 'pixels') return {size: source.length, base64: Buffer.from(source).toString('base64')};
+        if (operation === 'actionWorkspacePixels') {
+            if (params.kind === 'read') {
+                pixelReads.push(params);
+                assert.equal(params.offset, 0);
+                return {size: source.length, base64: Buffer.from(source).toString('base64')};
+            }
+            assert.equal(params.kind, 'write');
+            assert.equal(params.offset, expectedWriteOffset);
+            const bytes = Buffer.from(params.base64, 'base64');
+            pixelWrites.push(bytes);
+            expectedWriteOffset += bytes.length;
+            return true;
+        }
+        assert.equal(operation, 'actionWorkspace');
+        requests.push(params);
+        switch (params.command) {
+        case 'begin':
+            assert.equal(open, false);
+            activeDocument = root;
+            open = true;
+            return {state: activeDocument};
+        case 'step': {
+            assert.equal(open, true);
+            const {descriptor, assetPath} = params;
+            switch (descriptor._obj) {
+            case 'newPlacedLayer':
+                assert.deepEqual(descriptor._target, [layerRef(7), documentRef(41)]);
+                return {result: {layerID: 7}, state: {...root, layers: [{...pixel, kind: 'Smart Object'}]}};
+            case 'placedLayerEditContents':
+                activeDocument = child;
+                return {result: {documentID: 42}, state: child};
+            case 'get':
+                assert.deepEqual(descriptor._target, [{_property: 'layerEffects'}, layerRef(7), documentRef(42)]);
+                return {result: {layerEffects: {patternFill: {pattern: {name: 'Test', ID: 'ABCD'}}}}};
+            case 'placeEvent':
+                assert.deepEqual(descriptor.null, {_kind: 'local', _path: ''});
+                assert.equal(assetPath, 'Patterns/example.psd');
+                return {result: {}, state: activeDocument};
+            case 'close':
+                assert.equal(descriptor.saving._value, 'yes');
+                assert.equal(descriptor._target, undefined);
+                activeDocument = root;
+                return {result: {}, state: root};
+            case 'forceFailure':
+                throw new Error('Unsupported operation');
+            default:
+                throw new Error('Unsupported operation');
+            }
+        }
+        case 'readPixels':
+            assert.equal(open, true);
+            assert.equal(params.options.documentID, 42);
+            assert.equal(params.options.layerID, 7);
+            assert.equal(params.options.componentSize, 8);
+            return {width: 2, height: 2, components: 4, colorProfile: 'Display P3',
+                sourceBounds: {left: 0, top: 0, right: 2, bottom: 2}};
+        case 'beginPutPixels':
+            assert.equal(open, true);
+            assert.equal(params.options.documentID, 42);
+            assert.equal(params.options.layerID, 7);
+            assert.deepEqual(params.options.targetBounds, {left: 0, top: 0});
+            expectedWriteOffset = 0;
+            return true;
+        case 'finishPutPixels':
+            assert.equal(expectedWriteOffset, source.length);
+            return {state: activeDocument};
+        case 'finish':
+            assert.equal(open, true);
+            open = false;
+            commits++;
+            return true;
+        case 'abort':
+            assert.equal(open, true);
+            open = false;
+            aborts++;
+            return true;
+        default:
+            throw new Error('Unexpected request');
+        }
+    }
+
+    const location = new URL('plugincraft://panel/index.html');
+    const context = {
+        window: {fetch, webkit: {messageHandlers: {pluginCraft: {postMessage}}}},
+        location, URL, TextEncoder, TextDecoder, crypto: webcrypto, Uint8Array, atob, btoa,
+        navigator: {language: 'en'}, pluginCraftConfig: {
+            width: 2, height: 2, dpi: 96, documentName: 'Original document', layerName: 'Original',
+            pluginID: 'test', nativeActions: true, persistentApply: true,
+            assets: ['Patterns/example.psd'], panels: [{id: 'test'}]
+        }
+    };
+    vm.createContext(context);
+    for (const file of ['bootstrap.js', 'photoshop.js', 'uxp.js']) {
+        const path = require.resolve('../PanelRuntime/' + file);
+        vm.runInContext(fs.readFileSync(path, 'utf8'), context, {filename: path});
+    }
+    assert.equal(context.pluginCraftBindPackageFileTokens, undefined);
+    const {app, action, core, imaging, constants} = context.require('photoshop');
+    const storage = context.require('uxp').storage.localFileSystem;
+    const token = storage.createSessionToken(await storage.getEntryWithUrl('plugin:/Patterns/example.psd'));
+    const original = app.activeDocument;
+    const originalLayer = original.activeLayers[0];
+    const getByName = {
+        _obj: 'get', _target: [{_property: 'name'}, {_ref: 'layer', _name: 'Original'}]
+    };
+    assert.equal(app.activeDocument.mode, 'RGBColorMode');
+    assert.equal(originalLayer.boundsNoEffects._right, 2);
+    assert.deepEqual(copy(action.batchPlay([{_obj: 'get', _target: [active('document')]}], {
+        synchronousExecution: true
+    })[0].zoom), {_unit: 'percentUnit', _value: 100});
+    assert.equal(action.batchPlay([getByName], {synchronousExecution: true})[0].name, 'Original');
+
+    const makeSmart = {_obj: 'newPlacedLayer', _target: [layerRef(originalLayer.id), documentRef(original.id)]};
+    await core.executeAsModal(async ({hostControl}) => {
+        const suspension = await hostControl.suspendHistory({
+            historyStateInfo: {target: [documentRef(original._id)], name: 'Reticulate'}
+        });
+        const [sourceInfo, smart, scratch] = await action.batchPlay([
+            {_obj: 'get', _target: [active('layer')]}, makeSmart, {_obj: 'placedLayerEditContents'}
+        ]);
+        assert.equal(sourceInfo.layerID, originalLayer.id);
+        assert.equal(smart.layerID, originalLayer.id);
+        assert.notEqual(scratch.documentID, original.id);
+        assert.equal(app.activeDocument.id, scratch.documentID);
+        assert.equal(app.documents[0], original);
+        assert.equal(app.documents[0].activeLayers[0], originalLayer);
+        assert.equal(originalLayer.kind, constants.LayerKind.SMARTOBJECT);
+
+        const nested = app.activeDocument;
+        const derivedLayer = nested.activeLayers[0];
+        assert.notEqual(derivedLayer.id, originalLayer.id);
+        const [style] = await action.batchPlay([{_obj: 'get', _target: [
+            {_property: 'layerEffects'}, layerRef(derivedLayer.id), documentRef(nested.id)
+        ]}]);
+        assert.equal(style.layerEffects.patternFill.pattern.ID, 'ABCD');
+
+        const {imageData} = await imaging.getPixels({
+            documentID: nested.id, layerID: derivedLayer.id, applyAlpha: false, bitDepth: 8
+        });
+        assert.deepEqual(await imageData.getData(), source);
+        assert.equal(imageData.colorProfile, 'Display P3');
+        await imaging.putPixels({documentID: nested.id, layerID: derivedLayer.id, imageData, targetBounds: {left: 0, top: 0}});
+        await action.batchPlay([{_obj: 'placeEvent', null: {_kind: 'local', _path: token}}]);
+        await nested.close(constants.SaveOptions.SAVECHANGES);
+        assert.equal(app.documents.length, 1);
+        assert.throws(() => nested.width, /document has closed/);
+        await hostControl.resumeHistory(suspension);
+    });
+    assert.equal(app.activeDocument, original);
+    assert.equal(originalLayer.kind, constants.LayerKind.PIXEL);
+    assert.equal(commits, 1);
+    assert.equal(pixelReads.length, 1);
+    assert.deepEqual(Buffer.concat(pixelWrites), Buffer.from(source));
+
+    await assert.rejects(core.executeAsModal(async () => {
+        await action.batchPlay([makeSmart]);
+        const [failure] = await action.batchPlay([{_obj: 'forceFailure'}]);
+        assert.equal(failure._obj, 'error');
+    }), /Unsupported operation/);
+    assert.equal(commits, 1);
+    assert.equal(aborts, 1);
+
+    const stagedBeforeInvalidToken = requests.filter(row => row.assetPath).length;
+    const forgedTokens = [
+        '/Users/private/example.psd',
+        storage.createSessionToken(await storage.getPluginFolder()),
+        storage.createSessionToken(await storage.getDataFolder())
+    ];
+    for (const _path of forgedTokens) {
+        await assert.rejects(core.executeAsModal(async () => {
+            const [failure] = await action.batchPlay([{_obj: 'placeEvent', null: {_kind: 'local', _path}}]);
+            assert.equal(failure._obj, 'error');
+        }), /session token/);
+    }
+    assert.equal(aborts, 4);
+    assert.equal(commits, 1);
+    assert.equal(requests.filter(row => row.assetPath).length, stagedBeforeInvalidToken);
+    assert.equal(requests.some(row => row.descriptor?.null?._path === token), false);
+    console.log('Native Photoshop modal routing, stable IDs, scoped PSD tokens, pixel transfers, and rollback passed.');
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });

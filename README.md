@@ -111,7 +111,9 @@ Panel scripts can also use CommonJS `require` for JavaScript and JSON files bund
 
 The UXP storage bridge supports scoped entry URLs, session tokens, folder creation, bundled folder enumeration, and lazy binary reads of PSD and RAW templates. The macOS panel runtime provides `os.platform()` and `os.homedir()`. The home path resolves to the panel's own data directory, including `Library/Application Support`.
 
-Texturelabs Retratone 1.0.6 activated through its official Verify form inside PhotoCraft. Reopening the package after restarting PhotoCraft retained activation. The original Presets button opens a separate gallery under the main panel. Selecting a preset updates its controls. Apply currently stops at Photoshop Smart Object conversion and reports the missing action while rolling back the operation. PhotoCraft can open the bundled PSD templates as editable documents.
+Texturelabs Retratone 1.0.6 activated through its official Verify form inside PhotoCraft. Reopening the package after restarting PhotoCraft retained activation. The original Presets button opens a separate gallery under the main panel. Print Dots and Poster Shop applied to a 640 × 420 test image using the original CCX. PhotoCraft adds a rendered pixel layer and keeps the source underneath it.
+
+The patched editor runs supported Photoshop Smart Object, layer style, and imaging actions in a disposable native engine session. Its RGB8 workspace supports up to 16,777,216 pixels. The guarded Apply handoff runs after the workspace completes successfully. Retratone's editable reconfiguration controls and Photoshop pixel parity remain unverified.
 
 Open a panel with a local PNG to test outside PhotoCraft. Exit status 3 means the panel was closed without applying.
 
@@ -132,7 +134,7 @@ The same report is available as JSON for development and testing.
 ./.build/PluginCraft.app/Contents/MacOS/PluginCraft --inspect-ccx /path/to/plugin.ccx
 ```
 
-Run `./Tests/CCXSmoke.sh` to test valid and malformed packages. Pass a local `.ccx` path as an optional argument to inspect it in the same run. Run `./Tests/UXPSmoke.sh` to verify direct command execution and `./Tests/PanelSmoke.sh` to verify packaged HTML and exact RGBA output in WebKit. The tests require Python 3 and Swift 6. The panel test opens a window in the macOS desktop session.
+Run `./Tests/CCXSmoke.sh` to test valid and malformed packages. Pass a local `.ccx` path as an optional argument to inspect it in the same run. Run `./Tests/UXPSmoke.sh` to verify direct command execution and `./Tests/PanelSmoke.sh` to verify packaged HTML and exact RGBA output in WebKit. Run `node Tests/PanelNativeActions.cjs` to check Smart Object routing, scoped tokens, pixel exchange, and rollback. The shell tests require Python 3 and Swift 6. The panel test opens a window in the macOS desktop session.
 
 Run `./Tests/PhotoCraftBridgeSmoke.sh "$HOME/Applications/PhotoCraft with PluginCraft.app/Contents/MacOS/PhotoCraft"` to verify repeated Apply in one session, including after reselecting the source or changing another layer's visibility. The test uses an isolated PhotoCraft session and also verifies that source pixel edits and reopening the same file reject stale output.
 
