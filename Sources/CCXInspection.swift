@@ -1,0 +1,53 @@
+import Foundation
+
+struct CCXInspection: Encodable {
+    enum Route: String, Encodable {
+        case filterArchiveCompanion
+        case requiresPhotoshopUXP
+        case requiresNativeUXP
+        case differentAdobeHost
+
+        var explanation: String {
+            switch self {
+            case .filterArchiveCompanion:
+                "PluginCraft can run Filter Archive through its signed macOS adapter. Choose the matching Filter Archive for Affinity ZIP from your purchase."
+            case .requiresPhotoshopUXP:
+                "This package needs Photoshop’s UXP runtime. PluginCraft can inspect its manifest."
+            case .requiresNativeUXP:
+                "This package includes or declares native add-ons. It requires a host that supports UXP hybrid plugins."
+            case .differentAdobeHost:
+                "This package targets an Adobe host other than Photoshop."
+            }
+        }
+    }
+
+    let package: CCXPackage
+    let route: Route
+
+    init(file: URL) throws {
+        let package = try CCXPackage.inspect(file)
+        self.package = package
+        if !package.targetsPhotoshop {
+            route = .differentAdobeHost
+        } else if package.isHybrid {
+            route = .requiresNativeUXP
+        } else if package.id == "com.filtered.photoshop", package.version == FilterArchiveAdapter.version {
+            route = .filterArchiveCompanion
+        } else {
+            route = .requiresPhotoshopUXP
+        }
+    }
+
+    var summary: String {
+        let hosts = package.hosts.prefix(4).map { host in
+            let versions = host.maxVersion.map { "\(host.minVersion)–\($0)" } ?? "\(host.minVersion)+"
+            return "\(host.app) \(versions)"
+        }.joined(separator: ", ")
+        let kinds = Set(package.entrypoints.map(\.type)).sorted().prefix(6).joined(separator: ", ")
+        let permissions = package.requiredPermissions.keys.sorted().prefix(6).joined(separator: ", ")
+        return [route.explanation,
+                "Version \(package.version) · Manifest v\(package.manifestVersion)\nHost: \(hosts)",
+                "Entry points: \(kinds.isEmpty ? "None" : kinds)\nPermissions: \(permissions.isEmpty ? "None declared" : permissions)"]
+            .joined(separator: "\n\n")
+    }
+}
