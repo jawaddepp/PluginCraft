@@ -103,6 +103,8 @@ Choose **Run Filter Archive…** or **PhotoCraft → Services → PluginCraft: F
 
 The HTML host supports CCX packages with multiple non-native panels, a 24-megapixel RGBA8 canvas, virtual Photoshop layers and preview writes, and plugin-private settings scoped to the package contents. Use the panel selector in the header to switch between the package’s panels. SesoHQ sign-in uses the manifest-declared vendor HTTPS service through the host. Filter Archive’s Rim Light direction controls and repeated layer output were verified in the embedded panel. For an opaque source image, the host uses Apple Vision on macOS 14 or newer for Rim Light’s subject mask. Compatibility with other licensed effects and nested vendor webviews is unverified.
 
+When a panel declares a UXP flyout menu, its header shows a **Panel menu** button. The menu uses the plug-in’s labels, submenus, check marks, and enabled states. Choosing an item calls the plug-in’s handler for the active panel.
+
 Texturelabs Retratone 1.0.6 opens to its license form in the embedded panel. The host supports its text, checkbox, and slider controls and the package’s declared activation hosts. License activation, Apply, and editable results remain unverified.
 
 Open a panel with a local PNG to test outside PhotoCraft. Exit status 3 means the panel was closed without applying.

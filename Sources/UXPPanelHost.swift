@@ -85,9 +85,13 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private var desiredVisibility: Bool
     private var selectedPanelID: String
     private var panelPicker: NSPopUpButton?
+    private let panelMenuButton = NSButton()
+    private var standaloneHeaderHeight: NSLayoutConstraint?
+    private var panelMenuOpening = false
     private var deliveredVisibility: Bool?
     private var deliveredPanelID: String?
     private var visibilityInFlight = false
+    private var menuAvailabilityDuringShow: Bool?
     private var networkTasks: [UUID: Task<Void, Never>] = [:]
     private var subjectMaskWork: Task<Data, Error>?
     private var subjectMaskWaiters = 0
@@ -173,6 +177,14 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         location.host = "panel"
         location.path = "/" + panel.main
         guard let url = location.url else { throw PanelError("The CCX has an invalid panel URL.") }
+        panelMenuButton.image = NSImage(systemSymbolName: "line.3.horizontal", accessibilityDescription: nil)
+        panelMenuButton.bezelStyle = .recessed
+        panelMenuButton.controlSize = .small
+        panelMenuButton.setAccessibilityLabel("Panel menu")
+        panelMenuButton.toolTip = "Panel menu"
+        panelMenuButton.target = self
+        panelMenuButton.action = #selector(openPanelMenu(_:))
+        panelMenuButton.isHidden = true
         if panel.entrypoints.count > 1 {
             let picker = NSPopUpButton(frame: .zero, pullsDown: false)
             picker.controlSize = .small
@@ -200,23 +212,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                                   styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
             window.title = "\(panel.name) — PluginCraft"
             window.minSize = NSSize(width: 360, height: 440)
-            if let panelPicker, let content = window.contentView {
-                for view in [panelPicker, webView] {
-                    view.translatesAutoresizingMaskIntoConstraints = false
-                    content.addSubview(view)
-                }
-                NSLayoutConstraint.activate([
-                    panelPicker.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 8),
-                    panelPicker.topAnchor.constraint(equalTo: content.topAnchor, constant: 6),
-                    panelPicker.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -8),
-                    webView.topAnchor.constraint(equalTo: panelPicker.bottomAnchor, constant: 6),
-                    webView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-                    webView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-                    webView.bottomAnchor.constraint(equalTo: content.bottomAnchor)
-                ])
-            } else {
-                window.contentView = webView
-            }
+            guard let content = window.contentView else { throw PanelError("The UXP panel window has no content view.") }
+            installStandalonePanel(webView, in: content)
             window.delegate = self
             window.isReleasedWhenClosed = false
             self.window = window
@@ -227,8 +224,33 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         }
     }
 
+    private func installStandalonePanel(_ webView: WKWebView, in content: NSView) {
+        let header = NSStackView(views: [panelPicker ?? NSView(), panelMenuButton])
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.spacing = 6
+        header.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 8)
+        let headerHeight = header.heightAnchor.constraint(equalToConstant: panelPicker == nil ? 0 : 34)
+        standaloneHeaderHeight = headerHeight
+        for view in [header, webView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(view)
+        }
+        NSLayoutConstraint.activate([
+            headerHeight,
+            header.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            header.topAnchor.constraint(equalTo: content.topAnchor),
+            webView.topAnchor.constraint(equalTo: header.bottomAnchor),
+            webView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            webView.bottomAnchor.constraint(equalTo: content.bottomAnchor)
+        ])
+    }
+
     private func embed(_ webView: WKWebView, url: URL, in content: NSView, editor: NSWindow) throws {
-        let dock = try EditorPanelDock(webView: webView, title: panel.name, panelPicker: panelPicker, regionDescription: regionDescription,
+        let dock = try EditorPanelDock(webView: webView, title: panel.name, panelPicker: panelPicker, panelMenuButton: panelMenuButton,
+                                       regionDescription: regionDescription,
                                        onFirstLayout: { [weak editor, weak webView] in
             NSApp.activate(ignoringOtherApps: true)
             editor?.makeKeyAndOrderFront(nil)
@@ -253,6 +275,73 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         selectedPanelID = id
         if let panelPicker { panelPicker.selectItem(at: panelPicker.indexOfItem(withRepresentedObject: id)) }
         syncPanelVisibility()
+    }
+
+    private var menuPanelID: String? {
+        guard !finished, !visibilityInFlight, desiredVisibility, deliveredVisibility == true,
+              deliveredPanelID == selectedPanelID, loadedNavigation != nil else { return nil }
+        return selectedPanelID
+    }
+
+    private func setPanelMenuAvailable(_ available: Bool) {
+        if let embeddedView {
+            embeddedView.setPanelMenuAvailable(available)
+        } else {
+            panelMenuButton.isHidden = !available
+            standaloneHeaderHeight?.constant = panelPicker != nil || available ? 34 : 0
+        }
+    }
+
+    @objc private func openPanelMenu(_ sender: NSButton) {
+        guard !panelMenuOpening, let id = menuPanelID, let navigation = loadedNavigation, let webView else { return }
+        panelMenuOpening = true
+        webView.callAsyncJavaScript("return globalThis.pluginCraftPanelMenu(id)", arguments: ["id": id], in: nil, in: .page) { [weak self, weak sender] result in
+            guard let self else { return }
+            defer { self.panelMenuOpening = false }
+            guard let sender, sender.window != nil, self.menuPanelID == id, self.loadedNavigation === navigation,
+                  case .success(let encoded) = result else { return }
+            let items = PanelMenuItem.decode(encoded)
+            guard !items.isEmpty else {
+                self.setPanelMenuAvailable(false)
+                return
+            }
+            let menu = self.makePanelMenu(items, panelID: id, navigation: navigation)
+            let location = NSPoint(x: sender.bounds.maxX - menu.size.width, y: sender.bounds.minY - 2)
+            menu.popUp(positioning: nil, at: location, in: sender)
+        }
+    }
+
+    private func makePanelMenu(_ items: [PanelMenuItem], panelID: String, navigation: WKNavigation) -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for item in items {
+            if item.id == "-" {
+                menu.addItem(.separator())
+                continue
+            }
+            let action = item.children.isEmpty ? #selector(invokePanelMenu(_:)) : nil
+            let entry = NSMenuItem(title: item.title, action: action, keyEquivalent: "")
+            entry.target = self
+            entry.isEnabled = item.enabled
+            entry.state = item.checked ? .on : .off
+            entry.representedObject = PanelMenuSelection(panelID: panelID, itemID: item.id, navigation: navigation)
+            if !item.children.isEmpty { entry.submenu = makePanelMenu(item.children, panelID: panelID, navigation: navigation) }
+            menu.addItem(entry)
+        }
+        return menu
+    }
+
+    @objc private func invokePanelMenu(_ sender: NSMenuItem) {
+        guard let selection = sender.representedObject as? PanelMenuSelection, menuPanelID == selection.panelID,
+              loadedNavigation === selection.navigation, let webView else { return }
+        let arguments = ["panelID": selection.panelID, "itemID": selection.itemID]
+        webView.callAsyncJavaScript("return await globalThis.pluginCraftInvokePanelMenu(panelID, itemID)",
+                                    arguments: arguments, in: nil, in: .page) { [weak self] result in
+            guard let self, self.menuPanelID == selection.panelID, self.loadedNavigation === selection.navigation,
+                  case .failure(let error) = result, let window = self.panelMenuButton.window,
+                  window.attachedSheet == nil else { return }
+            NSAlert(error: error).beginSheetModal(for: window)
+        }
     }
 
     @objc private func editorWillClose() { end(.success(nil)) }
@@ -310,6 +399,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         loadedNavigation = nil
         deliveredVisibility = nil
         visibilityInFlight = false
+        setPanelMenuAvailable(false)
         cancelNetworkTasks()
     }
 
@@ -322,16 +412,24 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         guard !finished, !visibilityInFlight, (deliveredVisibility != desiredVisibility || deliveredPanelID != selectedPanelID),
               let navigation = loadedNavigation, let webView else { return }
         visibilityInFlight = true
+        menuAvailabilityDuringShow = nil
+        setPanelMenuAvailable(false)
         let visible = desiredVisibility
         let id = selectedPanelID
-        let script = "return await (visible ? globalThis.pluginCraftShowPanel(id) : globalThis.pluginCraftHidePanel())"
+        let script = """
+            if (!visible) { await globalThis.pluginCraftHidePanel(); return '[]'; }
+            await globalThis.pluginCraftShowPanel(id);
+            return globalThis.pluginCraftPanelMenu(id);
+            """
         webView.callAsyncJavaScript(script, arguments: ["visible": visible, "id": id], in: nil, in: .page) { [weak self] result in
             guard let self, !self.finished, self.loadedNavigation === navigation else { return }
             self.visibilityInFlight = false
             switch result {
-            case .success:
+            case .success(let encoded):
                 self.deliveredPanelID = id
                 self.deliveredVisibility = visible
+                let hasMenu = self.menuAvailabilityDuringShow ?? !PanelMenuItem.decode(encoded).isEmpty
+                self.setPanelMenuAvailable(self.menuPanelID == id && hasMenu)
                 self.syncPanelVisibility()
             case .failure(let error):
                 self.end(.failure(error))
@@ -427,6 +525,11 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
 
     private func handle(_ operation: String, parameters p: [String: Any]) throws -> Any {
         switch operation {
+        case "panelMenuChanged":
+            guard let id = p["panelID"] as? String, id == selectedPanelID, let available = p["hasMenu"] as? Bool else { return false }
+            if visibilityInFlight { menuAvailabilityDuringShow = available }
+            else if menuPanelID == id { setPanelMenuAvailable(available) }
+            return true
         case "showPanel":
             guard case .object(let ipc) = panel.permissions["ipc"], case .boolean(true) = ipc["enablePluginCommunication"],
                   let id = p["id"] as? String, panel.entrypoints.contains(where: { $0.id == id }) else {
@@ -670,6 +773,37 @@ private enum ForegroundSubjectMask {
         guard bits & 0x8000 == 0, exponent != 0x1f else { return 0 }
         let fraction = bits & 0x03ff
         return exponent == 0 ? scalbnf(Float(fraction), -24) : scalbnf(Float(fraction | 0x0400), exponent - 25)
+    }
+}
+
+private struct PanelMenuSelection {
+    let panelID: String
+    let itemID: String
+    let navigation: WKNavigation
+}
+
+private struct PanelMenuItem: Decodable {
+    let id: String
+    let title: String
+    let enabled: Bool
+    let checked: Bool
+    let children: [PanelMenuItem]
+
+    static func decode(_ value: Any) -> [Self] {
+        guard let json = value as? String, json.utf8.count <= 300 * 1_024,
+              let menu = try? JSONDecoder().decode([Self].self, from: Data(json.utf8)) else { return [] }
+        var remaining = 128
+        return valid(menu, depth: 0, remaining: &remaining) && menu.contains(where: { $0.id != "-" }) ? menu : []
+    }
+
+    private static func valid(_ items: [Self], depth: Int, remaining: inout Int) -> Bool {
+        guard items.count <= remaining, depth < 4 || items.isEmpty else { return false }
+        remaining -= items.count
+        for item in items {
+            guard !item.id.isEmpty, !item.title.isEmpty, item.id.utf8.count <= 512, item.title.utf8.count <= 512,
+                  valid(item.children, depth: depth + 1, remaining: &remaining) else { return false }
+        }
+        return true
     }
 }
 

@@ -105,6 +105,9 @@ const {app, core, imaging} = require('photoshop');
 const history = [];
 const original = app.activeDocument.activeLayers[0];
 const [me] = pluginManager.plugins;
+const showPanel = globalThis.pluginCraftShowPanel;
+const menu = id => JSON.parse(globalThis.pluginCraftPanelMenu(id));
+const invoke = (panelID, itemID) => globalThis.pluginCraftInvokePanelMenu(panelID, itemID);
 let primaryRoot, presetsRoot;
 function check(condition, message) {
     if (!condition) throw new Error(message);
@@ -114,6 +117,41 @@ function record(id, hook, info, root) {
     check(root.isConnected, 'Detached panel root.');
     history.push(id + '.' + hook);
 }
+globalThis.pluginCraftShowPanel = async id => {
+    const shown = await showPanel(id);
+    if (id === 'presets') {
+        const items = menu(id);
+        check(items.length === 1 && items[0].id === 'browse' && items[0].title === 'browse', 'Incorrect presets flyout.');
+        check(menu('primary').length === 0 && !await invoke('primary', 'apply'), 'A stale panel menu stayed active.');
+        return shown;
+    }
+    const items = menu('primary');
+    check(items.map(item => item.id).join('|') === 'Primary action|-|options|-|blocked', 'Incorrect flyout order or separators.');
+    check(items[0].title === items[0].id && items[0].enabled && !items[0].checked, 'Incorrect default menu state.');
+    check(items[1].title === '-' && items[3].title === '-', 'The host did not recognize both separator forms.');
+    const [apply, locked] = items[2].children;
+    check(apply.id === 'apply' && apply.checked && apply.enabled && !locked.enabled, 'Incorrect submenu state.');
+    check(!await invoke(id, 'locked') && !await invoke(id, 'blockedChild') && !await invoke(id, 'options') &&
+          !await invoke(id, 'unknown'), 'A disabled, unknown, or non-leaf item was invoked.');
+    if (presetsRoot) {
+        const panelMenu = entrypoints.getPanel(id).menuItems;
+        check(panelMenu.size === items.length && panelMenu.getItemAt(2).id === 'options', 'Incorrect menu item collection.');
+        panelMenu.insertAt(panelMenu.size, {id: 'temporary', label: 'Temporary'});
+        check(menu(id).at(-1).id === 'temporary', 'The host did not add the inserted menu item.');
+        panelMenu.getItem('temporary').remove();
+        check(menu(id).length === items.length, 'A removed item is still visible.');
+        const command = panelMenu.getItem('options').submenu.getItem('apply');
+        command.enabled = false;
+        check(!await invoke(id, 'apply'), 'The host ignored a disabled menu item update.');
+        command.label = 'Apply updated preset';
+        command.checked = false;
+        command.enabled = true;
+        const updated = menu(id)[2].children[0];
+        check(updated.title === command.label && updated.enabled && !updated.checked, 'Menu item changes were not reflected.');
+        check(await invoke(id, 'apply'), 'The enabled menu item was not invoked.');
+    }
+    return shown;
+};
 entrypoints.setup({
     plugin: {create() {
         check(this.id === me.id && me.id === 'org.plugincraft.panel-test', 'Incorrect plugin ID.');
@@ -121,6 +159,15 @@ entrypoints.setup({
     }},
     panels: {
         primary: {
+            menuItems: [
+                'Primary action', '-',
+                {id: 'options', label: 'Options', submenu: [
+                    {id: 'apply', label: 'Apply preset', checked: true},
+                    {id: 'locked', label: 'Locked preset', enabled: false}
+                ]},
+                {label: '-'},
+                {id: 'blocked', label: 'Unavailable', enabled: false, submenu: [{id: 'blockedChild'}]}
+            ],
             create(root) {
                 record('primary', 'create', this, root);
                 check(root === (document.querySelector('[data-primary]') ?? document.body), 'Incorrect primary root.');
@@ -140,6 +187,9 @@ entrypoints.setup({
                 check(presetsRoot.textContent === 'Preset 213', 'Preset state was lost.');
                 check(history.join('|') === 'plugin.create|primary.create|primary.show|primary.hide|' +
                       'presets.create|presets.show|presets.hide|primary.show', 'Incorrect lifecycle: ' + history);
+            },
+            async invokeMenu(id) {
+                check(id === 'apply' && this === entrypoints.getPanel('primary'), 'Incorrect menu action or callback context.');
                 check(app.activeDocument.activeLayers[0] === original, 'Layer session changed.');
                 await core.executeAsModal(async () => {
                     const imageData = await imaging.createImageDataFromBuffer(new Uint8Array([213, 100, 89, 128]),
@@ -150,6 +200,8 @@ entrypoints.setup({
             hide(root) { record('primary', 'hide', this, root); }
         },
         presets: {
+            menuItems: [{id: 'browse'}],
+            invokeMenu() { throw new Error('Incorrect presets menu dispatch.'); },
             create(root) {
                 record('presets', 'create', this, root);
                 check(root.localName === 'uxp-panel' && root !== primaryRoot, 'Incorrect presets root.');
@@ -244,7 +296,7 @@ guard pixels.width == Int(CommandLine.arguments[2]), pixels.height == Int(Comman
         assert result.returncode == 0 and output.is_file(), result.stderr
         subprocess.run([check, output, '1', '1'], check=True)
         output.unlink()
-        print(f'The two-panel CCX switched both ways with {kind} panel roots and applied exact RGBA.')
+        print(f'The two-panel CCX switched both ways with {kind} roots and applied exact RGBA from its flyout menu.')
 
 
     write_input(source, 6001, 4000)

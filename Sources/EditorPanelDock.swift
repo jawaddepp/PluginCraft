@@ -12,6 +12,7 @@ final class EditorPanelDock: NSVisualEffectView {
     private let onClose: () -> Void
     private let onVisibilityChange: (Bool) -> Void
     private let panelPicker: NSPopUpButton?
+    private let panelMenuButton: NSButton
     private let heading: NSTextField
     private let widthButton = NSButton()
     private let toggle = NSButton()
@@ -26,12 +27,14 @@ final class EditorPanelDock: NSVisualEffectView {
     private var panelLimit: CGFloat = 1200
     private var onFirstLayout: (() -> Void)?
     private var panelVisible = false
+    private var panelMenuAvailable = false
 
     private var expandedWidth: CGFloat { usesWideLayout ? wideWidth : compactWidth }
     private var wideLayoutFits: Bool { panelLimit >= Self.minimumWideWidth }
     private var widthButtonLabel: String { usesWideLayout ? "Use compact panel layout" : "Use wide panel layout" }
 
-    init(webView: WKWebView, title: String, panelPicker: NSPopUpButton?, regionDescription: String? = nil, onFirstLayout: @escaping () -> Void,
+    init(webView: WKWebView, title: String, panelPicker: NSPopUpButton?, panelMenuButton: NSButton,
+         regionDescription: String? = nil, onFirstLayout: @escaping () -> Void,
          onVisibilityChange: @escaping (Bool) -> Void, onClose: @escaping () -> Void) throws {
         let env = ProcessInfo.processInfo.environment
         guard let width = env["PLUGINCRAFT_HOST_DOCK_FILE"], let rect = env["PLUGINCRAFT_HOST_DOCK_RECT_FILE"] else {
@@ -41,6 +44,7 @@ final class EditorPanelDock: NSVisualEffectView {
         allocatedRect = URL(fileURLWithPath: rect)
         self.webView = webView
         self.panelPicker = panelPicker
+        self.panelMenuButton = panelMenuButton
         self.onClose = onClose
         self.onFirstLayout = onFirstLayout
         self.onVisibilityChange = onVisibilityChange
@@ -82,7 +86,7 @@ final class EditorPanelDock: NSVisualEffectView {
             self.resize(to: self.bounds.width + delta)
         }
         webView.translatesAutoresizingMaskIntoConstraints = false
-        for view in [webView, heading, widthButton, toggle, close, divider] { addSubview(view) }
+        for view in [webView, heading, panelMenuButton, widthButton, toggle, close, divider] { addSubview(view) }
         if let panelPicker { addSubview(panelPicker) }
         NSLayoutConstraint.activate([
             webView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
@@ -120,15 +124,19 @@ final class EditorPanelDock: NSVisualEffectView {
         let barHeight: CGFloat = 34
         let y = max(0, bounds.height - barHeight)
         let rail = collapsed || bounds.width < Self.minimumPanelWidth
+        let showPanelMenu = panelMenuAvailable && !rail
+        let menuSpace: CGFloat = showPanelMenu ? 29 : 0
         toggle.frame = NSRect(x: rail ? max(0, (bounds.width - 26) / 2) : bounds.width - 60,
                               y: y + 4, width: min(26, bounds.width), height: 26)
         close.frame = NSRect(x: rail ? max(0, (bounds.width - 26) / 2) : bounds.width - 31,
                              y: rail ? max(0, y - 24) : y + 4, width: min(26, bounds.width), height: 26)
         widthButton.frame = NSRect(x: bounds.width - 89, y: y + 4, width: 26, height: 26)
-        heading.frame = NSRect(x: 12, y: y + 10, width: max(0, bounds.width - 108), height: 16)
+        panelMenuButton.frame = NSRect(x: bounds.width - 118, y: y + 4, width: 26, height: 26)
+        panelMenuButton.isHidden = !showPanelMenu
+        heading.frame = NSRect(x: 12, y: y + 10, width: max(0, bounds.width - 108 - menuSpace), height: 16)
         divider.frame = NSRect(x: 0, y: 0, width: 6, height: bounds.height)
         heading.isHidden = rail || panelPicker != nil
-        panelPicker?.frame = NSRect(x: 9, y: y + 5, width: max(0, bounds.width - 105), height: 24)
+        panelPicker?.frame = NSRect(x: 9, y: y + 5, width: max(0, bounds.width - 105 - menuSpace), height: 24)
         panelPicker?.isHidden = rail
         widthButton.isHidden = rail
         widthButton.isEnabled = wideLayoutFits || usesWideLayout
@@ -186,6 +194,12 @@ final class EditorPanelDock: NSVisualEffectView {
     private func request(width: CGFloat) throws {
         try Data("\(Int(width.rounded()))\n".utf8).write(to: requestedWidth, options: .atomic)
         superview?.needsDisplay = true
+    }
+
+    func setPanelMenuAvailable(_ available: Bool) {
+        guard panelMenuAvailable != available else { return }
+        panelMenuAvailable = available
+        needsLayout = true
     }
 
     private func resize(to candidate: CGFloat) {

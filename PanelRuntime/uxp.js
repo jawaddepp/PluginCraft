@@ -128,8 +128,149 @@
         }
     });
 
+    const menuItemLimit = 128;
+    const menuDepthLimit = 4;
+    const menuTextLimit = 512;
+    const menuTextEncoder = new TextEncoder();
+    const panelMenus = new Map(job.panels.map(({id}) => [id, []]));
+    const menuCollections = new WeakMap();
+    const pendingMenuUpdates = new Set();
+
+    function isMenuText(value) {
+        return typeof value === 'string' && value.length > 0 && value.length <= menuTextLimit &&
+            !/[\x00-\x1f\x7f\uD800-\uDFFF]/u.test(value) && menuTextEncoder.encode(value).length <= menuTextLimit;
+    }
+
+    function readMenuItem(value, depth, budget) {
+        const id = typeof value === 'string' ? value : value?.id;
+        const title = typeof value === 'string' ? value : value?.label ?? id;
+        if (id === '-' || title === '-') {
+            return {id: '-', title: '-', enabled: false, checked: false, children: []};
+        }
+        if (!isMenuText(id) || !isMenuText(title) || budget.ids.has(id)) return null;
+        budget.ids.add(id);
+        return {
+            id, title, enabled: value?.enabled !== false, checked: value?.checked === true,
+            children: readMenu(value?.submenu, depth + 1, budget)
+        };
+    }
+
+    function readMenu(values, depth, budget) {
+        const items = [];
+        if (!Array.isArray(values) || depth >= menuDepthLimit) return items;
+        for (let index = 0; index < values.length && budget.remaining > 0; index++) {
+            budget.remaining--;
+            const item = readMenuItem(values[index], depth, budget);
+            if (item) items.push(item);
+        }
+        return items;
+    }
+
+    function insertBudget(items, replaced, budget) {
+        for (const item of items) {
+            if (item === replaced) continue;
+            budget.remaining--;
+            if (item.id !== '-') budget.ids.add(item.id);
+            insertBudget(item.children, replaced, budget);
+        }
+    }
+
+    function visibleMenu(panelID) {
+        return panelID === shownID ? panelMenus.get(panelID) ?? [] : [];
+    }
+
+    function menuChanged(panelID) {
+        if (panelID !== shownID || pendingMenuUpdates.has(panelID)) return;
+        pendingMenuUpdates.add(panelID);
+        queueMicrotask(() => {
+            pendingMenuUpdates.delete(panelID);
+            if (panelID !== shownID) return;
+            const hasMenu = visibleMenu(panelID).some(item => item.id !== '-');
+            void request('panelMenuChanged', {panelID, hasMenu}).catch(() => {});
+        });
+    }
+
+    function menuCollection(panelID, items, depth = 0) {
+        const existing = menuCollections.get(items);
+        if (existing) return existing;
+        const itemHandles = new WeakMap();
+
+        function itemHandle(item) {
+            if (!item) return undefined;
+            const existing = itemHandles.get(item);
+            if (existing) return existing;
+            function update(key, value) {
+                if (item.id === '-' || item[key] === value) return;
+                item[key] = value;
+                menuChanged(panelID);
+            }
+            const handle = Object.freeze({
+                id: item.id,
+                get label() { return item.title; },
+                set label(value) {
+                    if (!isMenuText(value) || value === '-') throw new TypeError('Invalid panel menu label.');
+                    update('title', value);
+                },
+                get enabled() { return item.enabled; },
+                set enabled(value) { update('enabled', Boolean(value)); },
+                get checked() { return item.checked; },
+                set checked(value) { update('checked', Boolean(value)); },
+                get submenu() { return menuCollection(panelID, item.children, depth + 1); },
+                get parent() { return collection; },
+                remove() {
+                    const index = items.indexOf(item);
+                    if (index >= 0) collection.removeAt(index);
+                }
+            });
+            itemHandles.set(item, handle);
+            return handle;
+        }
+
+        const collection = Object.freeze({
+            get size() { return items.length; },
+            getItem(id) {
+                for (const item of items) {
+                    if (item.id === id) return itemHandle(item);
+                    if (item.children.length === 0) continue;
+                    const child = itemHandle(item).submenu.getItem(id);
+                    if (child) return child;
+                }
+                return undefined;
+            },
+            getItemAt(index) { return Number.isInteger(index) ? itemHandle(items[index]) : undefined; },
+            insertAt(index, value) {
+                if (!Number.isInteger(index) || index < 0 || index > items.length) {
+                    throw new RangeError('Invalid panel menu index.');
+                }
+                const budget = {remaining: menuItemLimit - 1, ids: new Set()};
+                insertBudget(panelMenus.get(panelID), items[index], budget);
+                if (depth >= menuDepthLimit || budget.remaining < 0) throw new RangeError('Panel menu is too large.');
+                const item = readMenuItem(value, depth, budget);
+                if (!item) throw new TypeError('Invalid or duplicate panel menu item.');
+                items[index] = item;
+                menuChanged(panelID);
+            },
+            removeAt(index) {
+                if (!Number.isInteger(index) || index < 0 || index >= items.length) {
+                    throw new RangeError('Invalid panel menu index.');
+                }
+                items.splice(index, 1);
+                menuChanged(panelID);
+            }
+        });
+        menuCollections.set(items, collection);
+        return collection;
+    }
+
+    function canInvokeMenuItem(items, itemID) {
+        return items.some(item => item.enabled && (item.children.length > 0 ?
+            canInvokeMenuItem(item.children, itemID) : item.id === itemID));
+    }
+
     const firstID = job.panels[0].id;
-    const infos = new Map(job.panels.map(({id, label}) => [id, Object.freeze({id, label, title: label})]));
+    const infos = new Map(job.panels.map(({id, label}) => [id, Object.freeze({
+        id, label, title: label, menuItems: menuCollection(id, panelMenus.get(id))
+    })]));
     const plugin = Object.freeze({
         id: job.pluginID, name: job.pluginName, version: job.pluginVersion, enabled: true,
         manifest: Object.freeze({ panels: job.panels.map(({id, label}) => ({panelId: id, label})) }),
@@ -236,11 +377,24 @@
         if (pluginCreated) await registration?.plugin?.destroy?.call(plugin);
     });
 
-    globalThis.pluginCraftInvokePanelMenu = (item) =>
-        handlers(shownID)?.invokeMenu?.call(infos.get(shownID), item);
+    globalThis.pluginCraftPanelMenu = (panelID) => JSON.stringify(visibleMenu(panelID));
+    globalThis.pluginCraftInvokePanelMenu = async (panelID, itemID) => {
+        await lifecycle;
+        const invokeMenu = handlers(panelID)?.invokeMenu;
+        if (typeof invokeMenu !== 'function' || !canInvokeMenuItem(visibleMenu(panelID), itemID)) return false;
+        await invokeMenu.call(infos.get(panelID), itemID);
+        return true;
+    };
 
     const entrypoints = Object.freeze({
-        setup(value) { registration = value; },
+        setup(value) {
+            registration = value;
+            for (const [id, items] of panelMenus) {
+                const menu = readMenu(handlers(id)?.menuItems, 0, {remaining: menuItemLimit, ids: new Set()});
+                items.splice(0, items.length, ...menu);
+            }
+            if (shownID !== null) menuChanged(shownID);
+        },
         getPanel(id) { return infos.get(id) ?? null; }
     });
 
