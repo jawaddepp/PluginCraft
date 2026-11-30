@@ -29,10 +29,45 @@ struct CCXPackage: Encodable {
     let isHybrid: Bool
 
     static func inspect(_ archive: URL) throws -> CCXPackage {
-        guard archive.isFileURL, archive.pathExtension.lowercased() == "ccx" else {
-            throw CCXError("Choose an Adobe UXP package with a .ccx extension.")
-        }
+        try inspect(CCXFile(archive))
+    }
+
+    static func loadCommand(_ archive: URL, id: String?) throws -> (package: CCXPackage, command: Entrypoint, script: String) {
         let file = try CCXFile(archive)
+        let package = try inspect(file)
+        guard package.targetsPhotoshop else {
+            throw CCXError("Choose a CCX that targets Adobe Photoshop.")
+        }
+        guard !package.isHybrid else {
+            throw CCXError("This CCX requires native UXP add-ons.")
+        }
+        let commands = package.entrypoints.filter { $0.type == "command" }
+        guard !commands.isEmpty else {
+            throw CCXError("This CCX has no UXP command entrypoint. UXP panels require a panel host.")
+        }
+        let command: Entrypoint
+        if let id {
+            guard let matching = commands.first(where: { $0.id == id }) else {
+                throw CCXError("The requested entrypoint is not a command in this CCX.")
+            }
+            command = matching
+        } else {
+            guard commands.count == 1, let onlyCommand = commands.first else {
+                throw CCXError("Choose a command ID for this CCX. It contains more than one command.")
+            }
+            command = onlyCommand
+        }
+        guard package.main.lowercased().hasSuffix(".js") else {
+            throw CCXError("PluginCraft runs UXP commands with a JavaScript (.js) main file.")
+        }
+        let data = try file.contents(package.main, label: "main script")
+        guard let script = String(data: data, encoding: .utf8) else {
+            throw CCXError("The CCX main script must use UTF-8 encoding.")
+        }
+        return (package, command, script)
+    }
+
+    private static func inspect(_ file: CCXFile) throws -> CCXPackage {
         let manifest: Manifest
         do {
             manifest = try JSONDecoder().decode(Manifest.self, from: file.manifest())
@@ -190,7 +225,7 @@ private struct Manifest: Decodable {
     }
 }
 
-/// Reads ZIP directory metadata and inflates only the bounded, root-level manifest.
+/// Reads ZIP directory metadata and inflates only explicitly requested, bounded members.
 private struct CCXFile {
     struct Member {
         let isDirectory: Bool
@@ -207,6 +242,9 @@ private struct CCXFile {
     let members: [String: Member]
 
     init(_ archive: URL) throws {
+        guard archive.isFileURL, archive.pathExtension.lowercased() == "ccx" else {
+            throw CCXError("Choose an Adobe UXP package with a .ccx extension.")
+        }
         // Open nonblocking and validate the opened descriptor so a FIFO cannot stall inspection.
         let fd = Darwin.open(archive.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { throw CCXError("The CCX could not be opened.") }
@@ -289,13 +327,19 @@ private struct CCXFile {
     }
 
     func manifest() throws -> Data {
-        let name = "manifest.json"
-        guard let member = members[name], !member.isDirectory else {
+        guard members["manifest.json"]?.isDirectory == false else {
             throw CCXError("The CCX does not contain a root manifest.json.")
+        }
+        return try contents("manifest.json", label: "manifest")
+    }
+
+    func contents(_ name: String, label: String) throws -> Data {
+        guard let member = members[name], !member.isDirectory else {
+            throw CCXError("The CCX does not contain its \(label).")
         }
         guard (1...1_048_576).contains(member.size), (1...2_097_152).contains(member.packedSize),
               [0, 8].contains(member.method), member.flags & 0x2041 == 0 else {
-            throw CCXError("The CCX manifest is oversized or uses unsupported ZIP encoding.")
+            throw CCXError("The CCX \(label) is oversized or uses unsupported ZIP encoding.")
         }
         let header = try Self.read(file, offset: member.offset, count: 30)
         let nameLength = header.u16(26)
@@ -304,15 +348,15 @@ private struct CCXFile {
               header.u16(8) == member.method, nameLength == name.utf8.count,
               payload + member.packedSize <= directoryOffset,
               try Self.read(file, offset: member.offset + 30, count: nameLength) == Data(name.utf8) else {
-            throw CCXError("The CCX manifest ZIP headers disagree.")
+            throw CCXError("The CCX \(label) ZIP headers disagree.")
         }
         let packed = try Self.read(file, offset: payload, count: member.packedSize)
-        let data = try member.method == 0 ? packed : Self.inflate(packed, size: member.size)
+        let data = try member.method == 0 ? packed : Self.inflate(packed, size: member.size, label: label)
         let checksum = data.withUnsafeBytes { raw in
             crc32(0, raw.bindMemory(to: UInt8.self).baseAddress, UInt32(raw.count))
         }
         guard data.count == member.size, Int(checksum) == member.checksum else {
-            throw CCXError("The CCX manifest is damaged.")
+            throw CCXError("The CCX \(label) is damaged.")
         }
         return data
     }
@@ -325,10 +369,10 @@ private struct CCXFile {
         return data
     }
 
-    private static func inflate(_ packed: Data, size: Int) throws -> Data {
+    private static func inflate(_ packed: Data, size: Int, label: String) throws -> Data {
         var stream = z_stream()
         guard inflateInit2_(&stream, -MAX_WBITS, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else {
-            throw CCXError("The CCX manifest decompressor could not start.")
+            throw CCXError("The CCX \(label) decompressor could not start.")
         }
         defer { inflateEnd(&stream) }
         var expanded = Data(count: size + 1)
@@ -342,7 +386,7 @@ private struct CCXFile {
             }
         }
         guard status == Z_STREAM_END, stream.total_in == packed.count, stream.total_out == size else {
-            throw CCXError("The CCX manifest has an invalid compressed length.")
+            throw CCXError("The CCX \(label) has an invalid compressed length.")
         }
         expanded.removeLast()
         return expanded

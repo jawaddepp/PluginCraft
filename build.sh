@@ -3,10 +3,13 @@ set -eu
 cd "$(dirname "$0")"
 
 app="$PWD/.build/PluginCraft.app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers"
 /usr/bin/plutil -lint Info.plist
 /bin/cp Info.plist "$app/Contents/Info.plist"
-/usr/bin/xcrun swiftc -O -swift-version 6 -target "$(uname -m)-apple-macos13.0" Sources/*.swift -o "$app/Contents/MacOS/PluginCraft"
+target="$(uname -m)-apple-macos13.0"
+/usr/bin/xcrun swiftc -O -swift-version 6 -target "$target" UXPWorker/main.swift -o "$app/Contents/Helpers/PluginCraftUXPWorker"
+/usr/bin/xcrun swiftc -O -swift-version 6 -target "$target" Sources/*.swift -o "$app/Contents/MacOS/PluginCraft"
+/usr/bin/codesign --force --sign - "$app/Contents/Helpers/PluginCraftUXPWorker"
 /usr/bin/codesign --force --sign - "$app"
-/usr/bin/codesign --verify --strict "$app"
+/usr/bin/codesign --verify --deep --strict "$app"
 printf '%s\n' "$app"

@@ -3,6 +3,7 @@ import Foundation
 struct CCXInspection: Encodable {
     enum Route: String, Encodable {
         case filterArchiveCompanion
+        case directCommand
         case requiresPhotoshopUXP
         case requiresNativeUXP
         case differentAdobeHost
@@ -11,6 +12,8 @@ struct CCXInspection: Encodable {
             switch self {
             case .filterArchiveCompanion:
                 "PluginCraft can run Filter Archive through its signed macOS adapter. Choose the matching Filter Archive for Affinity ZIP from your purchase."
+            case .directCommand:
+                "This package declares JavaScript commands. Commands using the supported Photoshop imaging APIs can run directly in PluginCraft."
             case .requiresPhotoshopUXP:
                 "This package needs Photoshop’s UXP runtime. PluginCraft can inspect its manifest."
             case .requiresNativeUXP:
@@ -31,6 +34,8 @@ struct CCXInspection: Encodable {
             route = .differentAdobeHost
         } else if package.isHybrid {
             route = .requiresNativeUXP
+        } else if package.main.lowercased().hasSuffix(".js"), package.entrypoints.contains(where: { $0.type == "command" }) {
+            route = .directCommand
         } else if package.id == "com.filtered.photoshop", package.version == FilterArchiveAdapter.version {
             route = .filterArchiveCompanion
         } else {

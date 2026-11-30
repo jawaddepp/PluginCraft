@@ -1,17 +1,37 @@
 # PluginCraft
 
-PluginCraft brings supported Photoshop-era filters into a PhotoCraft workflow. The first adapter runs SesoHQ Filter Archive 1.7.0 on macOS through the vendor’s signed panel and returns the result as a new PhotoCraft layer. The filter opens in its own window. Image exchange runs automatically over PhotoCraft’s authenticated local control API.
+PluginCraft runs a subset of Photoshop UXP commands directly from CCX packages and supports SesoHQ Filter Archive 1.7.0 through the vendor’s signed panel. Both routes return the result as a new PhotoCraft layer over its authenticated local control API.
 
 ## Run locally
 
-Requires macOS 13 or newer, PhotoCraft 0.23.1, and your original `Filter-Archive-for-Affinity.zip` from SesoHQ. Building from source requires the Swift 6 toolchain included with Xcode or its command-line tools.
+Requires macOS 13 or newer and PhotoCraft 0.23.1. Building from source requires the Swift 6 toolchain included with Xcode or its command-line tools.
 
 1. Run `./build.sh` and open `.build/PluginCraft.app`.
-2. From the PluginCraft menu in the macOS menu bar, choose **Choose Filter Archive ZIP** once. If local control has been disabled in PhotoCraft, enable **Allow agent control** in PhotoCraft’s integration preferences. Save and quit any regular PhotoCraft session, then choose **Open PhotoCraft** from the PluginCraft menu to start it with the local connection.
-3. Select a visible, normal 8-bit RGB pixel layer in PhotoCraft. Choose **PhotoCraft → Services → PluginCraft: Filter Archive** or **Run Filter Archive** from the PluginCraft menu bar item. If macOS hides the Service, enable it under **System Settings → Keyboard → Keyboard Shortcuts → Services**.
-4. Sign in in the vendor panel if prompted, then apply the filter. PhotoCraft adds the result above the selected layer and hides the original so semitransparent pixels do not composite twice. With PhotoCraft’s default history settings, undo twice to restore the original state.
+2. If local control has been disabled in PhotoCraft, enable **Allow agent control** in its integration preferences. Save and quit any regular PhotoCraft session, then choose **Open PhotoCraft** from the PluginCraft menu to start it with the local connection.
+3. Select a visible, normal 8-bit RGB pixel layer. Choose **PhotoCraft → Services → PluginCraft: Run CCX Command…** or **Run CCX Command…** from the PluginCraft menu bar item. Choose your CCX and select a command if the package contains several. If macOS hides the Service, enable it under **System Settings → Keyboard → Keyboard Shortcuts → Services**.
 
-Use the bundled installer ZIP for this version. PluginCraft extracts and verifies the vendor panel locally, and starts it as a separate process. PhotoCraft’s read and write roots are limited to PluginCraft’s private exchange folder. The original layer stays editable. Selection-dependent, masked, styled, grouped, or otherwise composited layers are outside the first adapter’s scope.
+PluginCraft adds the result above the selected layer and hides the original so semitransparent pixels do not composite twice. With PhotoCraft’s default history settings, undo twice to restore the original state. PhotoCraft’s read and write roots are limited to PluginCraft’s private exchange folder. Use a plain top-level pixel layer without a canvas selection, masks, clipping, or styles.
+
+## Direct UXP command host
+
+The first runtime loads a single UTF-8 JavaScript entry file from a Photoshop CCX and supports command registration through `module.exports.commands` or `require("uxp").entrypoints.setup({ commands })`. It exposes one active layer, `core.executeAsModal`, and selected `imaging` methods for same-size RGBA8 edits on a canvas of up to four million pixels. The JavaScriptCore worker receives only the script and the layer’s pixels and runs in a separate macOS `sandbox-exec` process with a 12-second deadline. The worker’s API has no filesystem, network, relative module loader, timers, or UI. HTML panels, native UXP add-ons, and Photoshop’s wider document and automation APIs require additional host support. [Adobe command registration](https://developer.adobe.com/uxp/guides/how-to/add-commands/) · [Photoshop Imaging API](https://developer.adobe.com/photoshop/uxp/2022/ps-reference/media/imaging)
+
+Build the included example and use `.build/Invert.ccx` in **Run CCX Command…**.
+
+```sh
+./build.sh
+(cd Examples/Invert && zip -j ../../.build/Invert.ccx manifest.json main.js)
+```
+
+The command line can run the same CCX on an 8-bit RGB PNG, with an optional final command ID for packages that contain several commands.
+
+```sh
+./.build/PluginCraft.app/Contents/MacOS/PluginCraft --run-ccx .build/Invert.ccx input.png result.png
+```
+
+## Filter Archive
+
+Filter Archive’s CCX declares an HTML panel. Use **Choose Filter Archive ZIP…** once with `Filter-Archive-for-Affinity.zip` from your purchase, then choose **Run Filter Archive…** or **PhotoCraft → Services → PluginCraft: Filter Archive**. PluginCraft verifies and runs the signed vendor panel as a separate process. Sign in there if prompted, then apply the filter.
 
 ## Inspect a CCX package
 
@@ -26,14 +46,14 @@ The same report is available as JSON for development and testing.
 ./.build/PluginCraft.app/Contents/MacOS/PluginCraft --inspect-ccx /path/to/plugin.ccx
 ```
 
-Run `./Tests/CCXSmoke.sh` to test valid and malformed synthetic packages. Pass a local `.ccx` path as an optional argument to inspect it in the same test run. The tests require Python 3 and Swift 6.
+Run `./Tests/CCXSmoke.sh` to test valid and malformed packages. Pass a local `.ccx` path as an optional argument to inspect it in the same run. Run `./Tests/UXPSmoke.sh` to verify direct execution, RGBA output, failure handling, and the deadline. The tests require Python 3 and Swift 6.
 
 ## Compatibility
 
 | Package or host interface | Status |
 | --- | --- |
 | SesoHQ Filter Archive for Affinity 1.7.0, signed macOS panel | First adapter |
-| Photoshop `.ccx` / UXP | Manifest inspection and execution-route detection. General execution requires a UXP runtime and Photoshop API implementation |
+| Photoshop `.ccx` / UXP | Manifest inspection and direct execution for a subset of JavaScript imaging commands |
 | Adobe CEP / ExtendScript | Requires a separate panel host and scripting bridge |
 | Native `.8BF` and `.plugin` | Requires a native filter ABI host per OS and CPU architecture |
 | PhotoCraft `.wasm` | Authored against PhotoCraft’s own filter ABI. A port requires the filter implementation or an equivalent implementation |

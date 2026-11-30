@@ -11,10 +11,16 @@ struct PhotoCraftBridge {
 
     /// The filter writes its result to the second URL and returns false when cancelled.
     /// Only a completed, validated result reaches the original document.
-    func processLayer(filterName: String, filter: (URL, URL) throws -> Bool) throws -> Bool {
+    func processLayer(filterName: String, maxPixels: Int? = nil, filter: (URL, URL) throws -> Bool) throws -> Bool {
         var control = try PhotoCraftControl(port: port, tokenFile: tokenFile)
         let initial = try control.snapshot()
         let original = try initial.requireActive()
+        if let maxPixels {
+            guard original.size.count == 2, original.size[0] > 0, original.size[1] > 0,
+                  original.size[1] <= maxPixels / original.size[0] else {
+                throw BridgeFailure("The canvas exceeds the supported limit of \(maxPixels.formatted()) pixels.")
+            }
+        }
         let (sourceLayerID, name) = try initial.validateSource()
         try control.requireIdleActions()
 
