@@ -6,9 +6,22 @@ trap 'rm -rf "$work"' EXIT
 
 cat > "$work/main.swift" <<'SWIFT'
 import Foundation
+import CryptoKit
 
 do {
     let archive = URL(fileURLWithPath: CommandLine.arguments[1])
+    if CommandLine.arguments.count == 3 {
+        let panel = try CCXPackage.loadPanel(archive)
+        print(panel.fingerprint)
+        if CommandLine.arguments[2] == "read-after-remove" {
+            try FileManager.default.removeItem(at: archive)
+        }
+        if CommandLine.arguments[2] != "fingerprint" {
+            guard let bytes = try panel.asset("assets/example.psd") else { exit(1) }
+            print(SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
+        }
+        exit(0)
+    }
     let report = try CCXPackage.inspect(archive)
     try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(report))
 } catch {
@@ -19,6 +32,7 @@ SWIFT
 xcrun swiftc -swift-version 6 Sources/CCXPackage.swift "$work/main.swift" -o "$work/inspect"
 
 python3 - "$work" "${1:-}" <<'PY'
+import hashlib
 import json
 import pathlib
 import stat
@@ -69,6 +83,42 @@ assert report["targetsPhotoshop"] and not report["isHybrid"]
 assert report["hosts"] == [{"app": "PS", "minVersion": "24.4.0", "apiVersion": 2}]
 assert report["entrypoints"] == [{"type": "panel", "id": "panel", "label": "Example"}]
 assert report["requiredPermissions"] == base["requiredPermissions"]
+
+# A binary-only change must isolate settings even though templates inflate lazily.
+panel_manifest = dict(base, main="index.html")
+main = [("index.html", "<!doctype html>")]
+plain = ccx("plain-panel", panel_manifest, main)
+def load_panel(path, operation):
+    return subprocess.run([inspector, path, operation], check=True, capture_output=True,
+                          text=True, timeout=5).stdout.splitlines()
+
+with zipfile.ZipFile(plain) as package:
+    legacy_digest = hashlib.sha256()
+    for name in sorted(package.namelist()):
+        data = package.read(name)
+        legacy_digest.update(f"{len(name)}:{name}:{len(data)}:".encode() + data)
+assert load_panel(plain, "fingerprint") == [legacy_digest.hexdigest()]
+seen = set()
+for byte in (b"A", b"B"):
+    data = byte * 300_000
+    archive = ccx("template", panel_manifest, main + [("assets/example.psd", data)])
+    fingerprint, digest = load_panel(archive, "read-after-remove")
+    assert not archive.exists()
+    assert digest == hashlib.sha256(data).hexdigest() and fingerprint not in seen
+    seen.add(fingerprint)
+
+# An unused template is indexed without decoding. A damaged body fails CRC when read.
+bad_asset = ccx("bad-template", panel_manifest, main + [("assets/example.psd", b"example")],
+                codec=zipfile.ZIP_STORED)
+with zipfile.ZipFile(bad_asset) as package:
+    start = package.getinfo("assets/example.psd").header_offset
+contents = bytearray(bad_asset.read_bytes())
+name_len, extra_len = struct.unpack_from("<HH", contents, start + 26)
+contents[start + 30 + name_len + extra_len] ^= 1
+bad_asset.write_bytes(contents)
+assert len(load_panel(bad_asset, "fingerprint")) == 1
+failure = subprocess.run([inspector, bad_asset, "read-template"], capture_output=True, text=True, timeout=5)
+assert failure.returncode == 1 and "damaged" in failure.stderr
 
 legacy = dict(base, manifestVersion=4, host=[base["host"], {"app": "XD", "minVersion": "36.0"}])
 legacy.pop("requiredPermissions")

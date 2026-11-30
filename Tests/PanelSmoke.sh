@@ -43,8 +43,22 @@ entrypoints.setup({ panels: { test: { async show() {
     slider.value = 15;
     if (slider.value !== 10) throw new Error('The slider did not apply its maximum.');
     const plugin = await storage.localFileSystem.getPluginFolder();
-    const asset = await plugin.getEntry('pattern.txt');
-    const value = Number(await asset.read());
+    const {folder, file} = storage.types;
+    if (typeof folder !== 'symbol' || typeof file !== 'symbol' || folder === file) {
+        throw new Error('Missing UXP storage entry types.');
+    }
+    const entries = await plugin.getEntries();
+    const patterns = entries.filter(entry => entry.name === 'patterns');
+    if (patterns.length !== 1 || !patterns[0].isFolder || !patterns[0].isEntry) {
+        throw new Error('The package folder was not enumerated.');
+    }
+    const children = await patterns[0].getEntries();
+    if (children.length !== 2 || !children.every(entry => entry.isEntry && entry.isFile)) {
+        throw new Error('The package files were not enumerated.');
+    }
+    const asset = await patterns[0].getEntry('pattern.raw');
+    const bytes = new Uint8Array(await asset.read({format: storage.formats.binary}));
+    const value = bytes[0];
     await core.executeAsModal(async () => {
         const layerID = app.activeDocument.activeLayers[0].id;
         const {imageData} = await imaging.getPixels({layerID});
@@ -57,6 +71,51 @@ entrypoints.setup({ panels: { test: { async show() {
         await imaging.putPixels({layerID, imageData: changed});
     }, {commandName: 'Apply Test'});
 }} }});
+'''
+
+presentation_html = '''<!doctype html><style>
+#viewport { position: absolute; inset: 0; width: 100%; height: 100%; padding: 12px; overflow: auto; }
+#overflow { width: 100%; height: 32px; overflow: auto; }
+#wide { width: 180%; height: 12px; }
+#tall { height: 180vh; }
+#authored { box-sizing: content-box; font-family: monospace; }
+</style><main id="viewport"><div id="authored">Authored style</div>
+<div id="overflow" tabindex="0"><div id="wide"></div></div><div id="tall"></div></main>
+<script src="panel.js"></script>'''
+
+presentation_script = '''
+const {entrypoints} = require('uxp');
+const {app, core, imaging} = require('photoshop');
+entrypoints.setup({panels:{test:{async show() {
+    const page = document.scrollingElement;
+    const viewport = document.getElementById('viewport');
+    const overflow = document.getElementById('overflow');
+    const authored = getComputedStyle(document.getElementById('authored'));
+    if (page.scrollWidth > page.clientWidth || getComputedStyle(document.body).margin !== '0px') {
+        throw new Error('The padded panel overflowed its viewport.');
+    }
+    viewport.scrollTop = 45;
+    overflow.scrollLeft = 25;
+    if (viewport.scrollTop !== 45 || overflow.scrollLeft !== 25) throw new Error('The panel disabled scrolling.');
+    if (authored.boxSizing !== 'content-box' || authored.fontFamily !== 'monospace') throw new Error('An authored declaration was overridden.');
+    const initialWidth = page.clientWidth;
+    const resize = async () => {
+        window.dispatchEvent(new Event('resize'));
+        await new Promise(requestAnimationFrame);
+    };
+    viewport.style.minWidth = `${initialWidth + 12}px`;
+    await resize();
+    if (page.scrollWidth > page.clientWidth) throw new Error('Minor horizontal overflow was not fitted.');
+    viewport.style.minWidth = `${initialWidth * 2}px`;
+    await resize();
+    if (page.scrollWidth <= page.clientWidth) throw new Error('A wide panel lost its horizontal scrolling.');
+    await core.executeAsModal(async () => {
+        const layerID = app.activeDocument.activeLayers[0].id;
+        const rgba = await imaging.createImageDataFromBuffer(new Uint8Array([213,100,89,128]),
+            {width:1, height:1, components:4, colorSpace:'RGB'});
+        await imaging.putPixels({layerID, imageData:rgba});
+    }, {commandName:'Verify panel presentation'});
+}}}});
 '''
 
 lifecycle_script = '''
@@ -324,7 +383,8 @@ with tempfile.TemporaryDirectory(prefix='plugincraft-panel-') as directory:
                          '<sp-textfield aria-label="Sample" value="Échantillon"></sp-textfield>'
                          '<sp-checkbox>Check</sp-checkbox><sp-slider label="Intensity" max="10"></sp-slider>')
         package.writestr('index.js', script)
-        package.writestr('pattern.txt', '213')
+        package.writestr('patterns/pattern.raw', bytes([213]))
+        package.writestr('patterns/template.psd', b'8BPS')
     source, output = root / 'source.png', root / 'result.png'
     (root / 'main.swift').write_text('''
 import Foundation
@@ -345,6 +405,18 @@ guard pixels.width == Int(CommandLine.arguments[2]), pixels.height == Int(Comman
         subprocess.run([check, output, str(width), str(height)], check=True)
         output.unlink()
         print(f'HTML CCX panel applied exact RGBA output at {width}×{height}.')
+
+    presentation = root / 'Presentation.ccx'
+    with zipfile.ZipFile(presentation, 'w', zipfile.ZIP_DEFLATED) as package:
+        package.writestr('manifest.json', json.dumps(manifest))
+        package.writestr('index.html', presentation_html)
+        package.writestr('panel.js', presentation_script)
+    write_input(source, 1, 1)
+    result = subprocess.run([app, '--open-ccx-panel', presentation, source, output], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0 and output.is_file(), result.stderr
+    subprocess.run([check, output, '1', '1'], check=True)
+    output.unlink()
+    print('Shared panel styling fit the document width, preserved nested scrolling, and respected authored styles.')
 
     lifecycle = root / 'Lifecycle.ccx'
     with zipfile.ZipFile(lifecycle, 'w', zipfile.ZIP_DEFLATED) as package:

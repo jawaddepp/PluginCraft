@@ -153,7 +153,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             let permissions: [String: JSONValue]
             let persistentApply: Bool
         }
-        let paths = panel.assets.keys.sorted()
+        let paths = panel.assetPaths
         let config = Configuration(width: width, height: height, dpi: dpi, layerName: "PhotoCraft layer", pluginID: panel.id,
                                    pluginName: panel.name, pluginVersion: panel.version,
                                    manifestVersion: panel.manifestVersion, panels: panel.entrypoints,
@@ -161,7 +161,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                                    permissions: panel.permissions, persistentApply: apply != nil)
         let json = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
         controller.addUserScript(WKUserScript(source: "globalThis.pluginCraftConfig = \(json);", injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        var resources = ["bootstrap", "photoshop", "uxp"]
+        var resources = ["presentation", "bootstrap", "photoshop", "uxp"]
         // This package expects the UXP host to register these widgets. Other panels
         // may register their own Spectrum Web Components after navigation starts.
         if panel.id == "df770c28" {
@@ -176,6 +176,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         }
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.underPageBackgroundColor = .windowBackgroundColor
         webView.navigationDelegate = self
         self.webView = webView
         var location = URLComponents()
@@ -561,7 +562,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             return true
         case "pixels": return try chunk(pixels, p)
         case "assetRead":
-            guard let path = p["path"] as? String, let asset = panel.assets[path] else { throw PanelError("Panel asset not found.") }
+            guard let path = p["path"] as? String, let asset = try panel.asset(path) else { throw PanelError("Panel asset not found.") }
             return try chunk(asset, p)
         case "beginCommit":
             guard !applyInFlight, commitBuffer == nil else { throw PanelError("An Apply operation is already in progress.") }
@@ -889,23 +890,24 @@ private final class RejectRedirects: NSObject, URLSessionTaskDelegate {
 
 @MainActor
 private final class PanelAssets: NSObject, WKURLSchemeHandler {
-    let assets: [String: Data]
+    let panel: CCXPackage.Panel
+    private var mainOverride: Data?
+
     init(panel: CCXPackage.Panel) {
-        var assets = panel.assets
+        self.panel = panel
         // Retratone's entry script reads controls declared further down the HTML file.
         // Let WebKit build those controls before evaluating the script.
         if panel.id == "df770c28", panel.main == "index.html",
-           let data = assets[panel.main], var html = String(data: data, encoding: .utf8),
+           let data = panel.assets[panel.main], var html = String(data: data, encoding: .utf8),
            let tag = html.range(of: #"<script src="index.js">"#) {
             html.replaceSubrange(tag, with: #"<script defer src="index.js">"#)
-            assets[panel.main] = Data(html.utf8)
+            mainOverride = Data(html.utf8)
         }
-        self.assets = assets
     }
 
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
         guard let url = task.request.url, url.host == "panel", (task.request.httpMethod ?? "GET") == "GET",
-              let data = assets[String(url.path.dropFirst())] else {
+              let data = try? asset(String(url.path.dropFirst())) else {
             task.didFailWithError(PanelError("Panel asset not found."))
             return
         }
@@ -915,6 +917,11 @@ private final class PanelAssets: NSObject, WKURLSchemeHandler {
         task.didReceive(URLResponse(url: url, mimeType: mime, expectedContentLength: data.count, textEncodingName: textEncoding))
         task.didReceive(data)
         task.didFinish()
+    }
+
+    private func asset(_ path: String) throws -> Data? {
+        if path == panel.main, let mainOverride { return mainOverride }
+        return try panel.asset(path)
     }
 
     func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}

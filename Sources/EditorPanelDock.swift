@@ -19,6 +19,7 @@ final class EditorPanelDock: NSVisualEffectView {
     private let close = NSButton()
     private let divider = DockDivider()
     private var frameTimer: Timer?
+    private var pasteMonitor: Any?
     private var compactWidth: CGFloat = 360
     private var wideWidth: CGFloat = 960
     private var dragWidth: CGFloat = 360
@@ -103,6 +104,10 @@ final class EditorPanelDock: NSVisualEffectView {
     func attach(to content: NSView) {
         isHidden = true
         content.addSubview(self, positioned: .above, relativeTo: nil)
+        pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            return self.handlePasteShortcut(event)
+        }
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshFrame() }
         }
@@ -113,10 +118,24 @@ final class EditorPanelDock: NSVisualEffectView {
     }
 
     func detach() {
+        if let pasteMonitor { NSEvent.removeMonitor(pasteMonitor) }
+        pasteMonitor = nil
         frameTimer?.invalidate()
         frameTimer = nil
         removeFromSuperview()
         try? FileManager.default.removeItem(at: requestedWidth)
+    }
+
+    private func handlePasteShortcut(_ event: NSEvent) -> NSEvent? {
+        guard panelVisible, !webView.isHidden, let window, window.isKeyWindow,
+              (event.window ?? NSApp.keyWindow) === window,
+              let responder = window.firstResponder as? NSView,
+              responder === webView || responder.isDescendant(of: webView),
+              event.charactersIgnoringModifiers?.lowercased() == "v" else { return event }
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        guard modifiers == .command || modifiers == .control else { return event }
+        // Give the focused panel AppKit's ordinary Paste action before the editor's Edit menu.
+        return NSApp.sendAction(#selector(NSText.paste(_:)), to: webView, from: nil) ? nil : event
     }
 
     override func layout() {

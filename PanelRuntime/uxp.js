@@ -4,6 +4,7 @@
     const job = globalThis.pluginCraftJob;
     const request = (operation, params) => job.request(operation, params);
     const formats = Object.freeze({ utf8: Symbol('utf8'), binary: Symbol('binary') });
+    const types = Object.freeze({ file: Symbol('file'), folder: Symbol('folder') });
     const assets = new Set(job.assets);
 
     function pathFor(folder, name) {
@@ -27,7 +28,7 @@
 
     function fileInData(path) {
         return Object.freeze({
-            name: basename(path), isFile: true, isFolder: false,
+            name: basename(path), isEntry: true, isFile: true, isFolder: false,
             nativePath: `plugin-data:/${path}`,
             async read(options) {
                 const value = await request('storageRead', { path });
@@ -47,7 +48,7 @@
 
     function folderInData(path = '') {
         return Object.freeze({
-            name: basename(path), isFolder: true, isFile: false,
+            name: basename(path), isEntry: true, isFolder: true, isFile: false,
             nativePath: `plugin-data:/${path}`,
             async getEntry(name) {
                 const child = pathFor(path, name);
@@ -68,10 +69,24 @@
 
     function pluginEntry(path = '', folder = true) {
         const entry = {
-            name: basename(path), isFolder: folder, isFile: !folder,
+            name: basename(path), isEntry: true, isFolder: folder, isFile: !folder,
             nativePath: `plugin:/${path}`
         };
         if (folder) {
+            entry.getEntries = async () => {
+                const children = new Map();
+                const prefix = path ? path + '/' : '';
+                for (const member of assets) {
+                    if (!member.startsWith(prefix)) continue;
+                    const suffix = member.slice(prefix.length);
+                    const slash = suffix.indexOf('/');
+                    const name = slash < 0 ? suffix : suffix.slice(0, slash);
+                    if (name && !children.has(name)) {
+                        children.set(name, pluginEntry(prefix + name, slash >= 0));
+                    }
+                }
+                return Array.from(children.values());
+            };
             entry.getEntry = async (name) => {
                 const child = pathFor(path, name);
                 if (assets.has(child)) return pluginEntry(child, false);
@@ -103,7 +118,7 @@
             let name = suggested;
             return Object.freeze({
                 get name() { return name; },
-                isFile: true, isFolder: false,
+                isEntry: true, isFile: true, isFolder: false,
                 async write(value, options) {
                     const data = textValue(value, options);
                     const saved = await request('saveFile', { suggestedName: suggested, data });
@@ -403,7 +418,7 @@
         host: Object.freeze({ name: 'PluginCraft', uiLocale: navigator.language || 'en' }),
         // The panel-only nested webview API introduced in UXP 8 isn't part of this shim.
         versions: Object.freeze({ uxp: '7.0.0-pluginCraft' }),
-        storage: Object.freeze({ formats, localFileSystem, localStorage: globalThis.localStorage }),
+        storage: Object.freeze({ formats, types, localFileSystem, localStorage: globalThis.localStorage }),
         shell
     });
 

@@ -41,6 +41,15 @@ struct CCXPackage: Encodable {
         let manifestVersion: Int
         let entrypoints: [Entrypoint]
         let assets: [String: Data]
+        fileprivate let templates: TemplateAssets
+        var assetPaths: [String] { (Array(assets.keys) + templates.entries.keys).sorted() }
+
+        @MainActor
+        func asset(_ path: String) throws -> Data? {
+            if let data = assets[path] { return data }
+            return try templates.read(path)
+        }
+
         let fingerprint: String
         let permissions: [String: JSONValue]
     }
@@ -56,12 +65,30 @@ struct CCXPackage: Encodable {
         let extensions: Set<String> = ["html", "htm", "css", "js", "mjs", "json", "png", "jpg", "jpeg", "gif", "svg", "webp", "ico", "woff", "woff2", "ttf", "txt", "q8", "wasm", "mp4", "webm", "bin"]
         let memberLimit = 32 * 1_024 * 1_024
         let totalLimit = 80 * 1_024 * 1_024
+        var templateBudget = 256 * 1_024 * 1_024
+        var packedBudget = 160 * 1_024 * 1_024
+        var templates: [String: CCXFile.Payload] = [:]
         var total = 0
         var hash = SHA256()
         var assets: [String: Data] = [:]
         for name in file.members.keys.sorted() {
-            guard let member = file.members[name], !member.isDirectory,
-                  extensions.contains((name as NSString).pathExtension.lowercased()) else { continue }
+            guard let member = file.members[name], !member.isDirectory else { continue }
+            let ext = (name as NSString).pathExtension.lowercased()
+            if ext == "psd" || ext == "raw" {
+                guard member.size <= templateBudget, member.packedSize <= packedBudget else {
+                    throw CCXError("The CCX panel exceeds the template asset limit.")
+                }
+                let payload = try file.payload(name, label: "panel template", maxSize: memberLimit, allowEmpty: true)
+                // Storage is scoped to every visible asset. Hash the packed snapshot
+                // so a panel can open without inflating all its template images.
+                hash.update(data: Data("template:\(name.utf8.count):\(name):\(member.method):\(member.size):\(member.packedSize):".utf8))
+                hash.update(data: payload.packed)
+                templates[name] = payload
+                templateBudget -= member.size
+                packedBudget -= member.packedSize
+                continue
+            }
+            guard extensions.contains(ext) else { continue }
             guard member.size <= totalLimit - total else { throw CCXError("The CCX panel exceeds the asset limit.") }
             let data = try file.contents(name, label: "panel asset", maxSize: memberLimit, allowEmpty: true)
             total += data.count
@@ -73,7 +100,7 @@ struct CCXPackage: Encodable {
         let key = hash.finalize().map { String(format: "%02x", $0) }.joined()
         return Panel(id: package.id, name: package.name, version: package.version, main: package.main, manifestVersion: package.manifestVersion,
                      entrypoints: panels,
-                     assets: assets, fingerprint: key, permissions: package.requiredPermissions)
+                     assets: assets, templates: TemplateAssets(templates), fingerprint: key, permissions: package.requiredPermissions)
     }
 
     static func loadCommand(_ archive: URL, id: String?) throws -> (package: CCXPackage, command: Entrypoint, script: String) {
@@ -269,6 +296,24 @@ private struct Manifest: Decodable {
     }
 }
 
+// Retain immutable ZIP payloads so editing or removing the source archive cannot
+// change an open panel. Chunked JS reads reuse one decoded template per panel.
+private final class TemplateAssets: Sendable {
+    let entries: [String: CCXFile.Payload]
+    @MainActor private var cached: (path: String, bytes: Data)?
+
+    init(_ entries: [String: CCXFile.Payload]) { self.entries = entries }
+
+    @MainActor
+    func read(_ path: String) throws -> Data? {
+        if let cached, cached.path == path { return cached.bytes }
+        guard let payload = entries[path] else { return nil }
+        let bytes = try payload.decode(label: "panel template")
+        cached = (path, bytes)
+        return bytes
+    }
+}
+
 /// Reads ZIP directory metadata and inflates only explicitly requested, bounded members.
 private struct CCXFile {
     struct Member {
@@ -378,6 +423,26 @@ private struct CCXFile {
     }
 
     func contents(_ name: String, label: String, maxSize: Int = 1_048_576, allowEmpty: Bool = false) throws -> Data {
+        try payload(name, label: label, maxSize: maxSize, allowEmpty: allowEmpty).decode(label: label)
+    }
+
+    struct Payload: Sendable {
+        let packed: Data
+        let member: Member
+
+        func decode(label: String) throws -> Data {
+            let data = try member.method == 0 ? packed : CCXFile.inflate(packed, size: member.size, label: label)
+            let checksum = data.withUnsafeBytes { raw in
+                crc32(0, raw.bindMemory(to: UInt8.self).baseAddress, UInt32(raw.count))
+            }
+            guard data.count == member.size, Int(checksum) == member.checksum else {
+                throw CCXError("The CCX \(label) is damaged.")
+            }
+            return data
+        }
+    }
+
+    func payload(_ name: String, label: String, maxSize: Int, allowEmpty: Bool) throws -> Payload {
         guard let member = members[name], !member.isDirectory else {
             throw CCXError("The CCX does not contain its \(label).")
         }
@@ -396,14 +461,7 @@ private struct CCXFile {
             throw CCXError("The CCX \(label) ZIP headers disagree.")
         }
         let packed = try Self.read(file, offset: payload, count: member.packedSize)
-        let data = try member.method == 0 ? packed : Self.inflate(packed, size: member.size, label: label)
-        let checksum = data.withUnsafeBytes { raw in
-            crc32(0, raw.bindMemory(to: UInt8.self).baseAddress, UInt32(raw.count))
-        }
-        guard data.count == member.size, Int(checksum) == member.checksum else {
-            throw CCXError("The CCX \(label) is damaged.")
-        }
-        return data
+        return Payload(packed: packed, member: member)
     }
 
     private static func read(_ file: FileHandle, offset: Int, count: Int) throws -> Data {
