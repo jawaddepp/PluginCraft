@@ -2,29 +2,39 @@
 
 PluginCraft runs supported Photoshop UXP commands and HTML panels directly from CCX packages. Both routes return the result as a new PhotoCraft layer over its authenticated local control API.
 
-## Install PhotoCraft with PluginCraft on macOS
+## Quick start on macOS
 
-The installer builds **PhotoCraft with PluginCraft** from a pinned PhotoCraft release and puts the separate app in `~/Applications`. The current patch supports PhotoCraft 0.23.1. A source build requires macOS 13 or newer, Xcode or its command-line tools with Swift 6, and Rust 1.95 or newer.
+The installer builds a separate **PhotoCraft with PluginCraft** app in `~/Applications`. It fetches and patches PhotoCraft 0.23.1 during the build. Your official PhotoCraft app can stay installed alongside it.
 
-From a PluginCraft checkout or extracted source archive, run:
+1. Use macOS 13 or newer and install Xcode or the Xcode Command Line Tools with Swift 6. Run `xcode-select --install` if the tools are missing. Install Rust 1.95 or newer and confirm that `cargo --version` works in Terminal. [Install Rust](https://rustup.rs/)
+2. Download and extract `PluginCraft-v0.4.0-source.zip` from [GitHub Releases](https://github.com/jawaddepp/PluginCraft/releases/tag/v0.4.0), then open Terminal in the extracted folder. To get the same source with Git, run:
 
-```sh
-./install-native.sh --check
-./install-native.sh
-open "$HOME/Applications/PhotoCraft with PluginCraft.app"
-```
+   ```sh
+   git clone --branch v0.4.0 --depth 1 https://github.com/jawaddepp/PluginCraft.git
+   cd PluginCraft
+   ```
 
-The script normally reads the version from the installed official PhotoCraft app. Pass `--app "/path/to/PhotoCraft.app"` for a different copy, `--version 0.23.1` to select the supported release directly, or `--install-dir "/path/to/folder"` to choose where the separate app goes.
+3. Build and launch. The first build needs internet access and can take several minutes.
 
-After updating PhotoCraft, run `./install-native.sh --check` again. For a supported release, quit the installed PluginCraft build and rerun `./install-native.sh`. Support for each new PhotoCraft release requires a matching PluginCraft patch. If your version has no patch yet, keep using the installed build or rebuild a supported version with `--version`.
+   ```sh
+   ./install-native.sh --version 0.23.1
+   open "$HOME/Applications/PhotoCraft with PluginCraft.app"
+   ```
 
-### Open a CCX panel
+### Use Filter Archive inside PhotoCraft
 
-The local PhotoCraft derivative adds **Filter → Plug-ins → Open Photoshop CCX…**. With a pixel layer selected, choose an HTML `.ccx` to open it in a dock along the right edge of the editor. PhotoCraft keeps the canvas and its own panels alongside the dock. Drag the dock’s left divider to set its width, or click the chevron to collapse and expand it.
+1. Open an image in **PhotoCraft with PluginCraft**. Select one visible, top-level pixel layer in an 8-bit RGB document with a canvas up to 4 megapixels. Use Normal blending and full opacity and fill, with no active canvas selection, layer masks, clipping, or styles.
+2. Choose **Filter → Plug-ins → Open Photoshop CCX…** and select your original `Filter-Archive.ccx` directly. The panel opens on the right. Sign in to SesoHQ if prompted.
+3. Click the diagonal arrows in the dock header for the wide layout. If the preview, filters, and settings are stacked, widen the PhotoCraft window. The filter catalog’s grid button switches to two columns. In **Rim Light**, drag the light handle in the preview to change its direction.
+4. Click **Apply to new layer**. The result appears as a new PhotoCraft layer and the original layer is kept with its visibility turned off. Leave the panel open to adjust the filter and apply it again. Toggle the visibility of earlier result layers to compare passes. Save your work as a PhotoCraft project to keep the layers.
 
-Click the diagonal arrows in the dock header to switch between compact and wide layouts. With enough room, Filter Archive shows its original preview, filter catalog, and settings side by side. Use the catalog’s grid toggle for two columns of filters. Drag the handles in the **Rim Light** preview to change the light direction. **Apply to new layer** adds a result layer and keeps the panel and its settings open for another Apply.
+For automatic subject selection on an opaque image, Rim Light uses Apple Vision on macOS 14 or newer. For macOS 13, use a cutout layer with transparency. The release contains the installer and source patch. Get Filter Archive separately from SesoHQ.
 
-The app has its own settings directory and hosts the single-panel HTML CCX subset described below, including the original Filter Archive sign-in. The standard PhotoCraft app's **Filter → Plug-ins → Install Plug-in…** command installs WebAssembly pixel filters. [PhotoCraft’s plug-in API](https://github.com/storytold/photocraft/blob/v0.23.1/docs/plugins.md)
+### Check compatibility or reinstall
+
+Run `./install-native.sh --check` to compare your official PhotoCraft version with the supported patch. Pass `--app "/path/to/PhotoCraft.app"` to check a different official copy. The explicit `--version 0.23.1` install command works even if you have a newer official app or have yet to install one.
+
+To update PluginCraft, save your work, quit **PhotoCraft with PluginCraft**, and run the installer from the newer PluginCraft source. Support for each new PhotoCraft version requires a matching patch.
 
 ### Build from a local PhotoCraft checkout
 
@@ -35,7 +45,7 @@ git -C ../PhotoCraft-PluginCraft apply --unidiff-zero "$PWD/NativeHost/PhotoCraf
 open '.build/PhotoCraft with PluginCraft.app'
 ```
 
-## Run locally
+## Standalone PluginCraft app
 
 Requires macOS 13 or newer and PhotoCraft 0.23.1. Building from source requires the Swift 6 toolchain included with Xcode or its command-line tools.
 
@@ -62,7 +72,7 @@ The command line can run the same CCX on an 8-bit RGB PNG, with an optional fina
 ./.build/PluginCraft.app/Contents/MacOS/PluginCraft --run-ccx .build/Invert.ccx input.png result.png
 ```
 
-## HTML panels and Filter Archive
+## Standalone HTML panels and Filter Archive
 
 Choose **Run Filter Archive…** or **PhotoCraft → Services → PluginCraft: Filter Archive**, then select the original `Filter-Archive.ccx` from your purchase once. PluginCraft opens the original HTML, scripts, and bundled assets in a local WebKit window. Sign in through the panel’s original SesoHQ flow. Apply returns the panel’s result as one PhotoCraft layer. The Affinity package remains available through **Run Filter Archive (Affinity ZIP)…**.
 
