@@ -808,6 +808,10 @@
         ({ roots, selection, history, records, pixelSelection } = saved);
     }
 
+    function releasesLayerStructure(title) {
+        return /(?:^|\s)(?:convert(?: to layers)?|remove(?: effect)?|consolidate)$/i.test(title || '');
+    }
+
     const core = Object.freeze({
         async executeAsModal(fn, options = {}) {
             if (transaction?.context && transaction.workspace && !transaction.finishing) {
@@ -822,7 +826,7 @@
             const saved = snapshot();
             const name = String(options.commandName || 'PluginCraft');
             const preview = /(?:^|\bcanvas )preview$/i.test(name);
-            transaction = { preview, wrote: false, suspended: null, unsupportedAction: null,
+            transaction = { preview, releaseLayers: releasesLayerStructure(name), wrote: false, suspended: null, unsupportedAction: null,
                 workspace: null, workspaceRequested: false, workspaceAttempted: false, workspaceFinished: false,
                 workspaceQueue: Promise.resolve(), workspaceFailure: null };
             const hostControl = Object.freeze({
@@ -836,6 +840,7 @@
                     };
                     transaction.suspended = suspension;
                     transaction.preview ||= /^(?:Filter Archive )?preview$/i.test(title || '');
+                    transaction.releaseLayers ||= releasesLayerStructure(title);
                     return suspension.id;
                 },
                 async resumeHistory(id, commit = true) {
@@ -865,11 +870,14 @@
                 if (transaction.unsupportedAction) throw new Error(transaction.unsupportedAction.message);
                 if (transaction.suspended) throw new Error('The operation did not finish its history transaction.');
                 if (transaction.workspace && transaction.nativeChanged && !transaction.preview) {
-                    const outcome = await job.request('actionWorkspace', { command: 'finish' });
+                    const outcome = await job.request('actionWorkspace', {
+                        command: 'finish', ...(transaction.releaseLayers ? { releaseLayers: true } : {})
+                    });
                     if (outcome?.editableLayer) {
                         setEditableLayer(outcome.editableLayer);
                         transaction.notifySelection = true;
                     }
+                    else if (outcome?.releasedLayers === true) committed = true;
                     else if (outcome !== true) throw new Error('PhotoCraft did not apply the native workspace result.');
                     transaction.workspaceFinished = true;
                     if (!job.persistentApply) committed = true;

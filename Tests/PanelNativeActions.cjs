@@ -25,6 +25,7 @@ async function main() {
     let aborts = 0;
     let expectedWriteOffset;
     let editableLayer;
+    let releaseLayers = false;
 
     async function postMessage(message) {
         const {operation, params} = copy(message);
@@ -62,6 +63,10 @@ async function main() {
             case 'placedLayerEditContents':
                 activeDocument = child;
                 return {result: {documentID: 42}, state: child};
+            case 'placedLayerConvertToLayers':
+                assert.equal(releaseLayers, true);
+                activeDocument = root;
+                return {result: {}, state: root};
             case 'get':
                 assert.deepEqual(descriptor._target, [{_property: 'layerEffects'}, layerRef(7), documentRef(42)]);
                 return {result: {layerEffects: {patternFill: {pattern: {name: 'Test', ID: 'ABCD'}}}}};
@@ -101,7 +106,8 @@ async function main() {
             assert.equal(open, true);
             open = false;
             commits++;
-            return editableLayer ? {editableLayer} : true;
+            assert.equal(params.releaseLayers, releaseLayers ? true : undefined);
+            return releaseLayers ? {releasedLayers: true} : editableLayer ? {editableLayer} : true;
         case 'abort':
             assert.equal(open, true);
             open = false;
@@ -242,6 +248,16 @@ async function main() {
     assert.deepEqual(copy(initial[0].generatorSettings), {amount: 40});
     await reopenedPS.core.executeAsModal(() => reopenedPS.action.batchPlay([makeSmart]));
     assert.equal(commits, 3);
+    releaseLayers = true;
+    await reopenedPS.core.executeAsModal(async ({hostControl}) => {
+        const undo = await hostControl.suspendHistory({
+            documentID: reopenedPS.app.activeDocument.id, name: 'Example Convert'
+        });
+        await reopenedPS.action.batchPlay([{_obj: 'placedLayerConvertToLayers'}]);
+        await hostControl.resumeHistory(undo);
+    }, {commandName: 'Example Apply Effects'});
+    assert.equal(commits, 4);
+    await assert.rejects(reopenedPS.core.executeAsModal(() => {}), /finished applying/);
     console.log('Native Photoshop modal routing, stable IDs, scoped PSD tokens, pixel transfers, and rollback passed.');
 }
 

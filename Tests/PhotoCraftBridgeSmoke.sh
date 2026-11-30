@@ -74,6 +74,23 @@ do {
                 precondition(result.editableResult != nil)
                 guard case .object = try session.applyNative(result) else { preconditionFailure("Expected an editable result.") }
             }
+        } else if args.count > 4, args[4] == "--release-effect" {
+            let executable = URL(fileURLWithPath: args[5])
+            let session = try bridge.prepareLayer(filterName: "Release Test", allowsEditable: true)
+            let source = session.actionSource()
+            precondition(source.layerIndex != nil)
+            let worker = try NativeActionWorkspace(executable: executable, source: source)
+            _ = try worker.perform([:], command: "begin")
+            _ = try worker.perform(["descriptor": .object(["_obj": .string("placedLayerConvertToLayers")])], command: "step")
+            _ = try worker.perform(["descriptor": .object([
+                "_obj": .string("make"),
+                "_target": .array([.object(["_ref": .string("layer")])]),
+                "using": .object(["_obj": .string("layer"), "name": .string("Converted Ink")])
+            ])], command: "step")
+            let result = try worker.perform(["releaseLayers": .boolean(true)], command: "finish")
+            precondition(result.releasedResult?.layerIndices == [0, 1] && result.editableResult == nil)
+            guard case .object(let outcome) = try session.applyNative(result),
+                  case .boolean(true) = outcome["releasedLayers"] else { preconditionFailure("Expected released layers.") }
         } else if args.count > 4, args[4] == "--capture-input" {
             let session = try bridge.prepareLayer(filterName: "Bridge Smoke Test")
             let image = try UXPPixels(input: session.input)
@@ -395,6 +412,19 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
         assert len(document()["layers"]) == 2, document()
         subprocess.run([*editable_args, "3"], check=True, timeout=75)
         print("Editable Smart Object Apply kept its layer ID and retained settings after a PSD reopen.")
+        before_release = document()
+        release_args = [runner, str(port), token_file, exchange, "--release-effect", sys.argv[1]]
+        subprocess.run(release_args, check=True, timeout=75)
+        after = document()
+        assert len(after["layers"]) == 3, after
+        released, _, original = after["layers"]
+        assert released["id"] == after["activeLayer"] == before_release["activeLayer"], after
+        assert (released["name"], released["kind"]) == ("Converted Ink", "Pixel"), after
+        assert original == before_release["layers"][-1], after
+        command("edit.undo")
+        restored = document()
+        assert restored["layers"] == before_release["layers"], restored
+        print("Releasing workspace layers preserved the source and restored the original effect with one Undo.")
 
         def run_format(name, mode, depth, makes_rgb_document=False):
             if makes_rgb_document:

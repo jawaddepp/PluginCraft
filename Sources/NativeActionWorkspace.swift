@@ -28,6 +28,7 @@ final class NativeActionWorkspace: @unchecked Sendable {
         var pixels: Data?
         var renderedFile: URL?
         var editableResult: EditableResult?
+        var releasedResult: ReleasedResult?
     }
 
     struct Source: Sendable {
@@ -38,6 +39,11 @@ final class NativeActionWorkspace: @unchecked Sendable {
     struct EditableResult: Sendable {
         let source: Source
         let layer: EditableLayer
+    }
+
+    struct ReleasedResult: Sendable {
+        let file: URL
+        let layerIndices: [Int]
     }
 
     struct EditableLayer: Encodable, Sendable {
@@ -134,16 +140,31 @@ final class NativeActionWorkspace: @unchecked Sendable {
                 let file = directory.appendingPathComponent("result.png")
                 try Self.checkFile(file, maxBytes: 128 * 1_024 * 1_024)
                 var answer = Answer(result: reply.result, renderedFile: file)
-                if case .object(let value) = reply.result?.value, let claimedIndex = value["resultLayerIndex"] {
-                    guard case .integer(let index) = claimedIndex, index >= 0, index < 32_768,
-                          case .integer(let length) = value["psdBytes"],
-                          (1...Int64(Self.maxPSDBytes)).contains(length) else {
-                        throw WorkspaceFailure("The Photoshop worker returned an invalid Smart Object.")
+                if case .object(let value) = reply.result?.value,
+                   value["resultLayerIndex"] != nil || value["releasedLayerIndices"] != nil {
+                    guard case .integer(let length) = value["psdBytes"], (1...Int64(Self.maxPSDBytes)).contains(length) else {
+                        throw WorkspaceFailure("The Photoshop worker returned an invalid layered result.")
                     }
                     let psd = directory.appendingPathComponent("result.psd")
                     try Self.checkFile(psd, maxBytes: Int(length), exactBytes: Int(length))
-                    answer.editableResult = EditableResult(source: Source(file: psd, layerIndex: Int(index)),
-                                                          layer: try EditableLayer(state: reply.result?.state))
+                    if case .integer(let index) = value["resultLayerIndex"],
+                       (0..<32_768).contains(index), value["releasedLayerIndices"] == nil {
+                        answer.editableResult = EditableResult(source: Source(file: psd, layerIndex: Int(index)),
+                                                              layer: try EditableLayer(state: reply.result?.state))
+                    } else if case .array(let raw) = value["releasedLayerIndices"],
+                              (1...64).contains(raw.count), value["resultLayerIndex"] == nil {
+                        let indices = raw.compactMap { item -> Int? in
+                            guard case .integer(let index) = item, (0..<32_768).contains(index) else { return nil }
+                            return Int(index)
+                        }
+                        guard indices.count == raw.count,
+                              zip(indices, indices.dropFirst()).allSatisfy({ $0.0 < $0.1 }) else {
+                            throw WorkspaceFailure("The Photoshop worker returned invalid released layer indices.")
+                        }
+                        answer.releasedResult = ReleasedResult(file: psd, layerIndices: indices)
+                    } else {
+                        throw WorkspaceFailure("The Photoshop worker returned an invalid layered result.")
+                    }
                 }
                 stop()
                 return answer

@@ -151,12 +151,16 @@ struct PhotoCraftBridge {
         }
 
         func applyNative(_ answer: NativeActionWorkspace.Answer) throws -> JSONValue {
-            if let editable = answer.editableResult, supportsEditable {
-                try applyEditable(editable)
+            if let editable = answer.editableResult, let index = editable.source.layerIndex, supportsEditable {
+                try applyLayered(file: editable.source.file, indices: [index], editable: editable.layer)
                 let settings = editable.layer.generatorSettings
                 var layer: [String: JSONValue] = ["name": .string(editable.layer.name)]
                 layer["generatorSettings"] = settings
                 return .object(["editableLayer": .object(layer)])
+            }
+            if let released = answer.releasedResult, supportsEditable {
+                try applyLayered(file: released.file, indices: released.layerIndices, editable: nil)
+                return .object(["releasedLayers": .boolean(true)])
             }
             guard let file = answer.renderedFile else { throw BridgeFailure("The Photoshop action returned no image.") }
             try FileManager.default.copyItem(at: file, to: output)
@@ -165,14 +169,18 @@ struct PhotoCraftBridge {
             return .boolean(true)
         }
 
-        private func applyEditable(_ editable: NativeActionWorkspace.EditableResult) throws {
+        private func applyLayered(file: URL, indices: [Int], editable: NativeActionWorkspace.EditableLayer?) throws {
             guard applyLock.try() else { throw BridgeFailure("An Apply operation is already in progress.") }
             defer { applyLock.unlock() }
+            let existingEffect = editableLayerID
+            guard editable != nil || existingEffect != nil else {
+                throw BridgeFailure("Only a captured Smart Object can be released into layers.")
+            }
             let control = try PhotoCraftControl(port: bridge.port, tokenFile: bridge.tokenFile, allowsLegacyControl: false)
             try control.requireIdleActions()
             let current: PhotoCraftSnapshot
-            if let editableLayerID {
-                current = try control.activateOriginal(baseline, layerID: editableLayerID, lastResult: nil, allowsEditable: true)
+            if let existingEffect {
+                current = try control.activateOriginal(baseline, layerID: existingEffect, lastResult: nil, allowsEditable: true)
                 guard try current.requireActive().identifiesOriginalVersion(as: baseline) else {
                     throw BridgeFailure("The Smart Object changed in PhotoCraft. Reopen the panel to edit the current version.")
                 }
@@ -181,14 +189,13 @@ struct PhotoCraftBridge {
                                                     input: input, exactSource: exactSource, region: region, using: control)
             }
             let target = try current.requireActive()
-            guard try current.filterFormat() == format, (current.document["resolution"] as? Double) == resolution,
-                  let index = editable.source.layerIndex else {
+            guard try current.filterFormat() == format, (current.document["resolution"] as? Double) == resolution else {
                 throw BridgeFailure("PhotoCraft could not verify the Smart Object's destination.")
             }
             let staged = folder.appendingPathComponent("editable-\(UUID().uuidString).psd")
-            try FileManager.default.copyItem(at: editable.source.file, to: staged)
-            var delivered = false
-            defer { if !delivered { try? FileManager.default.removeItem(at: staged) } }
+            try FileManager.default.copyItem(at: file, to: staged)
+            var retained = false
+            defer { if !retained { try? FileManager.default.removeItem(at: staged) } }
 
             let response = try control.guardedCall("app.open", ["path": staged.path], active: target, layer: current.activeLayer)
             let resultPath = response["path"] as? String ?? staged.resolvingSymlinksInPath().path
@@ -196,26 +203,34 @@ struct PhotoCraftBridge {
             let scratch = imported.active?.path == resultPath ? imported.active : nil
             defer { control.closeScratch(scratch) }
             let layers = Array(imported.topLevelLayers.reversed())
-            guard let opened = scratch, opened.size == processingSize, layers.indices.contains(index),
-                  layers[index]["kind"] as? String == "Smart Object",
-                  (layers[index]["smartSource"] as? [String: Any])?["kind"] as? String == "embedded",
-                  let outputID = layers[index]["id"] as? UInt64, imported.tabs.contains(target) else {
-                throw BridgeFailure("PhotoCraft could not load the editable filter result.")
+            guard let opened = scratch, opened.size == processingSize,
+                  !indices.isEmpty, indices.allSatisfy(layers.indices.contains), imported.tabs.contains(target) else {
+                throw BridgeFailure("PhotoCraft could not load the layered filter result.")
             }
-            let hidden = editableLayerID == nil ? [layerID, lastResult].compactMap { $0 } : []
-            let (copied, after) = try control.copyLayer(outputID, from: opened, to: target, name: editable.layer.name,
-                                                        offset: region?.offset, hiding: hidden, replacing: editableLayerID,
-                                                        sourceSelection: imported.activeLayer, commitID: UUID())
+            let outputs = indices.compactMap { layers[$0]["id"] as? UInt64 }
+            guard outputs.count == indices.count,
+                  let lastIndex = indices.last,
+                  editable == nil || (indices.count == 1 && layers[lastIndex]["kind"] as? String == "Smart Object" &&
+                      (layers[lastIndex]["smartSource"] as? [String: Any])?["kind"] as? String == "embedded") else {
+                throw BridgeFailure("PhotoCraft could not verify the layered filter result.")
+            }
+            let hidden = existingEffect == nil ? [layerID, lastResult].compactMap { $0 } : []
+            let (copied, after) = try control.copyLayers(outputs, from: opened, to: target, name: editable?.name,
+                                                         offset: region?.offset, hiding: hidden,
+                                                         replacing: editable != nil ? existingEffect : nil,
+                                                         releasing: editable == nil ? existingEffect : nil,
+                                                         sourceSelection: imported.activeLayer, commitID: UUID())
             guard let edited = after.active, edited.identifiesSameDocument(as: target), edited.revision > target.revision,
-                  after.activeLayer == copied, (editableLayerID ?? copied) == copied,
-                  after.layer(copied)?["kind"] as? String == "Smart Object" else {
-                throw BridgeFailure("PhotoCraft could not confirm the editable filter result.")
+                  let active = copied.last, after.activeLayer == active, (existingEffect ?? active) == active,
+                  copied.allSatisfy({ after.layer($0) != nil }),
+                  editable == nil || after.layer(active)?["kind"] as? String == "Smart Object" else {
+                throw BridgeFailure("PhotoCraft could not confirm the layered filter result.")
             }
             if let nativeSource { try? FileManager.default.removeItem(at: nativeSource.file) }
-            nativeSource = NativeActionWorkspace.Source(file: staged, layerIndex: index)
-            editableLayerID = copied
+            nativeSource = editable.map { _ in NativeActionWorkspace.Source(file: staged, layerIndex: lastIndex) }
+            retained = nativeSource != nil
+            editableLayerID = editable.map { _ in active }
             baseline = edited
-            delivered = true
         }
 
         func apply() throws {
@@ -934,9 +949,20 @@ private final class PhotoCraftControl {
     func copyLayer(_ id: UInt64, from source: PhotoCraftTab, to destination: PhotoCraftTab, name: String,
                    offset: [Int]? = nil, hiding: [UInt64] = [], replacing: UInt64? = nil,
                    sourceSelection: UInt64? = nil, commitID: UUID? = nil) throws -> (UInt64, PhotoCraftSnapshot) {
+        let (copied, state) = try copyLayers([id], from: source, to: destination, name: name,
+                                             offset: offset, hiding: hiding, replacing: replacing,
+                                             sourceSelection: sourceSelection, commitID: commitID)
+        guard let result = copied.first else { throw BridgeFailure("PhotoCraft did not copy the filter layer.") }
+        return (result, state)
+    }
+
+    func copyLayers(_ ids: [UInt64], from source: PhotoCraftTab, to destination: PhotoCraftTab, name: String? = nil,
+                    offset: [Int]? = nil, hiding: [UInt64] = [], replacing: UInt64? = nil, releasing: UInt64? = nil,
+                    sourceSelection: UInt64? = nil, commitID: UUID? = nil) throws -> ([UInt64], PhotoCraftSnapshot) {
         var params: [String: Any] = [
-            "source": source.index, "document": destination.index, "layers": [id], "name": name,
+            "source": source.index, "document": destination.index, "layers": ids,
         ]
+        params["name"] = name
         params["offset"] = offset
         if supportsGuards == nil { _ = try snapshot() }
         if supportsGuards == true && !hiding.isEmpty { params["pluginCraftHideLayers"] = hiding }
@@ -944,10 +970,14 @@ private final class PhotoCraftControl {
             guard supportsGuards == true else { throw BridgeFailure("Editing a Smart Object requires the matching PhotoCraft patch.") }
             params["pluginCraftReplaceLayer"] = replacing
         }
+        if let releasing {
+            guard supportsGuards == true else { throw BridgeFailure("Releasing Smart Object layers requires the matching PhotoCraft patch.") }
+            params["pluginCraftReleaseLayer"] = releasing
+        }
         let copied = try guardedCommand("layer.copyToDocument", params, documents: [destination], active: source,
-                                        layer: sourceSelection ?? id, commitID: commitID)
-        guard let layers = copied["layers"] as? [UInt64], layers.count == 1, let result = layers.first else {
-            throw BridgeFailure("PhotoCraft could not verify the copied filter layer.")
+                                        layer: sourceSelection ?? ids.first, commitID: commitID)
+        guard let layers = copied["layers"] as? [UInt64], layers.count == ids.count, let result = layers.last else {
+            throw BridgeFailure("PhotoCraft could not verify the copied filter layers.")
         }
         var current = try state(after: copied)
         if supportsGuards == false {
@@ -962,6 +992,6 @@ private final class PhotoCraftControl {
                 current = try state(after: response)
             }
         }
-        return (result, current)
+        return (layers, current)
     }
 }

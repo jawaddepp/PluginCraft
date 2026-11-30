@@ -595,7 +595,14 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                 self.applyInFlight = false
                 switch outcome {
                 case .success(let value):
-                    do { replyHandler(try Self.bridgeValue(value), nil) }
+                    do {
+                        replyHandler(try Self.bridgeValue(value), nil)
+                        if case .object(let result) = value, case .boolean(true) = result["releasedLayers"] {
+                            // The capture belongs to the former Smart Object. A new panel
+                            // opening will capture the newly selected artwork.
+                            DispatchQueue.main.async { self.end(.success(nil)) }
+                        }
+                    }
                     catch { replyHandler(nil, error.localizedDescription) }
                 case .failure(let error): replyHandler(nil, error.localizedDescription)
                 }
@@ -666,6 +673,9 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             switch command {
             case "begin", "finish":
                 guard pixelUpload == nil else { throw PanelError("There is an incomplete Photoshop pixel write.") }
+                if command == "finish", parameters["releaseLayers"] as? Bool == true {
+                    fields["releaseLayers"] = .boolean(true)
+                }
             case "step":
                 guard pixelUpload == nil else { throw PanelError("There is an incomplete Photoshop pixel write.") }
                 let descriptor = try actionFields(parameters["descriptor"])

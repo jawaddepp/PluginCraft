@@ -7,10 +7,10 @@ index 4130022..acbec17 100644
 +plugincraft = []
 diff --git a/apps/photocraft/src/actionjson.rs b/apps/photocraft/src/actionjson.rs
 new file mode 100644
-index 0000000..2ea964c
+index 0000000..58495f5
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson.rs
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,460 @@
 +//! A disposable engine session. Only the host supplies exchange paths.
 +mod adjust;
 +mod assets;
@@ -259,6 +259,7 @@ index 0000000..2ea964c
 +    let mut input = io::stdin().lock();
 +    let mut out = io::stdout().lock();
 +    let mut root_size = None;
++    let mut source_siblings = None;
 +    let mut views = std::collections::HashMap::new();
 +    for _ in 0..512 {
 +        let mut line = String::new();
@@ -306,6 +307,8 @@ index 0000000..2ea964c
 +                        .ok_or("expected sourceLayerIndex")?;
 +                        let layer =
 +                            state.doc.layers.get(index).filter(|l| matches!(l.content, LayerContent::Smart(_))).ok_or("expected source Smart Object")?;
++                        source_siblings =
++                            Some(state.doc.layers.iter().filter(|other| other.id != layer.id).map(|other| other.id).collect::<std::collections::HashSet<_>>());
 +                        s.execute("layer.select", json!({"layer":layer.id.0,"mode":"replace"}))?;
 +                    }
 +                    let d = s.active_mut().ok_or("missing document")?;
@@ -377,7 +380,17 @@ index 0000000..2ea964c
 +                    output.flush()?;
 +                    let mut result = json!({"bytes":encoded.bytes.len()});
 +                    let state = s.active().ok_or("missing document")?;
-+                    if let Some(index) = state.doc.layers.iter().position(|l| Some(l.id) == state.active_layer && matches!(l.content, LayerContent::Smart(_))) {
++                    let smart_index = state.doc.layers.iter().position(|l| Some(l.id) == state.active_layer && matches!(l.content, LayerContent::Smart(_)));
++                    let released = source_siblings.as_ref().filter(|_| req["releaseLayers"] == true).map(|siblings| {
++                        state.doc.layers.iter().enumerate().filter_map(|(index, layer)| (!siblings.contains(&layer.id)).then_some(index)).collect::<Vec<_>>()
++                    });
++                    if let Some(indices) = released.as_ref() {
++                        let active_root = state.active_layer.and_then(|id| state.doc.path_of(id)).and_then(|path| path.first().copied());
++                        if indices.is_empty() || indices.len() > 64 || !active_root.is_some_and(|index| indices.contains(&index)) {
++                            return Err("could not identify the released Photoshop layers".into());
++                        }
++                    }
++                    if smart_index.is_some() || released.is_some() {
 +                        let native =
 +                            photocraft_io::export(&state.doc, "psd", &photocraft_io::ExportOptions { read_linked_files: false, ..Default::default() })?;
 +                        if native.bytes.len() > MAX_NATIVE_BYTES {
@@ -387,7 +400,11 @@ index 0000000..2ea964c
 +                        file.write_all(&native.bytes)?;
 +                        file.flush()?;
 +                        result["psdBytes"] = json!(native.bytes.len());
-+                        result["resultLayerIndex"] = json!(index);
++                        if let Some(indices) = released {
++                            result["releasedLayerIndices"] = json!(indices);
++                        } else if let Some(index) = smart_index {
++                            result["resultLayerIndex"] = json!(index);
++                        }
 +                    }
 +                    result
 +                }
@@ -671,10 +688,10 @@ index 0000000..26f4e08
 +}
 diff --git a/apps/photocraft/src/actionjson/effects.rs b/apps/photocraft/src/actionjson/effects.rs
 new file mode 100644
-index 0000000..40c812c
+index 0000000..b00ad62
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/effects.rs
-@@ -0,0 +1,523 @@
+@@ -0,0 +1,533 @@
 +//! Layer-effect ActionJSON for a private PluginCraft workspace.
 +
 +use photocraft_color::{BlendMode, Color, ColorMode};
@@ -793,7 +810,7 @@ index 0000000..40c812c
 +}
 +
 +fn style_entries(value: &Value) -> Result<Vec<Value>> {
-+    fields(value, &["_obj", "scale", "solidFill", "solidFillMulti", "patternFill", "frameFX"])?;
++    fields(value, &["_obj", "scale", "mode", "solidFill", "solidFillMulti", "patternFill", "frameFX"])?;
 +    if value["_obj"] != "layerEffects" || unit(&value["scale"], "percentUnit", 100., 100.)? != 100. {
 +        return Err(bad("unsupported Layer Effects scale"));
 +    }
@@ -913,13 +930,6 @@ index 0000000..40c812c
 +            }
 +            blending.insert("knockout".into(), json!(value));
 +        }
-+        if let Some(value) = to.get("mode") {
-+            let value = enum_value(value, "blendMode")?;
-+            if !blend_from_str(value).is_some_and(BlendMode::has_psd_equivalent) {
-+                return Err(bad("unsupported layer blend mode"));
-+            }
-+            blending.insert("blend".into(), json!(value));
-+        }
 +        if let Some(value) = to.get("blendRange") {
 +            blending.insert("blendIf".into(), blend_ranges(value)?);
 +        }
@@ -933,6 +943,13 @@ index 0000000..40c812c
 +    } else {
 +        return Ok(None);
 +    };
++    if let Some(value) = to.get("mode").or_else(|| to["layerEffects"].get("mode")) {
++        let value = enum_value(value, "blendMode")?;
++        if !blend_from_str(value).is_some_and(BlendMode::has_psd_equivalent) {
++            return Err(bad("unsupported layer blend mode"));
++        }
++        blending.insert("blend".into(), json!(value));
++    }
 +    if let Some(effects) = style {
 +        s.execute("layer.layerStyle.replace", json!({"layer":layer.0,"effects":effects}))?;
 +    }
@@ -1120,6 +1137,16 @@ index 0000000..40c812c
 +        assert_eq!(style["solidFillMulti"][1]["mode"]["_value"], "multiply");
 +        let blending = photocraft_engine::inspect::layer(layer);
 +        assert_eq!(blending["blendIf"][0]["thisLayer"], json!([0, 0, 0, 255]));
++
++        let direct_style = json!({
++            "_obj":"layerEffects","scale":amount("percentUnit",100.),
++            "mode":{"_enum":"blendMode","_value":"multiply"},
++            "solidFill":overlay("normal")
++        });
++        apply(&mut s, id, &direct_style).unwrap();
++        let layer = s.active().unwrap().doc.layer(id).unwrap();
++        assert_eq!(layer.blend, BlendMode::Multiply);
++        assert_eq!(get(layer).unwrap()["solidFill"]["mode"]["_value"], "normal");
 +    }
 +
 +    #[test]
@@ -1200,10 +1227,10 @@ index 0000000..40c812c
 +}
 diff --git a/apps/photocraft/src/actionjson/mapper.rs b/apps/photocraft/src/actionjson/mapper.rs
 new file mode 100644
-index 0000000..00bf7c2
+index 0000000..ee3edde
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/mapper.rs
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,334 @@
 +//! Translate supported Photoshop Action Manager JSON into PhotoCraft commands. The caller
 +//! chooses an isolated session and owns its document lifecycle and publication.
 +
@@ -1247,6 +1274,7 @@ index 0000000..00bf7c2
 +            Some(("layer.smartObjects.editContents", json!({})))
 +        }
 +        "copyToLayer" if action_fields(descriptor, &[]) => Some(("layer.new.layerViaCopy", json!({}))),
++        "invert" if action_fields(descriptor, &[]) => Some(("image.adjustments.invert", json!({}))),
 +        "rasterizeLayer" if action_fields(descriptor, &["_target"]) => active_target(descriptor, "layer").then(|| ("layer.rasterize.layer", json!({}))),
 +        "mergeLayersNew" if action_fields(descriptor, &[]) => Some(("layer.mergeLayers", json!({}))),
 +        "applyLocking" if action_fields(descriptor, &["_target", "layerLocking"]) && active_target(descriptor, "layer") => {
@@ -1259,7 +1287,9 @@ index 0000000..00bf7c2
 +                locking["protectTransparency"].as_bool().map(|locked| ("layer.lockLayers", json!({"transparency": locked})))
 +            }
 +        }
-+        "gaussianBlur" | "unsharpMask" => filter(descriptor, name),
++        "gaussianBlur" | "surfaceBlur" | "unsharpMask" => filter(descriptor, name),
++        "oilPaint" => oil_paint(descriptor),
++        "blackAndWhite" => black_and_white(descriptor),
 +        "canvasSize" => canvas_size(descriptor),
 +        "convertToProfile" => convert_profile(descriptor),
 +        "transform" => transform(descriptor),
@@ -1408,6 +1438,10 @@ index 0000000..00bf7c2
 +    let radius = unit_value(&descriptor["radius"], "pixelsUnit")?;
 +    match name {
 +        "gaussianBlur" if action_fields(descriptor, &["radius"]) => Some(("filter.blur.gaussianBlur", json!({"radius": radius}))),
++        "surfaceBlur" if action_fields(descriptor, &["radius", "threshold"]) && (1.0..=100.0).contains(&radius) => {
++            let threshold = descriptor.get("threshold")?.as_u64().filter(|value| (2..=255).contains(value))?;
++            Some(("filter.blur.surfaceBlur", json!({"radius":radius,"threshold":threshold})))
++        }
 +        "unsharpMask" if action_fields(descriptor, &["radius", "amount", "threshold"]) => {
 +            let amount = unit_value(&descriptor["amount"], "percentUnit")?;
 +            let threshold = descriptor["threshold"].as_u64()?;
@@ -1415,6 +1449,49 @@ index 0000000..00bf7c2
 +        }
 +        _ => None,
 +    }
++}
++
++fn oil_paint(descriptor: &Value) -> Option<(&'static str, Value)> {
++    if !action_fields(descriptor, &["lightingOn", "stylization", "cleanliness", "brushScale", "microBrush", "lightDirection", "specularity"]) {
++        return None;
++    }
++    let parameter = |key: &str, minimum| descriptor.get(key)?.as_f64().filter(|value| (minimum..=10.0).contains(value));
++    let angle = descriptor.get("lightDirection")?.as_i64().filter(|value| (-180..=180).contains(value))?;
++    Some((
++        "filter.stylize.oilPaint",
++        json!({
++            "lighting": descriptor.get("lightingOn")?.as_bool()?,
++            "stylization": parameter("stylization", 0.1)?,
++            "cleanliness": parameter("cleanliness", 0.0)?,
++            "scale": parameter("brushScale", 0.1)?,
++            "bristleDetail": parameter("microBrush", 0.0)?,
++            "angle": angle,
++            "shine": parameter("specularity", 0.0)?,
++        }),
++    ))
++}
++
++fn black_and_white(descriptor: &Value) -> Option<(&'static str, Value)> {
++    if !action_fields(descriptor, &["presetKind", "red", "yellow", "grain", "cyan", "blue", "magenta", "useTint", "tintColor"])
++        || !matches!(enum_value(descriptor.get("presetKind")?, "presetKindType")?, "presetKindDefault" | "presetKindCustom")
++    {
++        return None;
++    }
++    let weight = |key: &str| descriptor.get(key)?.as_i64().filter(|value| (-200..=300).contains(value));
++    let tint_color = descriptor.get("tintColor")?;
++    if !fields(tint_color, &["_obj", "red", "grain", "blue"]) || tint_color["_obj"] != "RGBColor" {
++        return None;
++    }
++    let sample = |key: &str| tint_color.get(key)?.as_f64().filter(|value| (0.0..=255.0).contains(value)).map(|value| value / 255.0);
++    Some((
++        "image.adjustments.blackWhite",
++        json!({
++            "reds":weight("red")?, "yellows":weight("yellow")?, "greens":weight("grain")?,
++            "cyans":weight("cyan")?, "blues":weight("blue")?, "magentas":weight("magenta")?,
++            "tint":descriptor.get("useTint")?.as_bool()?,
++            "tintColor":[sample("red")?, sample("grain")?, sample("blue")?],
++        }),
++    ))
 +}
 +
 +fn canvas_size(descriptor: &Value) -> Option<(&'static str, Value)> {
@@ -1490,10 +1567,10 @@ index 0000000..00bf7c2
 +mod tests;
 diff --git a/apps/photocraft/src/actionjson/mapper/tests.rs b/apps/photocraft/src/actionjson/mapper/tests.rs
 new file mode 100644
-index 0000000..73a4da9
+index 0000000..529e507
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/mapper/tests.rs
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,197 @@
 +use super::translate;
 +use photocraft_engine::{Session, doc::LayerContent, inspect};
 +use serde_json::{Value, json};
@@ -1540,6 +1617,8 @@ index 0000000..73a4da9
 +
 +#[test]
 +fn verifies_observed_command_shapes_and_rejects_unknown_effects_or_targets() {
++    assert_eq!(translate(&json!({"_obj":"invert","_isCommand":true})).unwrap(), ("image.adjustments.invert", json!({})));
++    assert!(translate(&json!({"_obj":"invert","_target":[target("document")]})).is_err());
 +    assert_eq!(
 +        translate(&transform()).unwrap(),
 +        (
@@ -1563,6 +1642,78 @@ index 0000000..73a4da9
 +        json!({"_obj":"newPlacedLayer","_options":{"dialogOptions":"display"}}),
 +    ] {
 +        assert!(translate(&rejected).is_err(), "{rejected}");
++    }
++}
++
++#[test]
++fn maps_oil_paint_settings_to_the_native_filter() {
++    let descriptor = json!({
++        "_obj":"oilPaint", "_isCommand":true, "lightingOn":false, "stylization":0.1, "cleanliness":0.0,
++        "brushScale":0.1, "microBrush":0.0, "lightDirection":-60, "specularity":1.3
++    });
++    assert_eq!(
++        translate(&descriptor).unwrap(),
++        (
++            "filter.stylize.oilPaint",
++            json!({
++                "lighting":false, "stylization":0.1, "cleanliness":0.0, "scale":0.1,
++                "bristleDetail":0.0, "angle":-60, "shine":1.3
++            })
++        )
++    );
++    for (key, value) in [
++        ("_target", json!([target("document")])),
++        ("lightingOn", json!(1)),
++        ("brushScale", pixel(1)),
++        ("microBrush", json!(11.0)),
++        ("lightDirection", json!(45.5)),
++    ] {
++        let mut invalid = descriptor.clone();
++        invalid[key] = value;
++        assert!(translate(&invalid).is_err(), "{invalid}");
++    }
++}
++
++#[test]
++fn maps_surface_blur_settings_to_the_native_filter() {
++    let descriptor = json!({"_obj":"surfaceBlur","radius":pixel(5),"threshold":15,"_isCommand":true});
++    assert_eq!(translate(&descriptor).unwrap(), ("filter.blur.surfaceBlur", json!({"radius":5.0,"threshold":15})));
++    for (key, value) in
++        [("radius", percent(5.0)), ("radius", pixel(102)), ("threshold", json!(1)), ("threshold", json!(15.5)), ("_target", json!([target("document")]))]
++    {
++        let mut invalid = descriptor.clone();
++        invalid[key] = value;
++        assert!(translate(&invalid).is_err(), "{invalid}");
++    }
++}
++
++#[test]
++fn maps_black_and_white_settings_to_the_native_adjustment() {
++    let descriptor = json!({
++        "_obj":"blackAndWhite", "_isCommand":true, "presetKind":{"_enum":"presetKindType","_value":"presetKindDefault"},
++        "red":40, "yellow":60, "grain":40, "cyan":60, "blue":20, "magenta":80, "useTint":false,
++        "tintColor":{"_obj":"RGBColor","red":225.125,"grain":211.5,"blue":179.75}
++    });
++    assert_eq!(
++        translate(&descriptor).unwrap(),
++        (
++            "image.adjustments.blackWhite",
++            json!({
++                "reds":40,"yellows":60,"greens":40,"cyans":60,"blues":20,"magentas":80,"tint":false,
++                "tintColor":[225.125/255.0,211.5/255.0,179.75/255.0]
++            })
++        )
++    );
++    for (key, value) in [
++        ("_target", json!([target("document")])),
++        ("presetKind", json!({"_enum":"presetKindType","_value":"presetKindUserDefined"})),
++        ("red", json!(301)),
++        ("useTint", json!(1)),
++        ("tintColor", json!({"_obj":"CMYKColor","red":0,"grain":0,"blue":0})),
++    ] {
++        let mut invalid = descriptor.clone();
++        invalid[key] = value;
++        assert!(translate(&invalid).is_err(), "{invalid}");
 +    }
 +}
 +
@@ -2173,11 +2324,17 @@ index 59bd768..7b703a1 100644
 +}
 +
 diff --git a/crates/engine/src/cmd/layer_copy_cmds.rs b/crates/engine/src/cmd/layer_copy_cmds.rs
-index f8a4f06..b150dbc 100644
+index f8a4f06..3307341 100644
 --- a/crates/engine/src/cmd/layer_copy_cmds.rs
 +++ b/crates/engine/src/cmd/layer_copy_cmds.rs
-@@ -213,0 +214,37 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -213,0 +214,55 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
 +    copy_layers_to_document(s, p, &[], None)
++}
++
++#[derive(Clone, Copy)]
++enum PluginCraftReplacement {
++    SmartObject(LayerId),
++    ReleasedLayers(LayerId),
 +}
 +
 +impl Session {
@@ -2188,7 +2345,19 @@ index f8a4f06..b150dbc 100644
 +        }
 +        self.precheck(CMD, params)?;
 +        let before = self.active_layer_stamp();
-+        let result = copy_layers_to_document(self, params, &[], Some(target));
++        let result = copy_layers_to_document(self, params, &[], Some(PluginCraftReplacement::SmartObject(target)));
++        self.note_layer_change(before);
++        result
++    }
++
++    /// Replace a guarded Smart Object with the layers released by a Photoshop action.
++    pub fn release_plugincraft_result(&mut self, params: &Value, target: LayerId) -> Result<Value> {
++        if let Some(authorize) = self.authorize {
++            authorize(CMD, params)?;
++        }
++        self.precheck(CMD, params)?;
++        let before = self.active_layer_stamp();
++        let result = copy_layers_to_document(self, params, &[], Some(PluginCraftReplacement::ReleasedLayers(target)));
 +        self.note_layer_change(before);
 +        result
 +    }
@@ -2213,14 +2382,22 @@ index f8a4f06..b150dbc 100644
 +    }
 +}
 +
-+fn copy_layers_to_document(s: &mut Session, p: &Value, hide: &[LayerId], replace: Option<LayerId>) -> Result<Value> {
-@@ -252,0 +290,15 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
-+    if let Some(target) = replace {
++fn copy_layers_to_document(s: &mut Session, p: &Value, hide: &[LayerId], replace: Option<PluginCraftReplacement>) -> Result<Value> {
+@@ -252,0 +308,23 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
++    if let Some(PluginCraftReplacement::SmartObject(target)) = replace {
 +        let [id] = ids.as_slice() else { return Err(bad("expected one editable result")) };
 +        let smart = |doc: &Document, id| doc.layer(id).is_some_and(|l| matches!(l.content, LayerContent::Smart(_)));
 +        if selection_only || !smart(&sdoc, *id) || !smart(&ddoc, target) {
 +            return Err(bad("replacement requires two Smart Objects"));
 +        }
++    }
++    if let Some(PluginCraftReplacement::ReleasedLayers(target)) = replace
++        && (selection_only
++            || ids.len() > 64
++            || !ids.iter().all(|id| sdoc.layers.iter().any(|layer| layer.id == *id))
++            || !ddoc.layers.iter().any(|layer| layer.id == target && matches!(layer.content, LayerContent::Smart(_))))
++    {
++        return Err(bad("releasing a PluginCraft result requires top-level layers and a top-level destination Smart Object"));
 +    }
 +    if !hide.is_empty()
 +        && (selection_only
@@ -2230,25 +2407,30 @@ index f8a4f06..b150dbc 100644
 +    {
 +        return Err(bad("PluginCraft needs one raster or Smart Object result and top-level destination pixel layers"));
 +    }
-@@ -286,0 +339 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -286,0 +365 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
 +    crate::smart_cmds::embed_psd_smart_sources(&sdoc.metadata, &mut copies.layers);
-@@ -313,0 +367,3 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -313,0 +393,3 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
 +    if (replace.is_some() || !hide.is_empty()) && sdoc.patterns.iter().any(|p| ddoc.patterns.iter().any(|d| d.id == p.id && d != p)) {
 +        return Err(bad("PluginCraft result conflicts with a destination pattern"));
 +    }
-@@ -317 +373 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -317 +399,6 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
 -    let label = if ids.len() == 1 { "Duplicate Layer" } else { "Duplicate Layers" };
-+    let label = if replace.is_some() { "Update Smart Object" } else if ids.len() == 1 { "Duplicate Layer" } else { "Duplicate Layers" };
-@@ -318,0 +375,6 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
++    let label = match replace {
++        Some(PluginCraftReplacement::SmartObject(_)) => "Update Smart Object",
++        Some(PluginCraftReplacement::ReleasedLayers(_)) => "Release Smart Object Layers",
++        None if ids.len() == 1 => "Duplicate Layer",
++        None => "Duplicate Layers",
++    };
+@@ -318,0 +406,6 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
 +        // The result and visibility changes commit together. If adapting or inserting the result
 +        // fails, the original content and visibility survive.
 +        for id in hide {
 +            let layer = doc.layer_mut(*id).ok_or(EngineError::NoLayer(*id))?;
 +            layer.visible = false;
 +        }
-@@ -321 +383,14 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -321 +414,26 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
 -        let mut above = *active;
-+        if let Some(target) = replace {
++        if let Some(PluginCraftReplacement::SmartObject(target)) = replace {
 +            let incoming = copies.layers.pop().ok_or_else(|| bad("missing editable result"))?;
 +            let existing = doc.layer_mut(target).ok_or(EngineError::NoLayer(target))?;
 +            // The guarded workspace uses destination coordinates. A new render may
@@ -2259,10 +2441,22 @@ index f8a4f06..b150dbc 100644
 +            *active = Some(target);
 +            return Ok(vec![target]);
 +        }
++        if let Some(PluginCraftReplacement::ReleasedLayers(target)) = replace {
++            let index = doc.layers.iter().position(|layer| layer.id == target).ok_or(EngineError::NoLayer(target))?;
++            let top = copies.layers.last_mut().ok_or_else(|| bad("missing released layers"))?;
++            // The outer effect's ID follows the top result. Other roots and all
++            // children have independent IDs from the copy.
++            top.id = target;
++            let released = copies.layers.iter().map(|layer| layer.id).collect();
++            doc.layers.splice(index..=index, copies.layers);
++            crate::layer_multi_cmds::check_group_depth(doc, "Release Smart Object Layers")?;
++            *active = Some(target);
++            return Ok(released);
++        }
 +        // A destination selection can change without editing the document. Keep the result at
 +        // the replaced layer's stack location even if a different layer is now selected there.
 +        let mut above = hide.last().copied().or(*active);
-@@ -391,0 +467 @@ pub(crate) fn duplicate_to_new_document(s: &mut Session, p: &Value) -> Result<Va
+@@ -391,0 +510 @@ pub(crate) fn duplicate_to_new_document(s: &mut Session, p: &Value) -> Result<Va
 +    crate::smart_cmds::embed_psd_smart_sources(&sdoc.metadata, &mut nd.layers);
 diff --git a/crates/engine/src/cmd/layer_copy_cmds/tests.rs b/crates/engine/src/cmd/layer_copy_cmds/tests.rs
 index ba97625..26956e5 100644
@@ -2570,10 +2764,10 @@ index 722e8b5..cb20196 100644
 +    }
 +
 diff --git a/crates/engine/tests/it/smart_duplicates.rs b/crates/engine/tests/it/smart_duplicates.rs
-index 554fd23..dafeefd 100644
+index 554fd23..f0145ff 100644
 --- a/crates/engine/tests/it/smart_duplicates.rs
 +++ b/crates/engine/tests/it/smart_duplicates.rs
-@@ -298,0 +299,35 @@ fn photoshop_placed_copies_import_as_shared_instances() {
+@@ -298,0 +299,74 @@ fn photoshop_placed_copies_import_as_shared_instances() {
 +
 +#[test]
 +fn plugincraft_replaces_only_target_in_one_undo_step() {
@@ -2606,6 +2800,45 @@ index 554fd23..dafeefd 100644
 +    let LayerContent::Smart(effect) = &reopened_layer.content else { panic!("expected editable effect") };
 +    assert_eq!(effect.smart_filters.len(), 1);
 +    assert!(source_bytes(&reopened.metadata, &effect.source).is_some());
++    assert!(s.undo());
++    assert_eq!(s.active().unwrap().doc, before);
++}
++
++#[test]
++fn plugincraft_releases_ordered_layers_at_the_captured_effect_slot() {
++    let (mut s, effect, unrelated) = session(8);
++    let before = s.active().unwrap().doc.clone();
++    s.execute("file.new", json!({"name":"Released result","width":8,"height":6,"background":"transparent"})).unwrap();
++    let paint_id = s.execute("layer.new.layer", json!({"name":"Ink Bottom"})).unwrap()["layer"].as_u64().unwrap();
++    paint(&mut s, [0.0, 0.5, 1.0, 1.0]);
++    let (group_id, top_id) = s
++        .edit("Fixture layers", |doc, active| {
++            let bottom = doc.remove(LayerId(paint_id)).unwrap();
++            let mut top = bottom.duplicate();
++            top.name = "Ink Top".into();
++            let group = Layer::group("Ink Group", vec![bottom]);
++            let ids = (group.id.0, top.id.0);
++            *active = Some(top.id);
++            doc.layers.extend([group, top]);
++            Ok(ids)
++        })
++        .unwrap();
++    let nested = json!({"source":1,"document":0,"layers":[paint_id]});
++    assert!(s.release_plugincraft_result(&nested, LayerId(effect)).is_err());
++    assert_eq!(s.documents()[0].doc, before);
++
++    let params = json!({"source":1,"document":0,"layers":[top_id,group_id]});
++    let result = s.release_plugincraft_result(&params, LayerId(effect)).unwrap();
++    let output = result["layers"].as_array().unwrap();
++    assert_eq!(output.len(), 2);
++    assert_eq!(output[1], effect);
++    let after = s.active().unwrap();
++    assert_eq!(after.active_layer, Some(LayerId(effect)));
++    let slot = before.layers.iter().position(|layer| layer.id.0 == effect).unwrap();
++    assert_eq!(after.doc.layers[slot].name, "Ink Group");
++    assert_eq!(after.doc.layers[slot].children().unwrap()[0].name, "Ink Bottom");
++    assert_eq!(after.doc.layers[slot + 1].name, "Ink Top");
++    assert_eq!(after.doc.layer(LayerId(unrelated)), before.layer(LayerId(unrelated)));
 +    assert!(s.undo());
 +    assert_eq!(s.active().unwrap().doc, before);
 +}
@@ -2936,10 +3169,10 @@ index 5d73b00..a370e76 100644
 +            .collect()
 diff --git a/crates/ui-egui/src/control/plugincraft.rs b/crates/ui-egui/src/control/plugincraft.rs
 new file mode 100644
-index 0000000..aec9017
+index 0000000..03c6cde
 --- /dev/null
 +++ b/crates/ui-egui/src/control/plugincraft.rs
-@@ -0,0 +1,306 @@
+@@ -0,0 +1,319 @@
 +//! Atomic compare-and-edit handoff for the embedded PluginCraft host.
 +
 +use super::inspect::plugincraft_content_stamps;
@@ -2997,18 +3230,26 @@ index 0000000..aec9017
 +
 +pub(super) fn execute(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRequest, id: &str, params: &mut Value, wait: bool) -> Option<Outcome> {
 +    let replace = params.as_object_mut().and_then(|fields| fields.remove("pluginCraftReplaceLayer"));
++    let release = params.as_object_mut().and_then(|fields| fields.remove("pluginCraftReleaseLayer"));
 +    let hide = params.as_object_mut().and_then(|fields| fields.remove("pluginCraftHideLayers"));
 +    let unsaved = params.as_object_mut().and_then(|fields| fields.remove("pluginCraftUnsaved"));
 +    let guard = match Guard::read(ctx, &req.params) {
 +        Ok(Some(guard)) if req.method == "engine.execute" => guard,
 +        Ok(Some(_)) => return Some(err("PluginCraft command guards require engine.execute.")),
-+        Ok(None) if replace.is_none() && hide.is_none() && unsaved.is_none() && req.params.get("pluginCraftCommitID").is_none() => return None,
++        Ok(None) if replace.is_none() && release.is_none() && hide.is_none() && unsaved.is_none() && req.params.get("pluginCraftCommitID").is_none() => {
++            return None;
++        }
 +        Ok(None) => return Some(err("This PluginCraft operation requires a document guard.")),
 +        Err(error) => return Some(err(error)),
 +    };
 +    let replace = match replace {
-+        Some(value) if id == "layer.copyToDocument" && hide.is_none() && value.as_u64().is_some() => value.as_u64().map(LayerId),
++        Some(value) if id == "layer.copyToDocument" && release.is_none() && hide.is_none() && value.as_u64().is_some() => value.as_u64().map(LayerId),
 +        Some(_) => return Some(err("Invalid PluginCraft replacement target.")),
++        None => None,
++    };
++    let release = match release {
++        Some(value) if id == "layer.copyToDocument" && hide.is_none() && value.as_u64().is_some() => value.as_u64().map(LayerId),
++        Some(_) => return Some(err("Invalid PluginCraft release target.")),
 +        None => None,
 +    };
 +    if hide.is_some() && id != "layer.copyToDocument" {
@@ -3022,7 +3263,7 @@ index 0000000..aec9017
 +        Err(error) => return Some(err(error)),
 +    };
 +    if let Some(commit_id) = commit_id {
-+        if replace.is_none() && hide.is_none() && unsaved.is_none() {
++        if replace.is_none() && release.is_none() && hide.is_none() && unsaved.is_none() {
 +            return Some(err("A PluginCraft commit ID requires a final result copy or duplicate."));
 +        }
 +        match replay(ctx, commit_id, &req.params) {
@@ -3045,6 +3286,11 @@ index 0000000..aec9017
 +        guard.covers_command(app, id, params)?;
 +        if let Some(target) = replace {
 +            let result = app.session.replace_plugincraft_result(params, target).map_err(|e| e.to_string())?;
++            app.sync_views();
++            return Ok(result_state(app, ctx, result));
++        }
++        if let Some(target) = release {
++            let result = app.session.release_plugincraft_result(params, target).map_err(|e| e.to_string())?;
 +            app.sync_views();
 +            return Ok(result_state(app, ctx, result));
 +        }
