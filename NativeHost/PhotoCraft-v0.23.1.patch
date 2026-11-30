@@ -34,6 +34,26 @@ index aea0057..22d9348 100644
 +                }
 +                continue;
 +            }
+diff --git a/crates/engine/src/doc_state.rs b/crates/engine/src/doc_state.rs
+index 5137fa8..d004c7f 100644
+--- a/crates/engine/src/doc_state.rs
++++ b/crates/engine/src/doc_state.rs
+@@ -0,0 +1,2 @@
++use std::sync::atomic::{AtomicU64, Ordering};
++
+@@ -2,0 +5,2 @@ use super::{Arc, Document, History, LayerId, LayerTarget, channel_cmds, float_cm
++static NEXT_OPEN_STAMP: AtomicU64 = AtomicU64::new(1);
++
+@@ -5,0 +10 @@ pub struct DocState {
++    open_stamp: u64,
+@@ -74,0 +80,5 @@ impl DocState {
++    /// Process-local identity for this open document, independent of the persisted document ID.
++    pub fn open_stamp(&self) -> u64 {
++        self.open_stamp
++    }
++
+@@ -103,0 +114 @@ impl DocState {
++            open_stamp: NEXT_OPEN_STAMP.fetch_add(1, Ordering::Relaxed),
 diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
 index a8cf267..3543c8a 100644
 --- a/crates/ui-egui/src/app.rs
@@ -172,15 +192,16 @@ index 0000000..a665b39
 +    }
 +}
 diff --git a/crates/ui-egui/src/control/inspect.rs b/crates/ui-egui/src/control/inspect.rs
-index 5d73b00..7c32fb1 100644
+index 5d73b00..7d3bd9e 100644
 --- a/crates/ui-egui/src/control/inspect.rs
 +++ b/crates/ui-egui/src/control/inspect.rs
 @@ -35 +35 @@ pub fn inspect(app: &PhotocraftApp, ctx: &egui::Context) -> Value {
 -    json!({
 +    let mut inspection = json!({
-@@ -138,0 +139,43 @@ pub fn inspect(app: &PhotocraftApp, ctx: &egui::Context) -> Value {
+@@ -138,0 +139,44 @@ pub fn inspect(app: &PhotocraftApp, ctx: &egui::Context) -> Value {
 +    });
 +    if std::env::var_os("PLUGINCRAFT_HOST_COMMAND_FILE").is_some() {
++        inspection["pluginCraftOpenStamps"] = json!(app.session.documents().iter().map(photocraft_engine::DocState::open_stamp).collect::<Vec<_>>());
 +        inspection["pluginCraftContentStamps"] = json!(plugincraft_content_stamps(app, ctx));
 +    }
 +    inspection

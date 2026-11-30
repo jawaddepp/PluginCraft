@@ -95,8 +95,14 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
     root = Path(directory).resolve()
     exchange = root / "Exchange"
     exchange.mkdir()
-    fixture(exchange / "Reselected.png")
-    fixture(exchange / "Edited.png")
+    cases = {
+        "Reselected.png": "reselect",
+        "Unrelated.png": "visibility",
+        "Edited.png": "pixels",
+        "Reopened.png": "reopen",
+    }
+    for name in cases:
+        fixture(exchange / name)
     harness = root / "main.swift"
     harness.write_text(HARNESS)
     runner = root / "bridge-smoke"
@@ -141,40 +147,66 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
         def document():
             return control(port, token, "ui.inspect")["document"]
 
-        for name, edit_pixels in [("Reselected.png", False), ("Edited.png", True)]:
+        for name, change in cases.items():
             control(port, token, "app.open", {"path": name})
+            source = document()["activeLayer"]
+            unrelated = None
+            if change == "visibility":
+                unrelated = command("layer.duplicate", {"layer": source, "name": "Unrelated"})["layer"]
+                command("layer.select", {"layer": source})
             base = document()
-            source = base["activeLayer"]
             with subprocess.Popen([runner, str(port), token_file, exchange], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
                 try:
                     assert select.select([run.stdout], [], [], 40)[0], "Bridge did not open its filter callback."
                     ready = run.stdout.readline()
                     assert ready == "ready\n", run.stderr.read()
-                    if edit_pixels:
+                    if change == "pixels":
                         command("image.adjustments.invert")
+                    elif change == "visibility":
+                        command("layer.setProps", {"layer": unrelated, "visible": False})
+                    elif change == "reopen":
+                        command("file.close", {"save": "ask"})
+                        control(port, token, "app.open", {"path": name})
                     else:
                         command("layer.select", {"layer": source})
                     changed = document()
-                    assert changed["revision"] > base["revision"] and changed["activeLayer"] == source, changed
-                    assert (changed["history"] != base["history"]) == edit_pixels, changed
+                    if change == "reopen":
+                        assert changed["name"] == base["name"] and changed["history"] == base["history"], changed
+                    else:
+                        assert changed["revision"] > base["revision"] and changed["activeLayer"] == source, changed
+                        if unrelated is not None:
+                            before = {layer["id"]: layer for layer in base["layers"]}
+                            current = {layer["id"]: layer for layer in changed["layers"]}
+                            assert current[source] == before[source], changed
+                            assert before[unrelated]["visible"] and not current[unrelated]["visible"], changed
+                        else:
+                            assert (changed["history"] != base["history"]) == (change == "pixels"), changed
                     _, error = run.communicate("apply\n", timeout=40)
                 finally:
                     if run.poll() is None:
                         run.kill()
             after = document()
-            if edit_pixels:
-                assert run.returncode == 2 and after == changed, (run.returncode, error, after)
+            if change in ("pixels", "reopen"):
+                assert run.returncode == 2 and after == changed, (name, run.returncode, error, after)
             else:
-                assert run.returncode == 0, error
-                result, original = after["layers"]
+                assert run.returncode == 0, (name, error)
+                layers = after["layers"]
+                assert len(layers) == len(changed["layers"]) + 1, after
+                original_index = next(index for index, layer in enumerate(layers) if layer["id"] == source)
+                assert original_index > 0 and not layers[original_index]["visible"], after
+                result = layers[original_index - 1]
                 assert result["id"] == after["activeLayer"] and result["name"].endswith("— Bridge Smoke Test"), after
-                assert original["id"] == source and not original["visible"] and result["visible"], after
-                control(port, token, "app.save", {"path": "Verified.png"})
-                actual = subprocess.check_output([runner, "--read-result", exchange / "Verified.png"], text=True)
+                assert result["visible"], after
+                if unrelated is not None:
+                    other = next(layer for layer in layers if layer["id"] == unrelated)
+                    assert not other["visible"], after
+                verified = "Verified-" + name
+                control(port, token, "app.save", {"path": verified})
+                actual = subprocess.check_output([runner, "--read-result", exchange / verified], text=True)
                 assert actual.strip() == "213,100,200,255", actual
 
-        print("PhotoCraft applied the result after reselecting the layer, preserved its exact RGBA, and rejected a stale filter after a pixel edit.")
+        print("PhotoCraft applied exact RGBA after reselecting or hiding another layer, and rejected stale output after editing the source or reopening the file.")
     except Exception:
         print(log_path.read_text(), file=sys.stderr)
         raise

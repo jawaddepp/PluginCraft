@@ -31,39 +31,23 @@ struct PhotoCraftBridge {
         )
         let source = folder.appendingPathComponent("source.png")
         let output = folder.appendingPathComponent("result.png")
-        let draftName = "PluginCraft Input \(transaction)"
         var openedOutputPath: String?
         defer { try? FileManager.default.removeItem(at: folder) }
         defer {
-            control.closeScratch(named: draftName)
             if let openedOutputPath {
                 control.closeScratch(path: openedOutputPath)
             }
         }
 
-        // Duplicating to New takes a snapshot without changing the original document's history.
-        let duplicate = try control.command("layer.duplicate", [
-            "layer": sourceLayerID,
-            "document": "new",
-            "documentName": draftName,
-        ])
-        let draft = try control.snapshot()
-        guard draft.active?.name == draftName,
-              draft.active?.index == duplicate["document"] as? Int,
-              draft.document["activeLayer"] as? UInt64 == duplicate["layer"] as? UInt64 else {
-            throw BridgeFailure("The active document changed during the handoff. Run the filter again.")
-        }
-        _ = try control.call("app.save", ["path": "\(transaction)/source.png"])
-        try validatePNG(source, size: original.size)
-        control.closeScratch(named: draftName)
-        _ = try control.activateOriginal(original, initialDocument: initial.document)
+        try exportLayer(sourceLayerID, size: original.size, to: source, using: control)
+        _ = try verifiedTarget(original, layerID: sourceLayerID, input: source, using: control)
 
         guard try filter(source, output) else { return false }
         try validatePNG(output, size: original.size)
         // PhotoCraft closes idle control connections while a panel is open.
         control = try PhotoCraftControl(port: port, tokenFile: tokenFile)
         try control.requireIdleActions()
-        let target = try control.activateOriginal(original, initialDocument: initial.document)
+        let target = try verifiedTarget(original, layerID: sourceLayerID, input: source, using: control)
         let response = try control.call("app.open", ["path": "\(transaction)/result.png"])
         let resultPath = response["path"] as? String ?? output.resolvingSymlinksInPath().path
         openedOutputPath = resultPath
@@ -89,6 +73,45 @@ struct PhotoCraftBridge {
         // Retain the source as a hidden layer so semitransparent pixels don't composite twice.
         _ = try control.command("layer.setProps", ["layer": sourceLayerID, "visible": false])
         return true
+    }
+
+    private func verifiedTarget(_ original: PhotoCraftTab, layerID: UInt64, input: URL,
+                                using control: PhotoCraftControl) throws -> PhotoCraftTab {
+        let current = try control.activateOriginal(original, layerID: layerID)
+        if current.identifiesOriginalVersion(as: original) { return current }
+
+        // A visibility change on another layer changes the document but may leave the source
+        // intact. Compare the pixels the plug-in actually received before accepting a newer edit.
+        let fresh = input.deletingLastPathComponent().appendingPathComponent("current-source.png")
+        try exportLayer(layerID, size: original.size, to: fresh, using: control)
+        let confirmed = try control.activateOriginal(current, layerID: layerID)
+        guard confirmed.identifiesOriginalVersion(as: current) else {
+            throw BridgeFailure("The document changed while PhotoCraft checked the original layer. Run the filter again.")
+        }
+        guard try UXPPixels(input: input).rgba == UXPPixels(input: fresh).rgba else {
+            throw BridgeFailure("The original layer’s pixels changed while the filter was open. Run it again on the updated layer.")
+        }
+        return confirmed
+    }
+
+    private func exportLayer(_ layerID: UInt64, size: [Int], to file: URL,
+                             using control: PhotoCraftControl) throws {
+        // Duplicating to New captures just this layer and keeps the original document's history.
+        let draftName = "PluginCraft Input \(UUID().uuidString)"
+        defer { control.closeScratch(named: draftName) }
+        let duplicate = try control.command("layer.duplicate", [
+            "layer": layerID,
+            "document": "new",
+            "documentName": draftName,
+        ])
+        let draft = try control.snapshot()
+        guard draft.active?.name == draftName,
+              draft.active?.index == duplicate["document"] as? Int,
+              draft.activeLayer == duplicate["layer"] as? UInt64 else {
+            throw BridgeFailure("The active document changed during the handoff. Run the filter again.")
+        }
+        _ = try control.call("app.save", ["path": file.path])
+        try validatePNG(file, size: size)
     }
 
     private func validatePNG(_ file: URL, size: [Int]) throws {
@@ -118,8 +141,9 @@ private struct PhotoCraftTab: Equatable {
     let revision: UInt64
     let dirty: Bool
     let contentStamp: UInt64?
+    let openStamp: UInt64?
 
-    init?(_ data: [String: Any], contentStamp: UInt64?) {
+    init?(_ data: [String: Any], contentStamp: UInt64?, openStamp: UInt64?) {
         guard let index = data["index"] as? Int, let name = data["name"] as? String,
               let width = data["width"] as? Int, let height = data["height"] as? Int,
               let revision = data["revision"] as? UInt64, let dirty = data["dirty"] as? Bool else {
@@ -132,10 +156,20 @@ private struct PhotoCraftTab: Equatable {
         self.revision = revision
         self.dirty = dirty
         self.contentStamp = contentStamp
+        self.openStamp = openStamp
+    }
+
+    func identifiesSameDocument(as original: PhotoCraftTab) -> Bool {
+        guard name == original.name, path == original.path, size == original.size else { return false }
+        if let expected = original.openStamp { return openStamp == expected }
+        return isSameVersion(as: original)
     }
 
     func identifiesOriginalVersion(as original: PhotoCraftTab) -> Bool {
-        guard name == original.name, path == original.path, size == original.size else { return false }
+        identifiesSameDocument(as: original) && isSameVersion(as: original)
+    }
+
+    private func isSameVersion(as original: PhotoCraftTab) -> Bool {
         if let expected = original.contentStamp { return contentStamp == expected }
         return revision == original.revision
     }
@@ -153,9 +187,11 @@ private struct PhotoCraftSnapshot {
     init(_ data: [String: Any]) {
         let session = data["session"] as? [String: Any] ?? [:]
         let rows = session["documents"] as? [[String: Any]] ?? []
-        let stamps = data["pluginCraftContentStamps"] as? [UInt64]
+        let contentStamps = data["pluginCraftContentStamps"] as? [UInt64]
+        let openStamps = data["pluginCraftOpenStamps"] as? [UInt64]
         let tabs = rows.enumerated().compactMap { offset, row in
-            PhotoCraftTab(row, contentStamp: stamps?.count == rows.count ? stamps?[offset] : nil)
+            PhotoCraftTab(row, contentStamp: contentStamps?.count == rows.count ? contentStamps?[offset] : nil,
+                          openStamp: openStamps?.count == rows.count ? openStamps?[offset] : nil)
         }
         let activeIndex = session["active"] as? Int
         self.tabs = tabs
@@ -331,12 +367,12 @@ private final class PhotoCraftControl {
         }
     }
 
-    func activateOriginal(_ original: PhotoCraftTab, initialDocument: [String: Any]) throws -> PhotoCraftTab {
+    func activateOriginal(_ original: PhotoCraftTab, layerID: UInt64) throws -> PhotoCraftTab {
         let current = try snapshot()
         guard !current.hasDialog else {
             throw BridgeFailure("A PhotoCraft dialog interrupted Apply. Close it and run the filter again.")
         }
-        let candidates = current.tabs.filter { $0.identifiesOriginalVersion(as: original) }
+        let candidates = current.tabs.filter { $0.identifiesSameDocument(as: original) }
         guard candidates.count == 1, let target = candidates.first else {
             throw BridgeFailure("PhotoCraft could not verify the original document. Open the filter again to use the current layer.")
         }
@@ -344,17 +380,12 @@ private final class PhotoCraftControl {
             _ = try command("document.activate", ["document": target.index])
         }
         let confirmed = try snapshot()
-        var before = initialDocument
-        var after = confirmed.document
-        // The native host can prove the same document pixels survived a view-only revision.
-        if original.contentStamp != nil {
-            before.removeValue(forKey: "revision")
-            after.removeValue(forKey: "revision")
-        }
         guard let active = confirmed.active, active.index == target.index, !confirmed.hasDialog,
-              active.identifiesOriginalVersion(as: original),
-              NSDictionary(dictionary: after).isEqual(to: before) else {
-            throw BridgeFailure("The original layer or document changed. Run the filter again to use the current version.")
+              active.identifiesSameDocument(as: original) else {
+            throw BridgeFailure("The original PhotoCraft document is no longer available. Run the filter again.")
+        }
+        guard try confirmed.validateSource().id == layerID else {
+            throw BridgeFailure("Select the original layer before applying its filter.")
         }
         return active
     }

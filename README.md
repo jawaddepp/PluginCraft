@@ -87,7 +87,7 @@ The same report is available as JSON for development and testing.
 
 Run `./Tests/CCXSmoke.sh` to test valid and malformed packages. Pass a local `.ccx` path as an optional argument to inspect it in the same run. Run `./Tests/UXPSmoke.sh` to verify direct command execution and `./Tests/PanelSmoke.sh` to verify packaged HTML and exact RGBA output in WebKit. The tests require Python 3 and Swift 6. The panel test opens a window in the macOS desktop session.
 
-Run `./Tests/PhotoCraftBridgeSmoke.sh "$HOME/Applications/PhotoCraft with PluginCraft.app/Contents/MacOS/PhotoCraft"` to verify that reselecting the source layer still permits Apply and that a pixel edit rejects stale output. The test uses an isolated PhotoCraft session.
+Run `./Tests/PhotoCraftBridgeSmoke.sh "$HOME/Applications/PhotoCraft with PluginCraft.app/Contents/MacOS/PhotoCraft"` to verify Apply after reselecting the source or changing another layer's visibility. The test uses an isolated PhotoCraft session and also verifies that source pixel edits and reopening the same file reject stale output.
 
 Run `./Tests/UXPBenchmark.sh` to measure the Invert example through the CLI, including PNG decoding and encoding. It reports medians on fixed test images. Use `--large` to include a 6000 × 4000 canvas or pass the executable from another PluginCraft build to measure it with the same inputs.
 
