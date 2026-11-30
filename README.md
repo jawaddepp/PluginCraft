@@ -4,13 +4,21 @@ PluginCraft runs supported Photoshop UXP commands and HTML panels directly from 
 
 ## Quick start on macOS
 
-The installer builds a separate **PhotoCraft with PluginCraft** app in `~/Applications`. It fetches and patches PhotoCraft 0.23.1 during the build. Your official PhotoCraft app can stay installed alongside it.
+1. Download and unzip [the PluginCraft patcher](https://github.com/jawaddepp/PluginCraft/releases/download/v0.4.1/PluginCraft-v0.4.1-PhotoCraft-Patch-arm64.zip) on an Apple silicon Mac with macOS 13 or newer. The patcher supports the official PhotoCraft 0.23.1 macOS build.
+2. Save your work and quit **PhotoCraft**. Open **PhotoCraft PluginCraft Patcher** and click **Apply Patch**. The patcher uses the installed `/Applications/PhotoCraft.app` by default. Use **Choose App…** to select another copy in a folder you can write to.
+3. Open **PhotoCraft** at its usual location. Its icon, bundle ID, and settings are preserved. If **Allow Agent Control** is disabled in PhotoCraft under **Preferences → Integrations**, enable it and relaunch PhotoCraft to use PluginCraft.
+
+The patcher includes a binary delta and the PluginCraft files. It verifies the official app and keeps the original bundle in a hidden backup folder next to it. To undo the patch, quit PhotoCraft, open the patcher again, select the same app, and click **Restore**. Restore before applying an official PhotoCraft update. Patching a newer PhotoCraft build requires a matching patch.
+
+Terminal, Xcode, and Rust are unnecessary for the graphical patcher. The patcher and modified app use local signatures. If macOS blocks either one and you trust the download, use **System Settings → Privacy & Security → Open Anyway** after the initial open attempt. Restoring puts the original Developer ID–signed app back in place. The release page includes `SHA256SUMS.txt`. [Apple’s first-open instructions](https://support.apple.com/en-us/102445)
+
+### Build a separate app from source
 
 1. Use macOS 13 or newer and install Xcode or the Xcode Command Line Tools with Swift 6. Run `xcode-select --install` if the tools are missing. Install Rust 1.95 or newer and confirm that `cargo --version` works in Terminal. [Install Rust](https://rustup.rs/)
-2. Download and extract `PluginCraft-v0.4.0-source.zip` from [GitHub Releases](https://github.com/jawaddepp/PluginCraft/releases/tag/v0.4.0), then open Terminal in the extracted folder. To get the same source with Git, run:
+2. Download and extract `PluginCraft-v0.4.1-source.zip` from [GitHub Releases](https://github.com/jawaddepp/PluginCraft/releases/tag/v0.4.1), then open Terminal in the extracted folder. To get the same source with Git, run:
 
    ```sh
-   git clone --branch v0.4.0 --depth 1 https://github.com/jawaddepp/PluginCraft.git
+   git clone --branch v0.4.1 --depth 1 https://github.com/jawaddepp/PluginCraft.git
    cd PluginCraft
    ```
 
@@ -23,18 +31,18 @@ The installer builds a separate **PhotoCraft with PluginCraft** app in `~/Applic
 
 ### Use Filter Archive inside PhotoCraft
 
-1. Open an image in **PhotoCraft with PluginCraft**. Select one visible, top-level pixel layer in an 8-bit RGB document with a canvas up to 4 megapixels. Use Normal blending and full opacity and fill, with no active canvas selection, layer masks, clipping, or styles.
+1. Open an image in the patched **PhotoCraft**. Select one visible, top-level pixel layer in an 8-bit RGB document with a canvas up to 4 megapixels. Use Normal blending and full opacity and fill, with no active canvas selection, layer masks, clipping, or styles.
 2. Choose **Filter → Plug-ins → Open Photoshop CCX…** and select your original `Filter-Archive.ccx` directly. The panel opens on the right. Sign in to SesoHQ if prompted.
 3. Click the diagonal arrows in the dock header for the wide layout. If the preview, filters, and settings are stacked, widen the PhotoCraft window. The filter catalog’s grid button switches to two columns. In **Rim Light**, drag the light handle in the preview to change its direction.
 4. Click **Apply to new layer**. The result appears as a new PhotoCraft layer and the original layer is kept with its visibility turned off. Leave the panel open to adjust the filter and apply it again. Toggle the visibility of earlier result layers to compare passes. Save your work as a PhotoCraft project to keep the layers.
 
-For automatic subject selection on an opaque image, Rim Light uses Apple Vision on macOS 14 or newer. For macOS 13, use a cutout layer with transparency. The release contains the installer and source patch. Get Filter Archive separately from SesoHQ.
+For automatic subject selection on an opaque image, Rim Light uses Apple Vision on macOS 14 or newer. For macOS 13, use a cutout layer with transparency. Get Filter Archive separately from SesoHQ.
 
-### Check compatibility or reinstall
+### Check source-build compatibility
 
 Run `./install-native.sh --check` to compare your official PhotoCraft version with the supported patch. Pass `--app "/path/to/PhotoCraft.app"` to check a different official copy. The explicit `--version 0.23.1` install command works even if you have a newer official app or have yet to install one.
 
-To update PluginCraft, save your work, quit **PhotoCraft with PluginCraft**, and run the installer from the newer PluginCraft source. Support for each new PhotoCraft version requires a matching patch.
+To update a separate source-built app, save your work, quit **PhotoCraft with PluginCraft**, and run the installer from the newer PluginCraft source.
 
 ### Build from a local PhotoCraft checkout
 
@@ -44,6 +52,17 @@ git -C ../PhotoCraft-PluginCraft apply --unidiff-zero "$PWD/NativeHost/PhotoCraf
 ./build-native.sh ../PhotoCraft-PluginCraft
 open '.build/PhotoCraft with PluginCraft.app'
 ```
+
+To package an in-place patch on Apple silicon, build the reference app above and compile the patcher's interface. The packaging step requires `bsdiff` on the build machine.
+
+```sh
+xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macos13.0 -O \
+  NativeHost/InPlacePatcher.swift -o .build/PluginCraftPatcher
+./make-in-place-patch.sh /Applications/PhotoCraft.app \
+  '.build/PhotoCraft with PluginCraft.app' .build/PluginCraftPatcher .build/patcher
+```
+
+Run `./Tests/InPlacePatchSmoke.sh /Applications/PhotoCraft.app '.build/patcher/PhotoCraft PluginCraft Patcher.app'` to test failed patch recovery, Apply, and Restore on a disposable copy.
 
 ## Standalone PluginCraft app
 

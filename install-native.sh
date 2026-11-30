@@ -93,8 +93,6 @@ assert_replaceable() {
 assert_replaceable
 
 umask 077
-cache="$HOME/Library/Caches/PluginCraft/PhotoCraft-$version"
-mkdir -p -- "$cache"
 stage=$(mktemp -d "$install_dir/.plugincraft-stage.XXXXXXXX")
 lock=
 backup=
@@ -120,10 +118,11 @@ git -C "$checkout" apply --unidiff-zero "$patch"
 # Isolate the native builder's intermediate files from the source tree and other builds.
 builder="$stage/plugincraft"
 mkdir "$builder"
-cp "$source_root/build-native.sh" "$builder/"
+cp "$source_root/build-native.sh" "$source_root/Info.plist" "$source_root/LICENSE" "$builder/"
 cp -R "$source_root/NativeHost" "$source_root/PanelRuntime" "$source_root/Shared" "$source_root/Sources" "$builder/"
 staged_app="$stage/$app_name"
-CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$cache/target}" \
+# Build-script outputs can contain absolute paths to this temporary checkout.
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$stage/target}" \
     CARGO_NET_GIT_FETCH_WITH_CLI="${CARGO_NET_GIT_FETCH_WITH_CLI:-true}" \
     PLUGINCRAFT_NATIVE_BUNDLE="$staged_app" "$builder/build-native.sh" "$checkout"
 [ "$(plist CFBundleIdentifier "$staged_app")" = org.plugincraft.photocraft ] &&

@@ -11,6 +11,7 @@ version=$(awk '
 case "$version" in
   ''|*[!0-9.]*) printf '%s\n' "Could not read the PhotoCraft release version." >&2; exit 1 ;;
 esac
+build_number=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)
 work="$PWD/.build/native-host"
 bundle="${PLUGINCRAFT_NATIVE_BUNDLE:-$PWD/.build/PhotoCraft with PluginCraft.app}"
 mkdir -p "$work" "$bundle/Contents/MacOS" "$bundle/Contents/Frameworks" "$bundle/Contents/Resources/PanelRuntime"
@@ -27,7 +28,11 @@ library="$work/libPluginCraftHost.dylib"
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$editor/target}"
   export CARGO_PROFILE_DEV_DEBUG=0
   export CARGO_PROFILE_DEV_PACKAGE_PHOTOCRAFT_UI_EGUI_DEBUG=0
-  cargo rustc --locked -p photocraft --bin photocraft --features plugincraft -- \
+  if [ -z "${CARGO_ENCODED_RUSTFLAGS:-}${RUSTFLAGS:-}" ]; then
+    # Keep local home-directory paths out of distributed binaries.
+    export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build"
+  fi
+  cargo rustc --locked -p photocraft --bin photocraft --features plugincraft,heif -- \
     -C "link-arg=-Wl,-needed_library,$library" -C 'link-arg=-Wl,-rpath,@executable_path/../Frameworks'
   cp "$CARGO_TARGET_DIR/debug/photocraft" "$bundle/Contents/MacOS/PhotoCraft"
 )
@@ -35,7 +40,12 @@ cp "$library" "$bundle/Contents/Frameworks/libPluginCraftHost.dylib"
 cp PanelRuntime/*.js "$bundle/Contents/Resources/PanelRuntime/"
 cp NativeHost/launch.sh "$bundle/Contents/MacOS/PluginCraftLaunch"
 chmod +x "$bundle/Contents/MacOS/PluginCraftLaunch"
-cp "$editor/NOTICE" "$editor/LICENSE-MIT" "$editor/LICENSE-APACHE" "$bundle/Contents/Resources/"
+resources="$bundle/Contents/Resources"
+cp LICENSE "$resources/LICENSE-PluginCraft"
+cp "$editor/NOTICE" "$editor/LICENSE-MIT" "$editor/LICENSE-APACHE" "$editor/ATTRIBUTION.md" \
+  "$editor/assets/fonts/"OFL-*.txt "$editor/assets/icons/"LICENSE-*.txt \
+  "$editor/assets/dict/LICENSE-SCOWL.txt" "$editor/crates/algo/data/LICENSE-libfacedetection.txt" \
+  "$editor/crates/ui-egui/src/LICENSE-solarized.txt" "$resources/"
 
 cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -46,7 +56,7 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>org.plugincraft.photocraft</string>
   <key>CFBundleExecutable</key><string>PluginCraftLaunch</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleVersion</key><string>$build_number</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
