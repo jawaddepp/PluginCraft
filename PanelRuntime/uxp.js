@@ -85,15 +85,28 @@
     }
 
     function folderInData(path = '', inHome = false) {
-        return registerEntry({
+        const folder = {
             name: basename(path || (inHome ? virtualHome : '')), isEntry: true, isFolder: true, isFile: false,
             ...dataLocation(path, inHome),
+            async getEntries() {
+                const entries = await request('storageList', { path });
+                return entries.map(({ name, kind }) => {
+                    const child = pathFor(path, name);
+                    return kind === 'folder' ? folderInData(child, inHome) : fileInData(child, inHome);
+                });
+            },
             async getEntry(name) {
                 const child = pathFor(path, name);
                 const kind = await request('storageEntry', { path: child });
                 if (kind === 'file') return fileInData(child, inHome);
                 if (kind === 'folder') return folderInData(child, inHome);
                 throw new Error('Plugin data entry was not found.');
+            },
+            async createEntry(name, options) {
+                const { type = types.file } = options ?? {};
+                if (type === types.folder) return folder.createFolder(name);
+                if (type === types.file) return folder.createFile(name, options);
+                throw new TypeError('Invalid plugin entry type.');
             },
             async createFolder(name) {
                 const child = pathFor(path, name);
@@ -109,7 +122,8 @@
                 }
                 return fileInData(child, inHome);
             }
-        });
+        };
+        return registerEntry(folder);
     }
 
     function pluginEntry(path = '', folder = true) {

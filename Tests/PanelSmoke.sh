@@ -81,7 +81,7 @@ entrypoints.setup({ panels: { test: { async show() {
 '''
 
 storage_url_script = '''
-const {entrypoints,storage:{localFileSystem:fs}} = require('uxp');
+const {entrypoints,storage:{localFileSystem:fs,types}} = require('uxp');
 const {app,core,imaging} = require('photoshop');
 async function mustReject(operation) {
     try { await operation(); } catch { return; }
@@ -92,15 +92,22 @@ entrypoints.setup({ panels:{ test:{async show() {
     if (!asset.isFile || await asset.read() !== 'bundled palette' ||
         asset.url !== 'plugin:/defaults/base%20palette.txt') throw new Error('Incorrect bundle entry URL.');
     const root = await fs.getEntryWithUrl('plugin-data:/');
-    const nested = await root.getEntry('Nested');
+    const rootEntries = await root.getEntries();
+    if (rootEntries.length !== 1 || rootEntries[0].name !== 'Nested' || !rootEntries[0].isFolder) {
+        throw new Error('Data listing did not exclude host metadata and symlinks.');
+    }
+    const [nested] = rootEntries;
     if (!nested.isFolder || (await fs.getEntryWithUrl(nested.url + '/')).url !== nested.url) {
         throw new Error('A data directory did not round-trip through its URL.');
     }
-    const file = await fs.getEntryWithUrl(nested.url + '/draft%20palette.txt');
-    if (!file.isFile || await file.read() !== 'original') throw new Error('Incorrect data entry URL.');
+    const [file] = await nested.getEntries();
+    if (!file?.isFile || file.url !== nested.url + '/draft%20palette.txt' || await file.read() !== 'original') {
+        throw new Error('The data folder did not list its file as a readable entry.');
+    }
     await file.write('updated');
     if (await (await nested.getEntry('draft palette.txt')).read() !== 'updated') throw new Error('The URL and folder resolved different files.');
     await file.delete();
+    if ((await nested.getEntries()).length) throw new Error('The listing retained the deleted file.');
     await mustReject(() => fs.getEntryWithUrl(file.url));
     await mustReject(() => root.createFile('Nested', {overwrite:true}));
     await mustReject(() => fs.getEntryWithUrl('plugin-data:/%2E%2e/notice.txt'));
@@ -126,16 +133,21 @@ entrypoints.setup({ panels:{ test:{async show() {
         support.url !== supportURL || equivalent.url !== supportURL) {
         throw new Error('The virtual Application Support folder did not resolve through both URL forms.');
     }
-    const folder = await support.createFolder('Panel smoke');
+    const folder = await support.createEntry('Panel smoke', {type: types.folder});
     if ((await fs.getEntryWithUrl(folder.url)).nativePath !== supportPath + '/Panel smoke') {
         throw new Error('A newly created virtual home folder did not round-trip.');
     }
     await mustReject(() => support.createFolder('Panel smoke'));
-    const homeFile = await folder.createFile('saved palette.txt');
+    await mustReject(() => folder.createEntry('invalid', {type: 'folder'}));
+    const homeFile = await folder.createEntry('saved palette.txt');
+    if ((await folder.getEntries()).length) throw new Error('Creating a file entry wrote an empty file.');
     await homeFile.write('saved through virtual home');
-    const persisted = await fs.getEntryWithUrl(homeFile.url);
+    await mustReject(() => folder.createEntry('saved palette.txt', {type: types.file}));
+    const replaced = await folder.createEntry('saved palette.txt', {type: types.file, overwrite: true});
+    if (replaced.url !== homeFile.url) throw new Error('Overwriting a file entry returned a different URL.');
+    const [persisted] = await folder.getEntries();
     const dataAlias = await fs.getEntryWithUrl('plugin-data:/Library/Application%20Support/Panel%20smoke/saved%20palette.txt');
-    if (!persisted.isFile || persisted.nativePath !== folder.nativePath + '/saved palette.txt' ||
+    if (!persisted?.isFile || persisted.url !== homeFile.url || persisted.nativePath !== folder.nativePath + '/saved palette.txt' ||
         await persisted.read() !== 'saved through virtual home' || await dataAlias.read() !== 'saved through virtual home') {
         throw new Error('The virtual home and data URLs did not refer to the same file.');
     }
@@ -499,10 +511,16 @@ globalThis.pluginCraftShowPanel = async id => {
 def make_chunk(name, content):
     return struct.pack('>I', len(content)) + name + content + struct.pack('>I', zlib.crc32(name + content))
 
-def write_input(path, width, height, pixel=(40, 100, 200, 128)):
-    row = b'\0' + bytes(pixel) * width
+def write_input(path, width, height, pixel=(40, 100, 200, 128), patterned=False):
+    rows = [b'\0' + bytes(pixel) * width]
+    if patterned:
+        rows = []
+        for y in range(64):
+            tile = bytes(channel for x in range(64) for channel in
+                         ((17 * x) % 256, (23 * y) % 256, (29 * (x + y)) % 256, 128 + (x ^ y)))
+            rows.append(b'\0' + (tile * ((width + 63) // 64))[:width * 4])
     compressor = zlib.compressobj(1)
-    compressed = b''.join(compressor.compress(row) for _ in range(height)) + compressor.flush()
+    compressed = b''.join(compressor.compress(rows[y % len(rows)]) for y in range(height)) + compressor.flush()
     path.write_bytes(b'\x89PNG\r\n\x1a\n'
         + make_chunk(b'IHDR', struct.pack('>2I5B', width, height, 8, 6, 0, 0, 0))
         + make_chunk(b'sRGB', b'\0') + make_chunk(b'pHYs', struct.pack('>IIB', 11811, 11811, 1))
@@ -524,20 +542,34 @@ with tempfile.TemporaryDirectory(prefix='plugincraft-panel-') as directory:
     (root / 'main.swift').write_text('''
 import Foundation
 let pixels = try UXPPixels(input: URL(fileURLWithPath: CommandLine.arguments[1]))
-let maskOnly = CommandLine.arguments.count == 5 && CommandLine.arguments[4] == "mask-only"
-let single = pixels.rgba.count == 4
-let first = maskOnly ? Data([40, 100, 200, 64]) : Data([213, 100, single ? 89 : 200, 128])
-let last = maskOnly ? first : Data([single ? 213 : 40, 100, 89, 128])
-guard pixels.width == Int(CommandLine.arguments[2]), pixels.height == Int(CommandLine.arguments[3]),
-      pixels.rgba.prefix(4) == first, pixels.rgba.suffix(4) == last else { exit(1) }
+guard pixels.width == Int(CommandLine.arguments[2]), pixels.height == Int(CommandLine.arguments[3]) else {
+    fatalError("Panel output dimensions changed")
+}
+let fixture = CommandLine.arguments.dropFirst(4).first
+var expected: Data
+switch fixture {
+case "mask-only": expected = Data([40, 100, 200, 64])
+case nil: expected = Data([213, 100, 89, 128])
+case let source?:
+    let input = try UXPPixels(input: URL(fileURLWithPath: source))
+    precondition(input.width == pixels.width && input.height == pixels.height)
+    expected = input.rgba
+    expected[0] = 213
+    expected[expected.count - 2] = 89
+}
+guard pixels.rgba == expected else {
+    let index = zip(pixels.rgba, expected).enumerated().first { $0.element.0 != $0.element.1 }?.offset
+    FileHandle.standardError.write(Data("RGBA mismatch at byte \\(index.map(String.init) ?? "unknown")\\n".utf8))
+    exit(1)
+}
 ''')
     check = root / 'check'
     subprocess.run(['xcrun', 'swiftc', '-O', '-swift-version', '6', 'Sources/UXPPixels.swift', 'Shared/UXPWire.swift', root / 'main.swift', '-o', check], check=True)
     for width, height in [(1, 1), (6000, 4000)]:
-        write_input(source, width, height)
+        write_input(source, width, height, patterned=width > 1)
         result = subprocess.run([app, '--open-ccx-panel', archive, source, output], capture_output=True, text=True, timeout=120)
         assert result.returncode == 0 and output.is_file(), result.stderr
-        subprocess.run([check, output, str(width), str(height)], check=True)
+        subprocess.run([check, output, str(width), str(height), source], check=True)
         output.unlink()
         print(f'HTML CCX panel applied exact RGBA output at {width}×{height}.')
 
@@ -571,6 +603,7 @@ guard pixels.width == Int(CommandLine.arguments[2]), pixels.height == Int(Comman
     data_root.mkdir(mode=0o700, parents=True)
     try:
         (data_root / '.browser-local-storage.json').write_text('[]')
+        (data_root / '.browser-local-storage.lock').touch()
         nested = data_root / 'Nested'
         nested.mkdir()
         (nested / 'draft palette.txt').write_text('original')
@@ -586,7 +619,7 @@ guard pixels.width == Int(CommandLine.arguments[2]), pixels.height == Int(Comman
         output.unlink()
     finally:
         shutil.rmtree(data_root)
-    print('The CCX storage bridge resolved scoped bundle and data URLs and rejected directory traversal.')
+    print('The CCX storage bridge listed scoped data entries, resolved entry URLs, and rejected directory traversal.')
     print('The UXP os module provisioned a virtual home and persisted a file inside the scoped data folder.')
 
     lifecycle = root / 'Lifecycle.ccx'

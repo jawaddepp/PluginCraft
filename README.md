@@ -109,7 +109,7 @@ Panel defaults use the system font and colors and compact scrollbars. Small hori
 
 Panel scripts can also use CommonJS `require` for JavaScript and JSON files bundled in the same CCX. The synchronous loader preloads up to 16 MiB of UTF-8 module sources. Regular HTML script tags can load from the package’s full asset budget. `localStorage` is scoped to the package and persists up to 256 KiB of settings across panel launches.
 
-The UXP storage bridge supports scoped entry URLs, session tokens, folder creation, bundled folder enumeration, and lazy binary reads of PSD and RAW templates. The macOS panel runtime provides `os.platform()` and `os.homedir()`. The home path resolves to the panel's own data directory, including `Library/Application Support`.
+The UXP storage bridge supports scoped entry URLs, session tokens, and `Folder.getEntries()` for bundled and plug-in data folders. Panels can create data folders and text file entries with `Folder.createEntry()` and read bundled PSD and RAW templates on demand. The macOS panel runtime provides `os.platform()` and `os.homedir()`. The home path resolves to the panel's own data directory, including `Library/Application Support`.
 
 Texturelabs Retratone 1.0.6 activated through its official Verify form inside PhotoCraft. Reopening the package after restarting PhotoCraft retained activation. The original Presets button opens a separate gallery under the main panel. With an 8-bit RGB source at native resolution, Apply creates an editable Smart Object and hides the source underneath it. Move the Scale slider to update the existing object. To resume editing, save as PSD, select the Smart Object after reopening the document, and open the original CCX again.
 

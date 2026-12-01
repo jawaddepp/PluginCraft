@@ -852,6 +852,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             try createPanelDataFolder(["path": "Library/Application Support"], allowExisting: true)
         case "storageCreateFolder":
             try createPanelDataFolder(p, allowExisting: false)
+        case "storageList":
+            return try listPanelDataEntries(p)
         case "storageEntry":
             if p["path"] as? String == "" { return "folder" }
             let kind: String? = try withPanelDataParent(p) { directory, name in
@@ -954,15 +956,74 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         }) != nil else { throw PanelError("The parent panel data folder was not found.") }
     }
 
-    private func withPanelDataParent<T>(_ parameters: [String: Any], _ perform: (Int32, String) throws -> T) throws -> T? {
-        guard let path = parameters["path"] as? String, path.utf8.count <= 1_024 else {
-            throw PanelError("Invalid panel data path.")
-        }
+    private func panelDataPathParts(_ path: String) -> [Substring]? {
+        guard path.utf8.count <= 1_024 else { return nil }
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-        guard let first = parts.first, let leaf = parts.last, parts.count <= 24,
+        guard let first = parts.first, parts.count <= 24,
               parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && $0.utf8.count <= 120 &&
                   $0.rangeOfCharacter(from: .controlCharacters) == nil && !$0.contains(":") && !$0.contains("\\") }),
               first.lowercased() != Self.webStorageFile && first.lowercased() != ".browser-local-storage.lock" else {
+            return nil
+        }
+        return parts
+    }
+
+    private func listPanelDataEntries(_ parameters: [String: Any]) throws -> [[String: String]] {
+        guard let path = parameters["path"] as? String else { throw PanelError("Invalid panel data path.") }
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        if path.isEmpty {
+            let root = try panelStorageRoot()
+            return try listPanelDataDirectory(Darwin.open(root.path, flags), path: path)
+        }
+        guard let entries = try withPanelDataParent(parameters, { directory, name in
+            try listPanelDataDirectory(openat(directory, name, flags), path: path)
+        }) else { throw PanelError("The panel data folder was not found.") }
+        return entries
+    }
+
+    private func listPanelDataDirectory(_ fd: Int32, path: String) throws -> [[String: String]] {
+        guard fd >= 0 else { throw PanelError("The panel data folder could not be opened.") }
+        guard let directory = fdopendir(fd) else {
+            Darwin.close(fd)
+            throw PanelError("The panel data folder could not be listed.")
+        }
+        defer { closedir(directory) } // closedir also closes the descriptor.
+
+        let prefix = path.isEmpty ? "" : path + "/"
+        var entries: [(name: String, kind: String)] = []
+        var visited = 0
+        while true {
+            errno = 0
+            guard let item = readdir(directory) else {
+                guard errno == 0 else { throw PanelError("The panel data folder could not be listed.") }
+                break
+            }
+            visited += 1
+            guard visited <= 4_098 else { throw PanelError("The panel data folder has too many entries.") }
+
+            let capacity = Int(item.pointee.d_namlen) + 1
+            let candidate = withUnsafePointer(to: &item.pointee.d_name) { name in
+                name.withMemoryRebound(to: CChar.self, capacity: capacity) { String(validatingCString: $0) }
+            }
+            guard let name = candidate, panelDataPathParts(prefix + name) != nil else { continue }
+            var info = stat()
+            guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                if errno == ENOENT { continue }
+                throw PanelError("The panel data entry could not be inspected.")
+            }
+            switch info.st_mode & S_IFMT {
+            case S_IFREG: entries.append((name, "file"))
+            case S_IFDIR: entries.append((name, "folder"))
+            default: break
+            }
+        }
+        return entries.sorted { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) }
+            .map { ["name": $0.name, "kind": $0.kind] }
+    }
+
+    private func withPanelDataParent<T>(_ parameters: [String: Any], _ perform: (Int32, String) throws -> T) throws -> T? {
+        guard let path = parameters["path"] as? String,
+              let parts = panelDataPathParts(path), let leaf = parts.last else {
             throw PanelError("Invalid panel data path.")
         }
         let root = try panelStorageRoot()
