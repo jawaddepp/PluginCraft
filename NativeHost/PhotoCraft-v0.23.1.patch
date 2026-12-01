@@ -3137,7 +3137,7 @@ index a86f3de..027d54e 100644
 @@ -48,0 +49 @@ mod params;
 +mod plugincraft;
 diff --git a/crates/ui-egui/src/control/dispatch.rs b/crates/ui-egui/src/control/dispatch.rs
-index d4e90ff..dcaa9ef 100644
+index d4e90ff..d9e6925 100644
 --- a/crates/ui-egui/src/control/dispatch.rs
 +++ b/crates/ui-egui/src/control/dispatch.rs
 @@ -6,0 +7 @@ use super::params::{
@@ -3149,7 +3149,7 @@ index d4e90ff..dcaa9ef 100644
 +    if let Some(outcome) = plugincraft::execute(app, ctx, req, id, &mut params, wait) {
 +        return outcome;
 +    }
-@@ -1581,8 +1585,20 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+@@ -1581,8 +1585,22 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
 -        "app.open" => match str_param(p, "path") {
 -            Some(path) => match p.get("approveHighMemory") {
 -                None | Some(Value::Null) => app_open(app, path, false),
@@ -3168,22 +3168,24 @@ index d4e90ff..dcaa9ef 100644
 +            {
 +                return Some(err(error));
 +            }
++            // Guarded PluginCraft opens import temporary handoff files that are removed after use.
++            let record_recent = guard.is_none();
 +            let outcome = match str_param(p, "path") {
 +                Some(path) => match p.get("approveHighMemory") {
-+                    None | Some(Value::Null) => app_open(app, path, false),
-+                    Some(Value::Bool(approved)) => app_open(app, path, *approved),
++                    None | Some(Value::Null) => app_open(app, path, false, record_recent),
++                    Some(Value::Bool(approved)) => app_open(app, path, *approved, record_recent),
 +                    Some(_) => err("expected boolean for `approveHighMemory`"),
 +                },
 +                None => err("missing `path`"),
 +            };
 +            if guard.is_some() { plugincraft::reply_state(app, ctx, outcome) } else { outcome }
 +        }
-@@ -1590,0 +1607,4 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+@@ -1590,0 +1609,4 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
 +                let guard = match Guard::read(ctx, p) {
 +                    Ok(guard) => guard,
 +                    Err(error) => return Some(err(error)),
 +                };
-@@ -1593,2 +1613,7 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+@@ -1593,2 +1615,7 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
 -                    // Saving bypasses `menus::invoke`: a Type box drag in progress applies its box first.
 -                    crate::type_box_preview::end_drag(app);
 +                    if let Some(guard) = guard {
@@ -3193,6 +3195,25 @@ index d4e90ff..dcaa9ef 100644
 +                        // Direct saves bypass `menus::invoke`, where the box would be applied first.
 +                        crate::type_box_preview::end_drag(app);
 +                    }
+@@ -1611,2 +1638,2 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+-fn app_open(app: &mut PhotocraftApp, path: &str, approved: bool) -> Outcome {
+-    if let Some(outcome) = open_pcraft_directory(app, path) {
++fn app_open(app: &mut PhotocraftApp, path: &str, approved: bool, record_recent: bool) -> Outcome {
++    if let Some(outcome) = open_pcraft_directory(app, path, record_recent) {
+@@ -1624 +1651,4 @@ fn app_open(app: &mut PhotocraftApp, path: &str, approved: bool) -> Outcome {
+-            app.opened_from(path);
++            app.record_open_path(path);
++            if record_recent {
++                app.push_recent(path);
++            }
+@@ -1638 +1668 @@ fn app_open(app: &mut PhotocraftApp, path: &str, approved: bool) -> Outcome {
+-fn open_pcraft_directory(app: &mut PhotocraftApp, path: &str) -> Option<Outcome> {
++fn open_pcraft_directory(app: &mut PhotocraftApp, path: &str, record_recent: bool) -> Option<Outcome> {
+@@ -1648 +1678,3 @@ fn open_pcraft_directory(app: &mut PhotocraftApp, path: &str) -> Option<Outcome>
+-            app.push_recent(path);
++            if record_recent {
++                app.push_recent(path);
++            }
 diff --git a/crates/ui-egui/src/control/inspect.rs b/crates/ui-egui/src/control/inspect.rs
 index 5d73b00..a370e76 100644
 --- a/crates/ui-egui/src/control/inspect.rs
@@ -3569,10 +3590,10 @@ index 0000000..03c6cde
 +    outcome
 +}
 diff --git a/crates/ui-egui/src/control/tests.rs b/crates/ui-egui/src/control/tests.rs
-index e6191dc..77ff683 100644
+index e6191dc..6041908 100644
 --- a/crates/ui-egui/src/control/tests.rs
 +++ b/crates/ui-egui/src/control/tests.rs
-@@ -10,0 +11,189 @@ fn call(app: &mut PhotocraftApp, ctx: &egui::Context, method: &str, params: Valu
+@@ -10,0 +11,227 @@ fn call(app: &mut PhotocraftApp, ctx: &egui::Context, method: &str, params: Valu
 +fn plugincraft_guard(app: &mut PhotocraftApp, ctx: &egui::Context) -> Value {
 +    let inspected = call(app, ctx, "ui.inspect", json!({}));
 +    let state = &inspected["result"];
@@ -3590,6 +3611,44 @@ index e6191dc..77ff683 100644
 +        })
 +        .collect::<Vec<_>>();
 +    json!({"documents": documents, "active": state["session"]["active"], "activeLayer": state["document"]["activeLayer"]})
++}
++
++#[test]
++fn plugincraft_guarded_opens_keep_the_document_path_out_of_open_recent() {
++    use photocraft_color::{ColorMode, SampleType};
++    use photocraft_doc::Document;
++    use photocraft_geom::Size;
++
++    let ctx = egui::Context::default();
++    super::plugincraft::enable_for_test(&ctx);
++    let services = crate::Services {
++        import: Some(Box::new(|name: &str, _bytes: &[u8], _opts: &photocraft_io::ImportOptions| {
++            Ok((Document::new(name, Size::new(4, 4), ColorMode::Rgb, SampleType::U8), Vec::new()))
++        })),
++        automation_read: Some(Box::new(|path: &str| {
++            Ok(crate::AutomationReadResult {
++                name: path.rsplit('/').next().unwrap_or(path).to_owned(),
++                bytes: b"fixture".to_vec(),
++                save_path: Some(format!("/workspace/{path}")),
++            })
++        })),
++        ..Default::default()
++    };
++    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), services);
++    let real = call(&mut app, &ctx, "app.open", json!({"path": "in/real.psd"}));
++    assert_eq!(real["ok"], true, "{real}");
++    assert_eq!(app.ui.recent_files, ["in/real.psd"]);
++
++    let guard = plugincraft_guard(&mut app, &ctx);
++    let scratch = call(&mut app, &ctx, "app.open", json!({"path": "scratch/result.png", "pluginCraftGuard": guard}));
++    assert_eq!(scratch["ok"], true, "{scratch}");
++    assert_eq!(scratch["result"]["path"], "scratch/result.png");
++    let state = &scratch["result"]["pluginCraftState"];
++    assert_eq!(state["session"]["active"], 1);
++    assert_eq!(state["pluginCraftOpenStamps"][0], guard["documents"][0]["openStamp"]);
++    assert_eq!(state["document"]["path"], "/workspace/scratch/result.png");
++    assert_eq!(app.ui.recent_files, ["in/real.psd"]);
++    assert_eq!(app.session.prefs().file_handling.recent_files, ["in/real.psd"]);
 +}
 +
 +#[test]
@@ -3762,3 +3821,16 @@ index e6191dc..77ff683 100644
 +    assert_eq!(call(&mut app, &ctx, "engine.execute", json!({"command": "file.close", "params": {"document": 1, "save": "ask"}}))["ok"], false);
 +}
 +
+diff --git a/crates/ui-egui/src/file_open.rs b/crates/ui-egui/src/file_open.rs
+index a4f89c4..82c03e9 100644
+--- a/crates/ui-egui/src/file_open.rs
++++ b/crates/ui-egui/src/file_open.rs
+@@ -238,0 +239,6 @@ impl PhotocraftApp {
++        self.record_open_path(path);
++        self.push_recent(path);
++    }
++
++    /// Attach the source path to the document and track its disk stamp.
++    pub(crate) fn record_open_path(&mut self, path: &str) {
+@@ -247 +252,0 @@ impl PhotocraftApp {
+-        self.push_recent(path);
