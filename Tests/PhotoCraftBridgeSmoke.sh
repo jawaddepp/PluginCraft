@@ -35,7 +35,15 @@ import Foundation
 
 let args = CommandLine.arguments
 do {
-    if args[1] == "--read-result" {
+    if args[1] == "--reply-numbers" {
+        let data = Data("[9223372036854775808,9223372036854775807,true]".utf8)
+        guard case .array(let values) = try JSONValue(foundation: JSONSerialization.jsonObject(with: data)),
+              values.count == 3, case .number(let wide) = values[0],
+              wide == 9_223_372_036_854_775_808.0,
+              case .integer(Int64.max) = values[1], case .boolean(true) = values[2] else {
+            preconditionFailure("Parsed worker replies changed the type or sign of a number.")
+        }
+    } else if args[1] == "--read-result" {
         let pixels = try UXPPixels(input: URL(fileURLWithPath: args[2]))
         precondition(pixels.width == 1 && pixels.height == 1)
         print(pixels.rgba.map(String.init).joined(separator: ","))
@@ -261,6 +269,7 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
         "Sources/CCXPackage.swift", "Shared/UXPWire.swift",
         harness, "-o", runner,
     ], check=True)
+    subprocess.run([runner, "--reply-numbers"], check=True)
 
     token_file = root / "control.token"
     token = secrets.token_hex(32)

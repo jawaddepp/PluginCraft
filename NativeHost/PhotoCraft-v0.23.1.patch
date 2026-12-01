@@ -7,10 +7,10 @@ index 4130022..acbec17 100644
 +plugincraft = []
 diff --git a/apps/photocraft/src/actionjson.rs b/apps/photocraft/src/actionjson.rs
 new file mode 100644
-index 0000000..0771e58
+index 0000000..9a6aa1c
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson.rs
-@@ -0,0 +1,483 @@
+@@ -0,0 +1,564 @@
 +//! A disposable engine session. Only the host supplies exchange paths.
 +mod adjust;
 +mod assets;
@@ -20,7 +20,7 @@ index 0000000..0771e58
 +use photocraft_engine::{
 +    EngineError, Session,
 +    doc::{Document, LayerContent, LayerId},
-+    inspect, smart_cmds,
++    smart_cmds,
 +};
 +use serde_json::{Value, json};
 +use std::{
@@ -223,34 +223,67 @@ index 0000000..0771e58
 +    None
 +}
 +
-+fn action_properties(doc: &photocraft_doc::Document, rows: &mut [Value], depth: usize) {
-+    if depth >= 64 {
-+        return;
++/// The Action Manager descriptor fields a panel reads from a layer without a round trip.
++fn action_properties(layer: &photocraft_doc::Layer) -> Value {
++    let mut properties = json!({
++        "mode": effects::action_blend(layer.blend),
++        "opacity": (layer.opacity * 255.0).round() as u8,
++        "fillOpacity": (layer.fill_opacity * 255.0).round() as u8,
++        "channelRestrictions": effects::channel_restrictions(layer)
++    });
++    if !layer.effects.items.is_empty()
++        && let Ok(style) = effects::get(layer)
++    {
++        properties["layerEffects"] = style;
 +    }
-+    for row in rows {
-+        if let Some(id) = row.get("id").and_then(Value::as_u64)
-+            && let Some(layer) = doc.layer(photocraft_doc::LayerId(id))
-+        {
-+            let mut properties = json!({
-+                "mode": effects::action_blend(layer.blend),
-+                "opacity": (layer.opacity * 255.0).round() as u8,
-+                "fillOpacity": (layer.fill_opacity * 255.0).round() as u8,
-+                "channelRestrictions": effects::channel_restrictions(layer)
-+            });
-+            if !layer.effects.items.is_empty()
-+                && let Ok(style) = effects::get(layer)
-+            {
-+                properties["layerEffects"] = style;
-+            }
-+            if let Some(settings) = generator_settings(layer) {
-+                properties["generatorSettings"] = settings;
-+            }
-+            row["actionProperties"] = properties;
-+        }
-+        if let Some(children) = row.get_mut("children").and_then(Value::as_array_mut) {
-+            action_properties(doc, children, depth + 1);
-+        }
++    if let Some(settings) = generator_settings(layer) {
++        properties["generatorSettings"] = settings;
 +    }
++    properties
++}
++
++/// One layer row with exactly the fields PluginCraft's panel runtime and host read
++/// (`captureWorkspaceState` and `EditableLayer`), in the same form as `inspect::document`.
++/// Every step returns this tree, so omitting the automation-only fields (history, channels,
++/// effect summaries, Smart Object sources, …) keeps each reply small.
++fn workspace_layer(layer: &photocraft_doc::Layer, depth: usize) -> Value {
++    let bounds = layer.surface().map(|surface| {
++        let r = surface.content_bounds();
++        [r.x0, r.y0, r.width() as i32, r.height() as i32]
++    });
++    let mut row = json!({
++        "id": layer.id.0,
++        "name": layer.name,
++        "kind": layer.content.kind_name(),
++        "visible": layer.visible,
++        "opacity": layer.opacity,
++        "blend": layer.blend.label(),
++        "hasMask": layer.mask.is_some(),
++        "bounds": bounds,
++    });
++    if let LayerContent::Group(group) = &layer.content {
++        row["children"] = Value::Array(group.children.iter().rev().map(|child| workspace_layer(child, depth + 1)).collect());
++    }
++    // The panel rejects trees nested more than 64 levels deep.
++    if depth < 64 {
++        row["actionProperties"] = action_properties(layer);
++    }
++    row
++}
++
++fn workspace_state(d: &photocraft_engine::DocState) -> Value {
++    let doc = &d.doc;
++    json!({
++        "documentId": doc.id.0,
++        "name": doc.name,
++        "width": doc.size.width,
++        "height": doc.size.height,
++        "depth": doc.depth.bits(),
++        "resolution": doc.resolution_dpi,
++        "activeLayer": d.active_layer.map(|l| l.0),
++        "selectedLayers": d.selected_layers().iter().map(|l| l.0).collect::<Vec<_>>(),
++        "layers": doc.layers.iter().rev().map(|layer| workspace_layer(layer, 0)).collect::<Vec<_>>(),
++    })
 +}
 +
 +// The engine also consults this hook when a decoded Smart Object names an external file.
@@ -276,7 +309,6 @@ index 0000000..0771e58
 +    let mut out = io::stdout().lock();
 +    let mut root_size = None;
 +    let mut source_siblings = None;
-+    let mut views = std::collections::HashMap::new();
 +    for _ in 0..512 {
 +        let mut line = String::new();
 +        if (&mut input).take(65537).read_line(&mut line)? == 0 {
@@ -354,10 +386,10 @@ index 0000000..0771e58
 +                        {
 +                            return Err("unsupported view target or options".into());
 +                        }
-+                        let x = mapper::unit_value(&desc["x"], "pixelsUnit").ok_or("invalid pan x")?;
-+                        let y = mapper::unit_value(&desc["y"], "pixelsUnit").ok_or("invalid pan y")?;
-+                        let zoom = mapper::unit_value(&desc["z"], "percentUnit").filter(|z| *z > 0.).ok_or("invalid zoom")?;
-+                        views.insert(id, json!({"x":x,"y":y,"zoomPercent":zoom}));
++                        // The disposable workspace has no view. Validate the request as Photoshop would.
++                        mapper::unit_value(&desc["x"], "pixelsUnit").ok_or("invalid pan x")?;
++                        mapper::unit_value(&desc["y"], "pixelsUnit").ok_or("invalid pan y")?;
++                        mapper::unit_value(&desc["z"], "percentUnit").filter(|z| *z > 0.).ok_or("invalid zoom")?;
 +                        json!({})
 +                    } else if desc["_obj"] == "placeEvent" {
 +                        assets::place(&dir, &req, &mut s)?
@@ -433,15 +465,7 @@ index 0000000..0771e58
 +                }
 +                _ => return Err("invalid workspace request".into()),
 +            };
-+            let d = s.active().ok_or("missing document")?;
-+            let mut state = inspect::document(d);
-+            if let Some(rows) = state["layers"].as_array_mut() {
-+                action_properties(&d.doc, rows, 0);
-+            }
-+            if let Some(view) = views.get(&d.doc.id.0) {
-+                state["view"] = view.clone();
-+            }
-+            state["documentId"] = json!(d.doc.id.0);
++            let state = workspace_state(s.active().ok_or("missing document")?);
 +            Ok(json!({"value":value,"state":state}))
 +        })();
 +        let failed = result.is_err();
@@ -471,6 +495,63 @@ index 0000000..0771e58
 +#[cfg(test)]
 +mod transport_tests {
 +    use super::*;
++
++    /// The fields the panel runtime and host read, as the full automation inspection reported them.
++    fn legacy_projection(d: &photocraft_engine::DocState) -> Value {
++        fn rows(doc: &Document, raw: &[Value], depth: usize) -> Vec<Value> {
++            raw.iter()
++                .map(|row| {
++                    let mut out = serde_json::Map::new();
++                    for key in ["id", "name", "kind", "visible", "opacity", "blend", "hasMask", "bounds"] {
++                        out.insert(key.into(), row[key].clone());
++                    }
++                    if let Some(children) = row.get("children").and_then(Value::as_array) {
++                        out.insert("children".into(), Value::Array(rows(doc, children, depth + 1)));
++                    }
++                    if depth < 64 {
++                        let layer = doc.layer(LayerId(row["id"].as_u64().unwrap())).unwrap();
++                        out.insert("actionProperties".into(), action_properties(layer));
++                    }
++                    Value::Object(out)
++                })
++                .collect()
++        }
++        let full = photocraft_engine::inspect::document(d);
++        let mut out = serde_json::Map::new();
++        for key in ["name", "width", "height", "depth", "resolution", "activeLayer", "selectedLayers"] {
++            out.insert(key.into(), full[key].clone());
++        }
++        out.insert("documentId".into(), json!(d.doc.id.0));
++        out.insert("layers".into(), Value::Array(rows(&d.doc, full["layers"].as_array().unwrap(), 0)));
++        Value::Object(out)
++    }
++
++    #[test]
++    fn workspace_state_matches_the_inspected_fields_the_panel_reads() {
++        let mut session = Session::new();
++        session.execute("file.new", json!({"width":24,"height":16,"background":"transparent"})).unwrap();
++        session.execute("layer.new.layer", json!({"name":"Paint"})).unwrap();
++        session.execute("select.all", json!({})).unwrap();
++        session.execute("edit.fill", json!({"color":"#ff0000"})).unwrap();
++        session.execute("select.deselect", json!({})).unwrap();
++        apply(&mut session, &json!({"_obj":"newPlacedLayer"})).unwrap();
++        let target = json!([{"_ref":"property","_property":"generatorSettings"},{"_ref":"layer","_enum":"ordinal","_value":"targetEnum"}]);
++        apply(&mut session, &json!({"_obj":"set","_target":target,"to":{"_obj":"generatorSettings","size":3}})).unwrap();
++        let style = json!({"_obj":"set","_target":[{"_ref":"property","_property":"layerEffects"},{"_ref":"layer","_enum":"ordinal","_value":"targetEnum"}],
++            "to":{"_obj":"layerEffects","scale":{"_unit":"percentUnit","_value":100.0},"solidFill":{"_obj":"solidFill","enabled":true,
++            "mode":{"_enum":"blendMode","_value":"multiply"},"opacity":{"_unit":"percentUnit","_value":50.0},
++            "color":{"_obj":"RGBColor","red":10.0,"grain":20.0,"blue":30.0}}}});
++        apply(&mut session, &style).unwrap();
++        session.execute("layer.new.layer", json!({"name":"Inner"})).unwrap();
++        session.execute("layer.layerMask.revealAll", json!({})).unwrap();
++        session.execute("layer.groupLayers", json!({})).unwrap();
++        let d = session.active().unwrap();
++        let state = workspace_state(d);
++        assert_eq!(state, legacy_projection(d));
++        let text = state.to_string();
++        assert!(text.contains("layerEffects") && text.contains("generatorSettings") && text.contains("children"), "{text}");
++        assert!(text.len() < serde_json::to_string(&photocraft_engine::inspect::document(d)).unwrap().len());
++    }
 +
 +    #[test]
 +    fn native_result_retains_nested_editable_layers_and_settings() {
@@ -2865,11 +2946,342 @@ index 554fd23..f0145ff 100644
 +    assert!(s.undo());
 +    assert_eq!(s.active().unwrap().doc, before);
 +}
+diff --git a/crates/format/src/convert.rs b/crates/format/src/convert.rs
+index 9fc41cb..c48c36f 100644
+--- a/crates/format/src/convert.rs
++++ b/crates/format/src/convert.rs
+@@ -49,0 +50,10 @@ pub(crate) trait Fetch {
++    /// [`Self::tile`] for several tiles, in order, failing with the error the first failing
++    /// fetch would return. Fetchers may decode them concurrently.
++    fn tiles(&mut self, wanted: &[(&str, usize)]) -> Result<Vec<Vec<u8>>> {
++        wanted.iter().map(|(hash, len)| self.tile(hash, *len)).collect()
++    }
++    /// Whether [`Self::tile`] returns bytes before checking their hash. The loader then lists
++    /// each decoded tile in [`Loader::unverified`] for its caller to check before returning.
++    fn defers_tile_hashes(&self) -> bool {
++        false
++    }
+@@ -339,0 +350,2 @@ pub(crate) struct Loader<'a> {
++    /// Decoded tiles whose hashes the fetcher deferred ([`Fetch::defers_tile_hashes`]).
++    pub unverified: Vec<(Hash, Arc<Tile>, SampleType)>,
+@@ -363,0 +376,9 @@ impl Loader<'_> {
++        // Plan the tiles in manifest order, stopping at the first invalid reference. Tiles not
++        // decoded earlier are then fetched together; the first error in manifest order wins.
++        enum Planned<'t> {
++            Cached(Arc<Tile>),
++            Fetch(&'t str),
++        }
++        let mut plan = Vec::with_capacity(m.tiles.len());
++        let mut coords = std::collections::HashSet::new();
++        let mut invalid = None;
+@@ -366 +387,2 @@ impl Loader<'_> {
+-                return Err(FormatError::corrupt(format!("tile ({}, {}) is outside the coordinate range", t.tx, t.ty)));
++                invalid = Some(FormatError::corrupt(format!("tile ({}, {}) is outside the coordinate range", t.tx, t.ty)));
++                break;
+@@ -369,2 +391,3 @@ impl Loader<'_> {
+-            if s.tile(c).is_some() {
+-                return Err(FormatError::corrupt(format!("duplicate tile ({}, {})", t.tx, t.ty)));
++            if !coords.insert((t.tx, t.ty)) {
++                invalid = Some(FormatError::corrupt(format!("duplicate tile ({}, {})", t.tx, t.ty)));
++                break;
+@@ -376 +399,2 @@ impl Loader<'_> {
+-                    return Err(FormatError::corrupt(format!("tile {} is referenced with different sizes", t.hash)));
++                    invalid = Some(FormatError::corrupt(format!("tile {} is referenced with different sizes", t.hash)));
++                    break;
+@@ -378,2 +402,3 @@ impl Loader<'_> {
+-                s.put_tiles([(c, tile.clone())]);
+-                continue;
++                plan.push((c, Planned::Cached(tile.clone())));
++            } else {
++                plan.push((c, Planned::Fetch(t.hash.as_str())));
+@@ -381,5 +406,14 @@ impl Loader<'_> {
+-            let mut bytes = self.fetch.tile(&t.hash, len)?;
+-            swap_to_le(&mut bytes, f.sample);
+-            s.tile_mut(c).bytes_mut().copy_from_slice(&bytes);
+-            if let Some(tile) = s.tile(c) {
+-                self.tiles.entry(f.sample).or_default().insert(t.hash.clone(), tile.clone());
++        }
++        // A batch bounds the decoded bytes held at once.
++        const BATCH: usize = 64;
++        let mut start = 0;
++        while start < plan.len() {
++            let end = (start + BATCH).min(plan.len());
++            let mut wanted: Vec<(&str, usize)> = Vec::new();
++            for (_, p) in &plan[start..end] {
++                if let Planned::Fetch(hash) = p
++                    && !self.tiles.get(&f.sample).is_some_and(|m| m.contains_key(*hash))
++                    && !wanted.iter().any(|(h, _)| h == hash)
++                {
++                    wanted.push((hash, len));
++                }
+@@ -386,0 +421,37 @@ impl Loader<'_> {
++            let fetched = self.fetch.tiles(&wanted)?;
++            let mut decoded: std::collections::HashMap<&str, Vec<u8>> = wanted.iter().map(|(hash, _)| *hash).zip(fetched).collect();
++            for (c, p) in &plan[start..end] {
++                let hash = match p {
++                    Planned::Cached(tile) => {
++                        s.put_tiles([(*c, tile.clone())]);
++                        continue;
++                    }
++                    Planned::Fetch(hash) => *hash,
++                };
++                // A tile repeated within this surface was decoded at its first use.
++                if let Some(tile) = self.tiles.get(&f.sample).and_then(|m| m.get(hash)) {
++                    s.put_tiles([(*c, tile.clone())]);
++                    continue;
++                }
++                let Some(mut bytes) = decoded.remove(hash) else {
++                    return Err(FormatError::corrupt(format!("tile {hash} could not be decoded")));
++                };
++                swap_to_le(&mut bytes, f.sample);
++                s.tile_mut(*c).bytes_mut().copy_from_slice(&bytes);
++                match s.tile(*c) {
++                    Some(tile) => {
++                        if self.fetch.defers_tile_hashes() {
++                            self.unverified.push((hash.to_owned(), tile.clone(), f.sample));
++                        }
++                        self.tiles.entry(f.sample).or_default().insert(hash.to_owned(), tile.clone());
++                    }
++                    None if self.fetch.defers_tile_hashes() => {
++                        return Err(FormatError::corrupt(format!("tile {hash} could not be verified")));
++                    }
++                    None => {}
++                }
++            }
++            start = end;
++        }
++        if let Some(error) = invalid {
++            return Err(error);
 diff --git a/crates/format/src/store.rs b/crates/format/src/store.rs
-index bc61ef4..986bc9c 100644
+index bc61ef4..25eb8be 100644
 --- a/crates/format/src/store.rs
 +++ b/crates/format/src/store.rs
-@@ -1131,0 +1132,31 @@ impl PcraftWriter {
+@@ -157 +157,100 @@ fn hash_bytes(b: &[u8]) -> Hash {
+-    blake3::hash(b).to_hex().to_string()
++    par_hash(b, worker_threads()).to_hex().to_string()
++}
++
++/// Scoped worker threads for CPU-bound bundle work (one on wasm).
++fn worker_threads() -> usize {
++    if cfg!(target_arch = "wasm32") { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 32) }
++}
++
++/// Inputs below this hash in a few milliseconds on one thread.
++const PARALLEL_HASH_MIN: usize = 4 << 20;
++
++/// BLAKE3 of `b`, identical to [`blake3::hash`]. Large inputs (embedded Smart Object files)
++/// hash their left and right BLAKE3 subtrees on scoped threads and merge the chaining values
++/// as the BLAKE3 tree defines; the portable implementation stays in pure Rust.
++fn par_hash(b: &[u8], threads: usize) -> blake3::Hash {
++    par_hash_from(b, threads, PARALLEL_HASH_MIN)
++}
++
++fn par_hash_from(b: &[u8], threads: usize, min: usize) -> blake3::Hash {
++    use blake3::hazmat::{Mode, left_subtree_len, merge_subtrees_root};
++    // The root needs two subtrees, so a single chunk is hashed whole.
++    if threads < 2 || b.len() < min || b.len() <= blake3::CHUNK_LEN {
++        return blake3::hash(b);
++    }
++    // Every split happens at the left subtree length, so offsets stay on subtree boundaries.
++    let depth = threads.next_power_of_two().trailing_zeros().clamp(1, 5);
++    let left = usize::try_from(left_subtree_len(b.len() as u64)).unwrap_or(b.len());
++    let (l, r) = b.split_at(left.min(b.len()));
++    match std::thread::scope(|sc| {
++        let h = sc.spawn(|| subtree_cv(l, 0, depth - 1));
++        let right = subtree_cv(r, left as u64, depth - 1);
++        h.join().map(|left| (left, right))
++    }) {
++        Ok((left, right)) => merge_subtrees_root(&left, &right, Mode::Hash),
++        Err(_) => blake3::hash(b),
++    }
++}
++
++/// The non-root chaining value of the subtree `input` starting at byte `offset`.
++fn subtree_cv(input: &[u8], offset: u64, depth: u32) -> blake3::hazmat::ChainingValue {
++    use blake3::hazmat::{HasherExt, Mode, left_subtree_len, merge_subtrees_non_root};
++    if depth == 0 || input.len() <= blake3::CHUNK_LEN {
++        return blake3::Hasher::new().set_input_offset(offset).update(input).finalize_non_root();
++    }
++    let left = usize::try_from(left_subtree_len(input.len() as u64)).unwrap_or(input.len()).min(input.len());
++    let (l, r) = input.split_at(left);
++    let joined = std::thread::scope(|sc| {
++        let h = sc.spawn(|| subtree_cv(l, offset, depth - 1));
++        let right = subtree_cv(r, offset + left as u64, depth - 1);
++        h.join().map(|left| (left, right))
++    });
++    match joined {
++        Ok((left, right)) => merge_subtrees_non_root(&left, &right, Mode::Hash),
++        // A worker can only fail by panicking; recompute this subtree on the current thread.
++        Err(_) => blake3::Hasher::new().set_input_offset(offset).update(input).finalize_non_root(),
++    }
++}
++
++/// Applies `f` to every item on scoped worker threads, returning results in item order.
++fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Result<Vec<R>> {
++    if threads < 2 || items.len() < 2 {
++        return Ok(items.iter().map(&f).collect());
++    }
++    let next = std::sync::atomic::AtomicUsize::new(0);
++    std::thread::scope(|sc| {
++        let hs: Vec<_> = (0..threads.min(items.len()))
++            .map(|_| {
++                sc.spawn(|| {
++                    let mut out = Vec::new();
++                    loop {
++                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                        let Some(item) = items.get(i) else { break };
++                        out.push((i, f(item)));
++                    }
++                    out
++                })
++            })
++            .collect();
++        // Join every worker before looking at the results (see `par_compress`).
++        let joined: Vec<_> = hs.into_iter().map(|h| h.join()).collect();
++        let mut out = Vec::with_capacity(items.len());
++        for r in joined {
++            out.extend(r.map_err(|_| FormatError::Io(std::io::Error::other("hash worker panicked")))?);
++        }
++        out.sort_unstable_by_key(|(i, _)| *i);
++        Ok(out.into_iter().map(|(_, r)| r).collect())
++    })
++}
++
++/// Checks tiles a load decoded without hashing ([`Fetch::defers_tile_hashes`]) on worker
++/// threads. The first mismatch in load order is reported, as a sequential load would.
++fn verify_tiles(tiles: &[(Hash, Arc<Tile>, SampleType)]) -> Result<()> {
++    let matches = par_map(tiles, worker_threads(), |(hash, tile, sample)| blake3::hash(&tile_le(tile, *sample)).to_hex().as_str() == hash.as_str())?;
++    match tiles.iter().zip(matches).find(|(_, ok)| !ok) {
++        Some(((hash, _, _), _)) => {
++            let path = tile_path(hash).unwrap_or_else(|| hash.clone());
++            Err(FormatError::corrupt(format!("{path}: content does not match its hash")))
++        }
++        None => Ok(()),
++    }
+@@ -369,0 +469,2 @@ struct LoadFetch<'a> {
++    /// Tiles are hashed together after decoding ([`verify_tiles`]) instead of one at a time.
++    defer_tile_hashes: bool,
+@@ -390 +491 @@ impl Fetch for LoadFetch<'_> {
+-        if hash_bytes(&data) != hash {
++        if !self.defer_tile_hashes && blake3::hash(&data).to_hex().as_str() != hash {
+@@ -395,0 +497,48 @@ impl Fetch for LoadFetch<'_> {
++    fn defers_tile_hashes(&self) -> bool {
++        self.defer_tile_hashes
++    }
++
++    /// Reads and charges tiles in order as [`Self::tile`] would, stopping at the first failure,
++    /// then decompresses (and, unless deferred, checks) them on worker threads.
++    fn tiles(&mut self, wanted: &[(&str, usize)]) -> Result<Vec<Vec<u8>>> {
++        let threads = worker_threads();
++        if threads < 2 || wanted.len() < 2 {
++            return wanted.iter().map(|(hash, len)| self.tile(hash, *len)).collect();
++        }
++        let mut compressed = Vec::with_capacity(wanted.len());
++        let mut failure = None;
++        for &(hash, len) in wanted {
++            let Some(path) = tile_path(hash) else {
++                failure = Some(FormatError::corrupt(format!("invalid tile hash `{hash}`")));
++                break;
++            };
++            if let Err(error) = self.account(len) {
++                failure = Some(error);
++                break;
++            }
++            match self.src.get(&path, len + len / 8 + 4096) {
++                Ok(z) => compressed.push((hash, len, path, z)),
++                Err(error) => {
++                    failure = Some(error);
++                    break;
++                }
++            }
++        }
++        let check = !self.defer_tile_hashes;
++        let decoded = par_map(&compressed, threads, |(hash, len, path, z)| {
++            let data = decompress(z, *len, path)?;
++            if check && blake3::hash(&data).to_hex().as_str() != *hash {
++                return Err(FormatError::corrupt(format!("{path}: content does not match its hash")));
++            }
++            Ok(data)
++        })?;
++        let mut out = Vec::with_capacity(decoded.len());
++        for data in decoded {
++            out.push(data?);
++        }
++        match failure {
++            Some(error) => Err(error),
++            None => Ok(out),
++        }
++    }
++
+@@ -458 +607 @@ pub(crate) fn load_measured(src: &dyn ByteSource, opts: &LoadOptions) -> Result<
+-    let mut fetch = LoadFetch { src, opts: *opts, total: 0, blobs: HashMap::new() };
++    let mut fetch = LoadFetch { src, opts: *opts, total: 0, blobs: HashMap::new(), defer_tile_hashes: true };
+@@ -465,0 +615 @@ pub(crate) fn load_measured(src: &dyn ByteSource, opts: &LoadOptions) -> Result<
++        unverified: Vec::new(),
+@@ -467,0 +618,2 @@ pub(crate) fn load_measured(src: &dyn ByteSource, opts: &LoadOptions) -> Result<
++    // No document is returned until every decoded tile matches its content hash.
++    verify_tiles(&std::mem::take(&mut loader.unverified))?;
+@@ -542,0 +695,30 @@ impl Sink for Collect<'_> {
++/// Finds the tiles and blobs a save would hash that the writer's caches do not name yet.
++struct Gather<'c> {
++    hash_cache: &'c TileHashCache,
++    blob_hash_cache: &'c BlobHashCache,
++    seen: HashSet<(usize, SampleType)>,
++    seen_blobs: HashSet<usize>,
++    tiles: Vec<(Arc<Tile>, SampleType)>,
++    blobs: Vec<Arc<Vec<u8>>>,
++}
++
++impl Sink for Gather<'_> {
++    fn tile(&mut self, format: PixelFormat, tile: &Arc<Tile>) -> Hash {
++        let key = (Arc::as_ptr(tile) as usize, format.sample);
++        let cached = self.hash_cache.get(&key).is_some_and(|(w, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(tile)));
++        if !cached && self.seen.insert(key) {
++            self.tiles.push((tile.clone(), format.sample));
++        }
++        Hash::new()
++    }
++
++    fn blob(&mut self, data: &Arc<Vec<u8>>) -> Hash {
++        let key = Arc::as_ptr(data) as usize;
++        let cached = self.blob_hash_cache.get(&key).is_some_and(|(w, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(data)));
++        if !cached && self.seen_blobs.insert(key) {
++            self.blobs.push(data.clone());
++        }
++        Hash::new()
++    }
++}
++
+@@ -1111,0 +1294 @@ impl PcraftWriter {
++        self.prehash(doc)?;
+@@ -1131,0 +1315,58 @@ impl PcraftWriter {
++    /// Hash the document's uncached tiles on worker threads before the manifest pass, which then
++    /// takes every hash from the caches. The objects and hashes are those of a sequential save.
++    fn prehash(&mut self, doc: &Document) -> Result<()> {
++        let threads = worker_threads();
++        if threads < 2 {
++            return Ok(());
++        }
++        let mut gather = Gather {
++            hash_cache: &self.hash_cache,
++            blob_hash_cache: &self.blob_hash_cache,
++            seen: HashSet::new(),
++            seen_blobs: HashSet::new(),
++            tiles: Vec::new(),
++            blobs: Vec::new(),
++        };
++        convert::doc_m(doc, &mut gather)?;
++        let Gather { tiles, blobs, .. } = gather;
++        let hashes = par_map(&tiles, threads, |(tile, sample)| blake3::hash(&tile_le(tile, *sample)).to_hex().to_string())?;
++        for ((tile, sample), hash) in tiles.iter().zip(hashes) {
++            self.hash_cache.insert((Arc::as_ptr(tile) as usize, *sample), (Arc::downgrade(tile), hash));
++        }
++        for blob in blobs.iter().filter(|blob| blob.len() >= PARALLEL_HASH_MIN) {
++            self.blob_hash_cache.insert(Arc::as_ptr(blob) as usize, (Arc::downgrade(blob), hash_bytes(blob)));
++        }
++        Ok(())
++    }
++
 +    /// Encode a short-lived, preview-free exchange bundle. Store raw Zstandard blocks
 +    /// when they fit the transport budget. Larger documents use ordinary compression.
 +    pub fn save_transfer(doc: &Document, max_bytes: usize) -> Result<Vec<u8>> {
@@ -2901,7 +3313,7 @@ index bc61ef4..986bc9c 100644
 +        zip.finish()
 +    }
 +
-@@ -1573,0 +1605,16 @@ fn parallel_previews_preserve_conversion_blobs_and_propagate_report_limits() {
+@@ -1573,0 +1815,16 @@ fn parallel_previews_preserve_conversion_blobs_and_propagate_report_limits() {
 +#[cfg(test)]
 +#[test]
 +fn transfer_frames_round_trip_and_fall_back_to_compression() {
@@ -2918,6 +3330,162 @@ index bc61ef4..986bc9c 100644
 +    assert_eq!(PcraftWriter::save_transfer(&doc, compressed.len()).unwrap(), compressed);
 +}
 +
+@@ -1806 +2063 @@ fn an_incompressible_blob_at_its_limit_still_loads() {
+-    let mut fetch = LoadFetch { src: &src, opts: crate::LoadOptions::default(), total: 0, blobs: HashMap::new() };
++    let mut fetch = LoadFetch { src: &src, opts: crate::LoadOptions::default(), total: 0, blobs: HashMap::new(), defer_tile_hashes: false };
+@@ -1808 +2065,5 @@ fn an_incompressible_blob_at_its_limit_still_loads() {
+-    assert!(LoadFetch { src: &src, opts: crate::LoadOptions::default(), total: 0, blobs: HashMap::new() }.blob_bounded(&hash, data.len() - 1).is_err());
++    assert!(
++        LoadFetch { src: &src, opts: crate::LoadOptions::default(), total: 0, blobs: HashMap::new(), defer_tile_hashes: false }
++            .blob_bounded(&hash, data.len() - 1)
++            .is_err()
++    );
+@@ -1811 +2072 @@ fn an_incompressible_blob_at_its_limit_still_loads() {
+-    let spent = |total: u64| LoadFetch { src: &src, opts, total, blobs: HashMap::new() };
++    let spent = |total: u64| LoadFetch { src: &src, opts, total, blobs: HashMap::new(), defer_tile_hashes: false };
+@@ -1826,0 +2088,142 @@ fn a_zstd_window_past_the_limit_is_a_limit_not_corruption() {
++
++#[cfg(test)]
++#[test]
++fn parallel_hash_matches_blake3_for_every_tree_shape() {
++    let mut state = 0x9e37_79b9_7f4a_7c15u64;
++    let bytes: Vec<u8> = (0..(9 << 20) + 4099)
++        .map(|_| {
++            state ^= state << 13;
++            state ^= state >> 7;
++            state ^= state << 17;
++            state as u8
++        })
++        .collect();
++    let chunk = blake3::CHUNK_LEN;
++    let mut lengths: Vec<usize> = vec![0, 1, chunk - 1, chunk, chunk + 1, 2 * chunk, 2 * chunk + 1, 3 * chunk - 1, 3 * chunk + 7, 64 * chunk, 64 * chunk + 1];
++    lengths.extend((1..40).map(|i| i * 7919 + i));
++    lengths.extend([PARALLEL_HASH_MIN - 1, PARALLEL_HASH_MIN, PARALLEL_HASH_MIN + 1, bytes.len()]);
++    for len in lengths {
++        let input = &bytes[..len];
++        let expected = blake3::hash(input);
++        for threads in [1, 2, 3, 5, 8, 15, 32] {
++            assert_eq!(par_hash_from(input, threads, 0), expected, "len {len} threads {threads}");
++        }
++        assert_eq!(par_hash(input, 8), expected, "len {len}");
++        assert_eq!(hash_bytes(input), expected.to_hex().to_string());
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn prehashed_saves_store_the_objects_of_a_sequential_save() {
++    use photocraft_doc::{Layer, LayerContent};
++    let mut doc = Document::new("prehash", photocraft_geom::Size::new(700, 300), photocraft_color::ColorMode::Rgb, SampleType::U8);
++    for n in 0..3u8 {
++        let mut surface = photocraft_raster::Surface::new(doc.pixel_format());
++        for x in 0..600 {
++            surface.write_pixel(x, i32::from(n) * 40 + x % 37, &[f32::from(n) / 3.0, 0.5, x as f32 / 600.0, 1.0]);
++        }
++        doc.layers.push(Layer::new(format!("pixels {n}"), LayerContent::Raster(surface)));
++    }
++    doc.metadata.exif = Some(Arc::new((0..PARALLEL_HASH_MIN + 4097).map(|i| (i % 251) as u8).collect()));
++    let mut sequential = Collect::default();
++    let model = convert::doc_m(&doc, &mut sequential).unwrap();
++    let mut writer = PcraftWriter::new();
++    let prepared = writer.prepare(&doc, &SaveOptions::default()).unwrap();
++    assert_eq!(serde_json::to_value(&prepared.model.document).unwrap(), serde_json::to_value(&model).unwrap());
++    let paths: Vec<_> = prepared.objects.keys().cloned().collect();
++    let expected: Vec<_> = sequential
++        .tiles
++        .keys()
++        .filter_map(|h| tile_path(h))
++        .chain(sequential.blobs.keys().filter_map(|h| blob_path(h)))
++        .collect::<std::collections::BTreeSet<_>>()
++        .into_iter()
++        .collect();
++    assert_eq!(paths, expected);
++    assert!(sequential.tiles.len() > 3 && sequential.blobs.len() == 1);
++    let raw = PcraftWriter::save_transfer(&doc, 64 << 20).unwrap();
++    assert_eq!(crate::load_from_bytes(&raw).unwrap(), doc);
++}
++
++#[cfg(test)]
++#[test]
++fn deferred_tile_checks_still_reject_altered_content() {
++    use photocraft_doc::{Layer, LayerContent};
++    /// Serves one tile with a byte changed, in a valid zstd frame under its original name.
++    struct Altered<'a> {
++        zip: ZipSource<'a>,
++        path: String,
++    }
++    impl ByteSource for Altered<'_> {
++        fn get(&self, path: &str, max: usize) -> Result<Vec<u8>> {
++            let bytes = self.zip.get(path, max)?;
++            if path != self.path {
++                return Ok(bytes);
++            }
++            let mut data = decompress_bounded(&bytes, usize::MAX, None, path)?;
++            data[0] ^= 1;
++            Ok(Compressor::new().run(Source::Owned(data)))
++        }
++    }
++    let mut doc = Document::new("verify", photocraft_geom::Size::new(600, 300), photocraft_color::ColorMode::Rgb, SampleType::U8);
++    for n in 0..3 {
++        let mut surface = photocraft_raster::Surface::new(doc.pixel_format());
++        surface.write_pixel(3 + n * 250, 4, &[1.0, 0.0, 0.0, 1.0]);
++        doc.layers.push(Layer::new(format!("pixels {n}"), LayerContent::Raster(surface)));
++    }
++    let raw = PcraftWriter::save_transfer(&doc, 64 << 20).unwrap();
++    let manifest = read_manifest(&ZipSource::new(&raw).unwrap(), &LoadOptions::default()).unwrap();
++    let ContentM::Raster { surface, .. } = &manifest.document.layers[1].content else { panic!("raster layer") };
++    let path = tile_path(&surface.tiles[0].hash).unwrap();
++    let unaltered = Altered { zip: ZipSource::new(&raw).unwrap(), path: String::new() };
++    assert_eq!(load(&unaltered, &LoadOptions::default()).unwrap(), doc);
++    let altered = Altered { zip: ZipSource::new(&raw).unwrap(), path: path.clone() };
++    let error = load(&altered, &LoadOptions::default()).unwrap_err().to_string();
++    assert!(error.contains(&format!("{path}: content does not match its hash")), "{error}");
++}
++
++#[cfg(test)]
++#[test]
++fn batched_tile_loads_match_documents_and_report_damaged_tiles() {
++    use photocraft_doc::{Layer, LayerContent};
++    struct Damaged<'a> {
++        zip: ZipSource<'a>,
++        path: String,
++    }
++    impl ByteSource for Damaged<'_> {
++        fn get(&self, path: &str, max: usize) -> Result<Vec<u8>> {
++            let mut bytes = self.zip.get(path, max)?;
++            if path == self.path {
++                bytes.truncate(bytes.len() / 2);
++            }
++            Ok(bytes)
++        }
++    }
++    let mut doc = Document::new("batched", photocraft_geom::Size::new(2600, 2600), photocraft_color::ColorMode::Rgb, SampleType::U8);
++    // One layer of identical opaque tiles (a shared hash) and one of distinct tiles, both
++    // spanning more tiles than one fetch batch.
++    let mut solid = photocraft_raster::Surface::new(doc.pixel_format());
++    let mut varied = photocraft_raster::Surface::new(doc.pixel_format());
++    for y in (0..2600).step_by(256) {
++        for x in (0..2600).step_by(256) {
++            for dy in 0..256.min(2600 - y) {
++                for dx in 0..256.min(2600 - x) {
++                    solid.write_pixel(x + dx, y + dy, &[0.2, 0.4, 0.6, 1.0]);
++                }
++            }
++            varied.write_pixel(x + (x / 256) % 7, y + (y / 256) % 5, &[1.0, (x % 255) as f32 / 255.0, 0.0, 1.0]);
++        }
++    }
++    doc.layers.push(Layer::new("solid", LayerContent::Raster(solid)));
++    doc.layers.push(Layer::new("varied", LayerContent::Raster(varied)));
++    let bytes = crate::save_to_bytes(&doc, &SaveOptions::default()).unwrap();
++    assert_eq!(crate::load_from_bytes(&bytes).unwrap(), doc);
++    let manifest = read_manifest(&ZipSource::new(&bytes).unwrap(), &LoadOptions::default()).unwrap();
++    let ContentM::Raster { surface, .. } = &manifest.document.layers[1].content else { panic!("raster layer") };
++    assert!(surface.tiles.len() > 64);
++    let path = tile_path(&surface.tiles[70].hash).unwrap();
++    let damaged = Damaged { zip: ZipSource::new(&bytes).unwrap(), path: path.clone() };
++    let error = load(&damaged, &LoadOptions::default()).unwrap_err().to_string();
++    assert!(error.contains(&path), "{error}");
++}
 diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
 index a8cf267..3543c8a 100644
 --- a/crates/ui-egui/src/app.rs

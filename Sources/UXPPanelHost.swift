@@ -749,12 +749,13 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                                 }, replyHandler: replyHandler)
                             case "readPixels":
                                 self.actionPixels = answer.pixels
-                                replyHandler(try Self.bridgeValue(answer.result?.value ?? .null), nil)
+                                replyHandler(answer.result?.value ?? NSNull(), nil)
                             default:
-                                var response: [String: JSONValue] = [:]
+                                // These are the worker's parsed reply objects, already valid for WebKit.
+                                var response: [String: Any] = [:]
                                 response["result"] = answer.result?.value
                                 response["state"] = answer.result?.state
-                                replyHandler(try Self.bridgeValue(.object(response)), nil)
+                                replyHandler(response, nil)
                             }
                         } catch {
                             self.clearActionWorkspace()

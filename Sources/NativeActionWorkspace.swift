@@ -11,16 +11,11 @@ final class NativeActionWorkspace: @unchecked Sendable {
     private static let maxSteps = 512
     private static let timeout: UInt64 = 45_000_000_000
 
-    struct ResultBody: Decodable, Sendable {
-        let value: JSONValue?
-        let state: JSONValue?
-    }
-
-    private struct Reply: Decodable {
-        let id: UInt64
-        let ok: Bool
-        let result: ResultBody?
-        let error: String?
+    /// The worker's `value` and `state`, parsed once by Foundation. They are immutable
+    /// property-list objects that WebKit accepts as a panel reply without another encoding pass.
+    struct ResultBody: @unchecked Sendable {
+        let value: Any?
+        let state: Any?
     }
 
     struct Answer: Sendable {
@@ -50,18 +45,19 @@ final class NativeActionWorkspace: @unchecked Sendable {
         let name: String
         let generatorSettings: JSONValue?
 
-        init(state: JSONValue?) throws {
-            guard case .object(let document) = state, case .integer(let active) = document["activeLayer"],
-                  case .array(let layers) = document["layers"] else {
+        init(state: Any?) throws {
+            guard let document = state as? [String: Any],
+                  case .integer(let active)? = document["activeLayer"].flatMap({ try? JSONValue(shallow: $0) }),
+                  let layers = document["layers"] as? [Any] else {
                 throw WorkspaceFailure("The Photoshop worker did not identify the active Smart Object.")
             }
-            for case .object(let layer) in layers {
-                guard case .integer(active) = layer["id"],
-                      case .string("Smart Object") = layer["kind"],
-                      case .string(let name) = layer["name"] else { continue }
+            for case let layer as [String: Any] in layers {
+                guard case .integer(active)? = layer["id"].flatMap({ try? JSONValue(shallow: $0) }),
+                      layer["kind"] as? String == "Smart Object",
+                      let name = layer["name"] as? String else { continue }
                 self.name = name
-                if case .object(let properties) = layer["actionProperties"] {
-                    generatorSettings = properties["generatorSettings"]
+                if let properties = layer["actionProperties"] as? [String: Any] {
+                    generatorSettings = try properties["generatorSettings"].map { try JSONValue(foundation: $0) }
                 } else {
                     generatorSettings = nil
                 }
@@ -133,11 +129,13 @@ final class NativeActionWorkspace: @unchecked Sendable {
             guard encoded.count < Self.maxRequestBytes else { throw WorkspaceFailure("The Photoshop action request is too large.") }
             let deadline = DispatchTime.now().uptimeNanoseconds + Self.timeout
             try send(encoded + Data([10]), descriptor: socket.fileDescriptor, deadline: deadline)
-            let reply = try JSONDecoder().decode(Reply.self, from: readLine(descriptor: socket.fileDescriptor, deadline: deadline))
-            guard reply.id == nextID else { throw WorkspaceFailure("The Photoshop action worker returned an invalid reply.") }
-            guard reply.ok else { throw WorkspaceFailure(reply.error ?? "The Photoshop action could not run.") }
+            let reply = try Self.reply(readLine(descriptor: socket.fileDescriptor, deadline: deadline))
+            guard case .integer(let id)? = reply.id, id >= 0, UInt64(id) == nextID, case .boolean(let ok)? = reply.ok else {
+                throw WorkspaceFailure("The Photoshop action worker returned an invalid reply.")
+            }
+            guard ok else { throw WorkspaceFailure(reply.error ?? "The Photoshop action could not run.") }
             if command == "finish" {
-                guard case .object(let value) = reply.result?.value else {
+                guard case .object(let value)? = try reply.result?.value.map({ try JSONValue(foundation: $0) }) else {
                     throw WorkspaceFailure("The Photoshop action worker returned no result.")
                 }
                 var answer = Answer(result: reply.result)
@@ -196,7 +194,7 @@ final class NativeActionWorkspace: @unchecked Sendable {
                 return answer
             }
             if command == "readPixels" {
-                guard case .object(let details) = reply.result?.value,
+                guard case .object(let details)? = try reply.result?.value.map({ try JSONValue(foundation: $0) }),
                       case .integer(let width) = details["width"], width > 0, width <= Int64(Self.maxPixels),
                       case .integer(let height) = details["height"], height > 0, height <= Int64(Self.maxPixels) / width,
                       case .integer(let components) = details["components"], components == 3 || components == 4 else {
@@ -217,6 +215,39 @@ final class NativeActionWorkspace: @unchecked Sendable {
             stop()
             throw error
         }
+    }
+
+    private struct Reply {
+        let id: JSONValue?
+        let ok: JSONValue?
+        let result: ResultBody?
+        let error: String?
+    }
+
+    /// Replies carry the panel's whole layer tree after every step. Foundation parses it far
+    /// faster than `Codable`, and the panel receives the parsed objects unchanged.
+    private static func reply(_ line: Data) throws -> Reply {
+        guard let frame = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+            throw WorkspaceFailure("The Photoshop action worker returned an invalid reply.")
+        }
+        // As with the former Decodable reply, a JSON null is an absent field.
+        func field(_ object: [String: Any], _ key: String) -> Any? {
+            object[key].flatMap { $0 is NSNull ? nil : $0 }
+        }
+        var result: ResultBody?
+        if let body = field(frame, "result") {
+            guard let body = body as? [String: Any] else {
+                throw WorkspaceFailure("The Photoshop action worker returned an invalid reply.")
+            }
+            result = ResultBody(value: field(body, "value"), state: field(body, "state"))
+        }
+        let error = field(frame, "error")
+        guard error == nil || error is String else {
+            throw WorkspaceFailure("The Photoshop action worker returned an invalid reply.")
+        }
+        return Reply(id: try field(frame, "id").map { try JSONValue(shallow: $0) },
+                     ok: try field(frame, "ok").map { try JSONValue(shallow: $0) },
+                     result: result, error: error as? String)
     }
 
     private func stage(_ asset: Asset) throws -> String {
@@ -333,4 +364,40 @@ final class NativeActionWorkspace: @unchecked Sendable {
 private struct WorkspaceFailure: LocalizedError {
     let errorDescription: String?
     init(_ reason: String) { errorDescription = reason }
+}
+
+extension JSONValue {
+    /// Converts JSONSerialization output with the same typing as `JSONValue`'s decoder:
+    /// an integral number in `Int64` range is an integer, and booleans stay booleans.
+    init(foundation object: Any, depth: Int = 0) throws {
+        guard depth <= 256 else { throw WorkspaceFailure("The Photoshop worker reply is nested too deeply.") }
+        if let array = object as? [Any] {
+            self = .array(try array.map { try JSONValue(foundation: $0, depth: depth + 1) })
+        } else if let dictionary = object as? [String: Any] {
+            self = .object(try dictionary.mapValues { try JSONValue(foundation: $0, depth: depth + 1) })
+        } else {
+            self = try JSONValue(shallow: object)
+        }
+    }
+
+    /// A scalar from JSONSerialization. Arrays and objects are rejected.
+    init(shallow object: Any) throws {
+        if object is NSNull {
+            self = .null
+        } else if let number = object as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                self = .boolean(number.boolValue)
+            } else if !CFNumberIsFloatType(number), let integer = number as? Int64 {
+                self = .integer(integer)
+            } else if let integer = Int64(exactly: number.doubleValue) {
+                self = .integer(integer)
+            } else {
+                self = .number(number.doubleValue)
+            }
+        } else if let string = object as? String {
+            self = .string(string)
+        } else {
+            throw WorkspaceFailure("The Photoshop worker returned an invalid value.")
+        }
+    }
 }
