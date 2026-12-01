@@ -7,10 +7,10 @@ index 4130022..acbec17 100644
 +plugincraft = []
 diff --git a/apps/photocraft/src/actionjson.rs b/apps/photocraft/src/actionjson.rs
 new file mode 100644
-index 0000000..58495f5
+index 0000000..c09e185
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson.rs
-@@ -0,0 +1,460 @@
+@@ -0,0 +1,483 @@
 +//! A disposable engine session. Only the host supplies exchange paths.
 +mod adjust;
 +mod assets;
@@ -30,7 +30,23 @@ index 0000000..58495f5
 +
 +// PhotoCraft preserves custom PSD layer blocks across imports, exports and duplicates.
 +const MAX_NATIVE_BYTES: usize = 384 << 20;
++const MAX_SOURCE_PIXELS: u64 = 16_777_216;
 +const SETTINGS_KEY: [u8; 4] = *b"PcGS";
++
++fn source_size(ext: &str, bytes: &[u8]) -> Result<photocraft_geom::Size, Error> {
++    if ext == "pcraft" {
++        return Ok(photocraft_format::read_manifest(bytes)?.document.size);
++    }
++    let offset = match ext {
++        "psd" if bytes.len() >= 26 && bytes.starts_with(b"8BPS\0\x01") => 14,
++        "png" if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") => 16,
++        _ => return Err("invalid source image format".into()),
++    };
++    let first = u32::from_be_bytes(bytes[offset..offset + 4].try_into()?);
++    let second = u32::from_be_bytes(bytes[offset + 4..offset + 8].try_into()?);
++    // PSD stores height first, whereas PNG stores width first.
++    Ok(if ext == "psd" { photocraft_geom::Size::new(second, first) } else { photocraft_geom::Size::new(first, second) })
++}
 +
 +fn generator_settings(layer: &photocraft_doc::Layer) -> Option<Value> {
 +    let (_, bytes) = layer.psd_blocks.iter().find(|(key, _)| *key == SETTINGS_KEY)?;
@@ -275,9 +291,16 @@ index 0000000..58495f5
 +            let value = match command {
 +                "abort" => return Ok(json!({})),
 +                "begin" if root_size.is_none() => {
++                    let bundle = dir.join("source.pcraft");
 +                    let psd = dir.join("source.psd");
-+                    let native = psd.try_exists()? || psd.is_symlink();
-+                    let (name, ext) = if native { ("source.psd", "psd") } else { ("source.png", "png") };
++                    let (name, ext) = if bundle.try_exists()? || bundle.is_symlink() {
++                        ("source.pcraft", "pcraft")
++                    } else if psd.try_exists()? || psd.is_symlink() {
++                        ("source.psd", "psd")
++                    } else {
++                        ("source.png", "png")
++                    };
++                    let native = ext != "png";
 +                    let path = dir.join(name);
 +                    let meta = path.symlink_metadata()?;
 +                    let limit = if native { MAX_NATIVE_BYTES } else { 64 << 20 };
@@ -285,15 +308,8 @@ index 0000000..58495f5
 +                        return Err("invalid source".into());
 +                    }
 +                    let bytes = std::fs::read(path)?;
-+                    if native && (bytes.len() < 26 || &bytes[..6] != b"8BPS\0\x01") {
-+                        return Err("expected PSD".into());
-+                    }
-+                    if !native && (bytes.len() < 24 || bytes[..8] != *b"\x89PNG\r\n\x1a\n") {
-+                        return Err("expected PNG".into());
-+                    }
-+                    let dim = |i| u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
-+                    let offset = if native { 14 } else { 16 };
-+                    if u64::from(dim(offset)) * u64::from(dim(offset + 4)) > 16_777_216 {
++                    let size = source_size(ext, &bytes)?;
++                    if u64::from(size.width) * u64::from(size.height) > MAX_SOURCE_PIXELS {
 +                        return Err("source too large".into());
 +                    }
 +                    let v = photocraft_engine::file_cmds::open_bytes_as(&mut s, name, &bytes, Some(ext), None)?;
@@ -366,19 +382,6 @@ index 0000000..58495f5
 +                    if s.active_index() != Some(0) || s.active().map(|d| d.doc.size) != root_size {
 +                        return Err("root document must be active at original size".into());
 +                    }
-+                    let path = dir.join("result.png");
-+                    if path.try_exists()? || path.is_symlink() {
-+                        return Err("result exists".into());
-+                    }
-+                    let encoded = photocraft_io::export(
-+                        &s.active().ok_or("missing document")?.doc,
-+                        "png",
-+                        &photocraft_io::ExportOptions { read_linked_files: false, ..Default::default() },
-+                    )?;
-+                    let mut output = std::fs::File::create_new(path)?;
-+                    output.write_all(&encoded.bytes)?;
-+                    output.flush()?;
-+                    let mut result = json!({"bytes":encoded.bytes.len()});
 +                    let state = s.active().ok_or("missing document")?;
 +                    let smart_index = state.doc.layers.iter().position(|l| Some(l.id) == state.active_layer && matches!(l.content, LayerContent::Smart(_)));
 +                    let released = source_siblings.as_ref().filter(|_| req["releaseLayers"] == true).map(|siblings| {
@@ -390,16 +393,36 @@ index 0000000..58495f5
 +                            return Err("could not identify the released Photoshop layers".into());
 +                        }
 +                    }
-+                    if smart_index.is_some() || released.is_some() {
-+                        let native =
-+                            photocraft_io::export(&state.doc, "psd", &photocraft_io::ExportOptions { read_linked_files: false, ..Default::default() })?;
-+                        if native.bytes.len() > MAX_NATIVE_BYTES {
-+                            return Err("result PSD too large".into());
++                    let layered = smart_index.is_some() || released.is_some();
++                    let options = photocraft_io::ExportOptions { read_linked_files: false, ..Default::default() };
++                    let mut result = json!({});
++                    // Older hosts and hosts that cannot import editable layers still need the PNG.
++                    if !layered || req["preferLayeredResult"] != true {
++                        let path = dir.join("result.png");
++                        if path.try_exists()? || path.is_symlink() {
++                            return Err("result exists".into());
 +                        }
-+                        let mut file = std::fs::File::create_new(dir.join("result.psd"))?;
-+                        file.write_all(&native.bytes)?;
++                        let encoded = photocraft_io::export(&state.doc, "png", &options)?;
++                        let mut output = std::fs::File::create_new(path)?;
++                        output.write_all(&encoded.bytes)?;
++                        output.flush()?;
++                        result["bytes"] = json!(encoded.bytes.len());
++                    }
++                    if layered {
++                        // Native bundles retain the layer tree and embedded Smart Objects
++                        // without rendering a compatibility composite or encoding a thumbnail.
++                        let (name, size_key, bytes) = if req["preferLayeredResult"] == true {
++                            ("result.pcraft", "nativeBytes", smart_cmds::encode_source(&state.doc)?)
++                        } else {
++                            ("result.psd", "psdBytes", photocraft_io::export(&state.doc, "psd", &options)?.bytes)
++                        };
++                        if bytes.len() > MAX_NATIVE_BYTES {
++                            return Err("layered result too large".into());
++                        }
++                        let mut file = std::fs::File::create_new(dir.join(name))?;
++                        file.write_all(&bytes)?;
 +                        file.flush()?;
-+                        result["psdBytes"] = json!(native.bytes.len());
++                        result[size_key] = json!(bytes.len());
 +                        if let Some(indices) = released {
 +                            result["releasedLayerIndices"] = json!(indices);
 +                        } else if let Some(index) = smart_index {

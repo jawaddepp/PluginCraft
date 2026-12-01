@@ -5,7 +5,7 @@ import Foundation
 /// exchange directory is visible to its document and pixel operations.
 final class NativeActionWorkspace: @unchecked Sendable {
     static let maxPixels = 16_777_216
-    static let maxPSDBytes = 384 * 1_024 * 1_024
+    static let maxLayeredBytes = 384 * 1_024 * 1_024
     private static let maxRequestBytes = 65_536
     private static let maxMessageBytes = 2 * 1_024 * 1_024
     private static let maxSteps = 512
@@ -137,19 +137,39 @@ final class NativeActionWorkspace: @unchecked Sendable {
             guard reply.id == nextID else { throw WorkspaceFailure("The Photoshop action worker returned an invalid reply.") }
             guard reply.ok else { throw WorkspaceFailure(reply.error ?? "The Photoshop action could not run.") }
             if command == "finish" {
-                let file = directory.appendingPathComponent("result.png")
-                try Self.checkFile(file, maxBytes: 128 * 1_024 * 1_024)
-                var answer = Answer(result: reply.result, renderedFile: file)
-                if case .object(let value) = reply.result?.value,
-                   value["resultLayerIndex"] != nil || value["releasedLayerIndices"] != nil {
-                    guard case .integer(let length) = value["psdBytes"], (1...Int64(Self.maxPSDBytes)).contains(length) else {
+                guard case .object(let value) = reply.result?.value else {
+                    throw WorkspaceFailure("The Photoshop action worker returned no result.")
+                }
+                var answer = Answer(result: reply.result)
+                if let size = value["bytes"] {
+                    let maxPNGBytes = 128 * 1_024 * 1_024
+                    guard case .integer(let length) = size, (1...Int64(maxPNGBytes)).contains(length) else {
+                        throw WorkspaceFailure("The Photoshop worker returned an invalid raster result.")
+                    }
+                    let file = directory.appendingPathComponent("result.png")
+                    try Self.checkFile(file, maxBytes: maxPNGBytes, exactBytes: Int(length))
+                    answer.renderedFile = file
+                }
+                if value["resultLayerIndex"] != nil || value["releasedLayerIndices"] != nil {
+                    let layeredFile: URL
+                    let size: JSONValue?
+                    if let nativeBytes = value["nativeBytes"] {
+                        guard case .boolean(true) = fields["preferLayeredResult"], value["psdBytes"] == nil else {
+                            throw WorkspaceFailure("The Photoshop worker returned an unexpected native document.")
+                        }
+                        layeredFile = directory.appendingPathComponent("result.pcraft")
+                        size = nativeBytes
+                    } else {
+                        layeredFile = directory.appendingPathComponent("result.psd")
+                        size = value["psdBytes"]
+                    }
+                    guard case .integer(let length) = size, (1...Int64(Self.maxLayeredBytes)).contains(length) else {
                         throw WorkspaceFailure("The Photoshop worker returned an invalid layered result.")
                     }
-                    let psd = directory.appendingPathComponent("result.psd")
-                    try Self.checkFile(psd, maxBytes: Int(length), exactBytes: Int(length))
+                    try Self.checkFile(layeredFile, maxBytes: Int(length), exactBytes: Int(length))
                     if case .integer(let index) = value["resultLayerIndex"],
                        (0..<32_768).contains(index), value["releasedLayerIndices"] == nil {
-                        answer.editableResult = EditableResult(source: Source(file: psd, layerIndex: Int(index)),
+                        answer.editableResult = EditableResult(source: Source(file: layeredFile, layerIndex: Int(index)),
                                                               layer: try EditableLayer(state: reply.result?.state))
                     } else if case .array(let raw) = value["releasedLayerIndices"],
                               (1...64).contains(raw.count), value["resultLayerIndex"] == nil {
@@ -161,9 +181,15 @@ final class NativeActionWorkspace: @unchecked Sendable {
                               zip(indices, indices.dropFirst()).allSatisfy({ $0.0 < $0.1 }) else {
                             throw WorkspaceFailure("The Photoshop worker returned invalid released layer indices.")
                         }
-                        answer.releasedResult = ReleasedResult(file: psd, layerIndices: indices)
+                        answer.releasedResult = ReleasedResult(file: layeredFile, layerIndices: indices)
                     } else {
                         throw WorkspaceFailure("The Photoshop worker returned an invalid layered result.")
+                    }
+                }
+                if answer.renderedFile == nil {
+                    guard case .boolean(true) = fields["preferLayeredResult"],
+                          answer.editableResult != nil || answer.releasedResult != nil else {
+                        throw WorkspaceFailure("The Photoshop action worker returned no image.")
                     }
                 }
                 stop()
@@ -210,8 +236,12 @@ final class NativeActionWorkspace: @unchecked Sendable {
             throw WorkspaceFailure("The PhotoCraft Photoshop worker is unavailable.")
         }
         let native = source.layerIndex != nil
-        try Self.checkFile(source.file, maxBytes: native ? Self.maxPSDBytes : 64 * 1_024 * 1_024)
-        let input = directory.appendingPathComponent(native ? "source.psd" : "source.png")
+        let ext = source.file.pathExtension.lowercased()
+        guard native ? (ext == "pcraft" || ext == "psd") : ext == "png" else {
+            throw WorkspaceFailure("The Photoshop workspace received an unsupported source document.")
+        }
+        try Self.checkFile(source.file, maxBytes: native ? Self.maxLayeredBytes : 64 * 1_024 * 1_024)
+        let input = directory.appendingPathComponent("source.\(ext)")
         try FileManager.default.copyItem(at: source.file, to: input)
         var descriptors = [Int32](repeating: -1, count: 2)
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0 else {

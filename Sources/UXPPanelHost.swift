@@ -45,7 +45,8 @@ struct UXPPanelHost {
         DispatchQueue.main.async {
             PanelWindow(panel: panel, image: image, resolution: session.resolution, document: document,
                         regionDescription: session.regionDescription, editorWindowNumber: editorWindowNumber,
-                        editableLayer: editableLayer, actionSource: { session.actionSource() }, apply: { rgba in
+                        editableLayer: editableLayer, supportsEditable: session.supportsEditable,
+                        actionSource: { session.actionSource() }, apply: { rgba in
                 defer { try? FileManager.default.removeItem(at: session.output) }
                 try image.save(rgba: rgba, output: session.output)
                 try session.apply()
@@ -99,6 +100,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private let pixels: Data
     private let editorWindowNumber: Int?
     private let editableLayer: NativeActionWorkspace.EditableLayer?
+    private let supportsEditable: Bool
     private let actionSource: (@Sendable () -> NativeActionWorkspace.Source)?
     private let actionExecutable: URL?
     private let apply: (@Sendable (Data) throws -> Void)?
@@ -132,7 +134,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
 
     init(panel: CCXPackage.Panel, image: UXPPixels, resolution: Double? = nil, document: UXPPanelHost.DocumentInfo? = nil,
          regionDescription: String? = nil, editorWindowNumber: Int? = nil,
-         editableLayer: NativeActionWorkspace.EditableLayer? = nil,
+         editableLayer: NativeActionWorkspace.EditableLayer? = nil, supportsEditable: Bool = false,
          actionSource: (@Sendable () -> NativeActionWorkspace.Source)? = nil,
          apply: (@Sendable (Data) throws -> Void)? = nil,
          applyActionResult: (@Sendable (NativeActionWorkspace.Answer) throws -> JSONValue)? = nil,
@@ -147,6 +149,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         self.pixels = image.rgba
         self.editorWindowNumber = editorWindowNumber
         self.editableLayer = editableLayer
+        self.supportsEditable = supportsEditable
         self.actionSource = actionSource
         actionExecutable = actionSource.map { _ in Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/PhotoCraft") }
         self.apply = apply
@@ -673,8 +676,11 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             switch command {
             case "begin", "finish":
                 guard pixelUpload == nil else { throw PanelError("There is an incomplete Photoshop pixel write.") }
-                if command == "finish", parameters["releaseLayers"] as? Bool == true {
-                    fields["releaseLayers"] = .boolean(true)
+                if command == "finish" {
+                    fields["preferLayeredResult"] = .boolean(supportsEditable)
+                    if parameters["releaseLayers"] as? Bool == true {
+                        fields["releaseLayers"] = .boolean(true)
+                    }
                 }
             case "step":
                 guard pixelUpload == nil else { throw PanelError("There is an incomplete Photoshop pixel write.") }

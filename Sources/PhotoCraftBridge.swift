@@ -106,7 +106,7 @@ struct PhotoCraftBridge {
         private let format: FilterDocumentFormat
         private let exactSource: Bool
         private let resultName: String
-        private let supportsEditable: Bool
+        let supportsEditable: Bool
         private let applyLock = NSLock()
         // These values change only while applyLock is held.
         private var baseline: PhotoCraftTab
@@ -192,8 +192,9 @@ struct PhotoCraftBridge {
             guard try current.filterFormat() == format, (current.document["resolution"] as? Double) == resolution else {
                 throw BridgeFailure("PhotoCraft could not verify the Smart Object's destination.")
             }
-            let staged = folder.appendingPathComponent("editable-\(UUID().uuidString).psd")
-            try FileManager.default.copyItem(at: file, to: staged)
+            let staged = folder.appendingPathComponent("editable-\(UUID().uuidString).\(file.pathExtension)")
+            // The finished worker's result is owned by this session and consumed once.
+            try FileManager.default.moveItem(at: file, to: staged)
             var retained = false
             defer { if !retained { try? FileManager.default.removeItem(at: staged) } }
 
@@ -347,7 +348,7 @@ struct PhotoCraftBridge {
         disposable = saved
         let attributes = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
         guard attributes.isRegularFile == true, attributes.isSymbolicLink == false,
-              let bytes = attributes.fileSize, (1...NativeActionWorkspace.maxPSDBytes).contains(bytes) else {
+              let bytes = attributes.fileSize, (1...NativeActionWorkspace.maxLayeredBytes).contains(bytes) else {
             throw BridgeFailure("The editable Photoshop source exceeds the supported PSD size.")
         }
     }

@@ -48,6 +48,12 @@ do {
             let session = try bridge.prepareLayer(filterName: "Editable Test", allowsEditable: true)
             let source = session.actionSource()
             precondition((source.layerIndex != nil) == (revision > 1))
+            if revision == 1 {
+                let flatWorker = try NativeActionWorkspace(executable: executable, source: source)
+                _ = try flatWorker.perform([:], command: "begin")
+                let flat = try flatWorker.perform(["preferLayeredResult": .boolean(true)], command: "finish")
+                precondition(flat.renderedFile?.pathExtension == "png" && flat.editableResult == nil)
+            }
             let worker = try NativeActionWorkspace(executable: executable, source: source)
             let opened = try worker.perform([:], command: "begin")
             if revision > 1 {
@@ -70,8 +76,10 @@ do {
                 "to": .object(["_obj": .string("generatorSettings"), "revision": .integer(revision)])
             ])], command: "step")
             if revision < 3 {
-                let result = try worker.perform([:], command: "finish")
-                precondition(result.editableResult != nil)
+                let prefersLayers = revision == 2
+                let result = try worker.perform(["preferLayeredResult": .boolean(prefersLayers)], command: "finish")
+                precondition(result.editableResult?.source.file.pathExtension == (prefersLayers ? "pcraft" : "psd"))
+                precondition((result.renderedFile == nil) == prefersLayers)
                 guard case .object = try session.applyNative(result) else { preconditionFailure("Expected an editable result.") }
             }
         } else if args.count > 4, args[4] == "--release-effect" {
@@ -87,8 +95,11 @@ do {
                 "_target": .array([.object(["_ref": .string("layer")])]),
                 "using": .object(["_obj": .string("layer"), "name": .string("Converted Ink")])
             ])], command: "step")
-            let result = try worker.perform(["releaseLayers": .boolean(true)], command: "finish")
-            precondition(result.releasedResult?.layerIndices == [0, 1] && result.editableResult == nil)
+            let result = try worker.perform([
+                "releaseLayers": .boolean(true), "preferLayeredResult": .boolean(true)
+            ], command: "finish")
+            precondition(result.releasedResult?.layerIndices == [0, 1] && result.editableResult == nil && result.renderedFile == nil)
+            precondition(result.releasedResult?.file.pathExtension == "pcraft")
             guard case .object(let outcome) = try session.applyNative(result),
                   case .boolean(true) = outcome["releasedLayers"] else { preconditionFailure("Expected released layers.") }
         } else if args.count > 4, args[4] == "--capture-input" {

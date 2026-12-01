@@ -26,15 +26,17 @@ library="$work/libPluginCraftHost.dylib"
 (
   cd "$editor"
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$editor/target}"
-  export CARGO_PROFILE_DEV_DEBUG=0
-  export CARGO_PROFILE_DEV_PACKAGE_PHOTOCRAFT_UI_EGUI_DEBUG=0
+  # The native action worker uses this same binary for every filter update.
+  # Keep release optimizations enabled while allowing the compiler to parallelize the build.
+  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
+  export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-false}"
   if [ -z "${CARGO_ENCODED_RUSTFLAGS:-}${RUSTFLAGS:-}" ]; then
     # Keep local home-directory paths out of distributed binaries.
     export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build"
   fi
-  cargo rustc --locked -p photocraft --bin photocraft --features plugincraft,heif -- \
+  cargo rustc --release --locked -p photocraft --bin photocraft --features plugincraft,heif -- \
     -C "link-arg=-Wl,-needed_library,$library" -C 'link-arg=-Wl,-rpath,@executable_path/../Frameworks'
-  cp "$CARGO_TARGET_DIR/debug/photocraft" "$bundle/Contents/MacOS/PhotoCraft"
+  cp "$CARGO_TARGET_DIR/release/photocraft" "$bundle/Contents/MacOS/PhotoCraft"
 )
 cp "$library" "$bundle/Contents/Frameworks/libPluginCraftHost.dylib"
 cp PanelRuntime/*.js "$bundle/Contents/Resources/PanelRuntime/"
