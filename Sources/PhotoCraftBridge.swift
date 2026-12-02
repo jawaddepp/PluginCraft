@@ -180,17 +180,19 @@ struct PhotoCraftBridge {
                                   preservingSource: Bool = false) throws {
             guard applyLock.try() else { throw BridgeFailure("An Apply operation is already in progress.") }
             defer { applyLock.unlock() }
-            let existingEffect = editableLayerID
-            guard !preservingSource || existingEffect == nil else {
-                throw BridgeFailure("Open the panel on a pixel layer before placing an asset.")
-            }
+            let existingEffect = preservingSource ? nil : editableLayerID
             guard editable != nil || existingEffect != nil else {
                 throw BridgeFailure("Only a captured Smart Object can be released into layers.")
             }
             let control = try PhotoCraftControl(port: bridge.port, tokenFile: bridge.tokenFile, allowsLegacyControl: false)
             try control.requireIdleActions()
             let current: PhotoCraftSnapshot
-            if let existingEffect {
+            if preservingSource {
+                current = try control.snapshot()
+                guard try current.requireActive().identifiesSameDocument(as: baseline) else {
+                    throw BridgeFailure("Return to the document where you opened the panel before placing an asset.")
+                }
+            } else if let existingEffect {
                 current = try control.activateOriginal(baseline, layerID: existingEffect, lastResult: nil, allowsEditable: true)
                 guard try current.requireActive().identifiesOriginalVersion(as: baseline) else {
                     throw BridgeFailure("The Smart Object changed in PhotoCraft. Reopen the panel to edit the current version.")
@@ -235,15 +237,20 @@ struct PhotoCraftBridge {
                                                          sourceSelection: imported.activeLayer, commitID: UUID())
             guard let edited = after.active, edited.identifiesSameDocument(as: target), edited.revision > target.revision,
                   let active = copied.last, after.activeLayer == active, (existingEffect ?? active) == active,
-                  copied.allSatisfy({ after.layer($0) != nil }),
-                  editable == nil || after.layer(active)?["kind"] as? String == "Smart Object" else {
+                  copied.allSatisfy({ after.layer($0, includingGroups: preservingSource) != nil }),
+                  editable == nil || after.layer(active, includingGroups: preservingSource)?["kind"] as? String == "Smart Object" else {
                 throw BridgeFailure("PhotoCraft could not confirm the layered filter result.")
             }
+            if preservingSource {
+                // Keep an earlier filter snapshot stale if the document was already
+                // changed before this independent insertion.
+                if target.identifiesOriginalVersion(as: baseline) { baseline = edited }
+                return
+            }
             if let nativeSource { try? FileManager.default.removeItem(at: nativeSource.file) }
-            nativeSource = preservingSource ? nil : editable.map { _ in NativeActionWorkspace.Source(file: staged, layerIndex: lastIndex) }
+            nativeSource = editable.map { _ in NativeActionWorkspace.Source(file: staged, layerIndex: lastIndex) }
             retained = nativeSource != nil
-            editableLayerID = preservingSource ? nil : editable.map { _ in active }
-            if preservingSource { lastResult = active }
+            editableLayerID = editable.map { _ in active }
             baseline = edited
         }
 
@@ -616,9 +623,16 @@ private struct PhotoCraftSnapshot {
 
     var activeLayer: UInt64? { document["activeLayer"] as? UInt64 }
     var topLevelLayers: [[String: Any]] { document["layers"] as? [[String: Any]] ?? [] }
-    func layer(_ id: UInt64?) -> [String: Any]? {
+    func layer(_ id: UInt64?, includingGroups: Bool = false) -> [String: Any]? {
         guard let id else { return nil }
-        return topLevelLayers.first { $0["id"] as? UInt64 == id }
+        var pending = topLevelLayers
+        while let layer = pending.popLast() {
+            if layer["id"] as? UInt64 == id { return layer }
+            if includingGroups, let children = layer["children"] as? [[String: Any]] {
+                pending.append(contentsOf: children)
+            }
+        }
+        return nil
     }
 
     init(_ data: [String: Any]) {

@@ -95,9 +95,14 @@ do {
             let executable = URL(fileURLWithPath: args[5])
             let file = URL(fileURLWithPath: args[6])
             let session = try bridge.prepareLayer(filterName: "Placement Test", allowsEditable: true)
+            let coordinated = args.contains("--selection")
             for _ in 0..<2 {
+                if coordinated {
+                    FileHandle.standardOutput.write(Data("ready\n".utf8))
+                    guard readLine() == "place" else { exit(3) }
+                }
                 let source = session.actionSource()
-                precondition(source.layerIndex == nil)
+                precondition((source.layerIndex != nil) == args.contains("--smart-selection"))
                 let worker = try NativeActionWorkspace(executable: executable, source: source)
                 _ = try worker.perform([:], command: "begin")
                 let descriptor: [String: JSONValue] = [
@@ -113,6 +118,12 @@ do {
                 let result = try worker.perform(["preferLayeredResult": .boolean(true)], command: "finish")
                 guard case .object(let outcome) = try session.applyNative(result, placingAsset: true),
                       case .boolean(true) = outcome["placedAsset"] else { preconditionFailure("Expected an inserted asset.") }
+            }
+            if coordinated {
+                FileHandle.standardOutput.write(Data("placed\n".utf8))
+                guard readLine() == "filter" else { exit(3) }
+                try FileManager.default.copyItem(at: session.input, to: session.output)
+                try session.apply()
             }
         } else if args.count > 4, args[4] == "--release-effect" {
             let executable = URL(fileURLWithPath: args[5])
@@ -283,10 +294,12 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
     persistent = "Persistent.png"
     editable = "Editable.png"
     placement = "Placement Canvas.png"
+    selection_canvas = "Placement Selection.png"
     asset = "Amber Shape.png"
     for name in (*cases, persistent, editable):
         fixture(exchange / name)
     fixture(exchange / placement, pixels=((40,100,200,255),) * 64, height=64)
+    fixture(exchange / selection_canvas, pixels=((40,100,200,255),) * 64, height=64)
     fixture(exchange / asset, pixels=((237,147,18,255),) * 4097, height=4096)
     harness = root / "main.swift"
     harness.write_text(HARNESS)
@@ -492,6 +505,54 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
         actual = subprocess.check_output([runner, "--sample-center", exchange / "Placed-pixels.png"], text=True)
         assert actual.strip() == "237,147,18,255", actual
         print("Two 4097×4096 asset imports kept the original visible and produced separate embedded Smart Objects with Undo.")
+        existing = undone["layers"][0]["id"]
+        command("layer.select", {"layer": existing})
+        subprocess.run([runner, str(port), token_file, exchange, "--place-asset", sys.argv[1], exchange / asset, "--smart-selection"],
+                       check=True, timeout=75)
+        smart_source = document()
+        assert len(smart_source["layers"]) == 4 and smart_source["layers"][2]["id"] == existing, smart_source
+        assert all(layer["kind"] == "Smart Object" for layer in smart_source["layers"][:3])
+
+        control(port, token, "app.open", {"path": selection_canvas})
+        original_id = document()["activeLayer"]
+        with subprocess.Popen([runner, str(port), token_file, exchange, "--place-asset", sys.argv[1], exchange / asset, "--selection"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
+            def checkpoint(expected):
+                assert select.select([run.stdout], [], [], 45)[0], expected
+                assert run.stdout.readline().strip() == expected, expected
+
+            try:
+                checkpoint("ready")
+                command("image.adjustments.invert")
+                other = command("layer.new.layer", {"name": "Other selection"})["layer"]
+                command("layer.select", {"layer": original_id})
+                command("layer.select", {"layer": other, "mode": "add"})
+                assert set(document()["selectedLayers"]) == {original_id, other}
+                run.stdin.write("place\n")
+                run.stdin.flush()
+
+                checkpoint("ready")
+                first = document()
+                assert first["layers"][0]["name"] == "Amber Shape"
+                group = command("layer.groupLayers", {"layer": other, "name": "Assets"})["layer"]
+                command("layer.setExpanded", {"layer": group, "expanded": True})
+                command("layer.select", {"layer": other})
+                run.stdin.write("place\n")
+                run.stdin.flush()
+
+                checkpoint("placed")
+                nested = document()
+                children = next(layer["children"] for layer in nested["layers"] if layer["id"] == group)
+                assert children[0]["kind"] == "Smart Object" and children[0]["id"] == nested["activeLayer"], nested
+                assert children[1]["id"] == other
+                command("layer.select", {"layer": original_id})
+                changed = document()
+                _, error = run.communicate("filter\n", timeout=40)
+                assert run.returncode == 2 and "pixels changed" in error and document() == changed, error
+            finally:
+                if run.poll() is None:
+                    run.kill()
+        print("Placement accepted multi-selection and nested layers, and did not make a stale filter snapshot current.")
 
         def run_format(name, mode, depth, makes_rgb_document=False):
             if makes_rgb_document:

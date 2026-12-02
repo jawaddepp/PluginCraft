@@ -20,7 +20,7 @@ Terminal, Xcode, and Rust are unnecessary for the graphical patcher. The patcher
 2. Download and extract the PluginCraft source ZIP from [GitHub Releases](https://github.com/jawaddepp/PluginCraft/releases/latest), then open Terminal in the extracted folder. To get the source with Git, run:
 
    ```sh
-   git clone --branch v0.4.5 --depth 1 https://github.com/jawaddepp/PluginCraft.git
+   git clone --branch v0.4.9 --depth 1 https://github.com/jawaddepp/PluginCraft.git
    cd PluginCraft
    ```
 
@@ -114,6 +114,8 @@ The UXP storage bridge supports scoped entry URLs, session tokens, and `Folder.g
 Everything Pack uses its own purchase verification and asset service. PluginCraft caches validated cover art and thumbnails within the active license session. The cache honors the asset response's freshness settings for up to 24 hours and can reuse previews after restarting PhotoCraft. The panel shows file transfer and save progress for downloads up to 64 MiB per file. Its public Inspo page opens in an isolated WebKit view with approved manifest domains and retains its scroll position when switching tabs. In the embedded host, a standalone Place operation can insert a downloaded PNG, JPEG, or PSD as a Smart Object in a full-resolution RGB8 document. Placing leaves the original layer visible and is one undo step. The separate Photoshop action to open a downloaded PSD as a new document is unavailable.
 
 Placement keeps the original PNG or JPEG in the Smart Object and allows source images up to 67,108,864 pixels. The working canvas and layered PSD sources have a separate limit of 16,777,216 pixels. Everything Pack's optional thumbnail guesses are bounded so they cannot keep a completed set of files in the downloading state for hundreds of requests.
+
+With a panel already open, downloaded assets can be placed into its document while another layer, a layer within a group, or multiple layers are selected. PhotoCraft inserts above the active layer using its usual layer placement rules. Switch back to the document where you opened the panel if you moved to another tab.
 
 Texturelabs Retratone 1.0.6 activated through its official Verify form inside PhotoCraft. Reopening the package after restarting PhotoCraft retained activation. The original Presets button opens a separate gallery under the main panel. With an 8-bit RGB source at native resolution, Apply creates an editable Smart Object and hides the source underneath it. Move the Scale slider to update the existing object. To resume editing, save as PSD, select the Smart Object after reopening the document, and open the original CCX again.
 

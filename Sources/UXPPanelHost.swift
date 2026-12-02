@@ -760,8 +760,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                 if action == "placeEvent" {
                     asset = try placementAsset(parameters)
                     if let asset, !asset.immutable {
-                        guard supportsEditable, editableLayer == nil else {
-                            throw PanelError("Select a pixel layer in a full-resolution 8-bit RGB document to place the asset.")
+                        guard supportsEditable else {
+                            throw PanelError("Place needs a full-resolution 8-bit RGB document.")
                         }
                         guard !actionHasMutation else {
                             throw PanelError("Place a downloaded asset in its own Photoshop operation.")
