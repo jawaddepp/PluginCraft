@@ -7,10 +7,10 @@ index 4130022..acbec17 100644
 +plugincraft = []
 diff --git a/apps/photocraft/src/actionjson.rs b/apps/photocraft/src/actionjson.rs
 new file mode 100644
-index 0000000..ff71f60
+index 0000000..a654097
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson.rs
-@@ -0,0 +1,635 @@
+@@ -0,0 +1,858 @@
 +//! A disposable engine session. Only the host supplies exchange paths.
 +mod adjust;
 +mod assets;
@@ -173,18 +173,10 @@ index 0000000..ff71f60
 +        let mode = if cmd.starts_with("layer.add") { "add" } else { "replace" };
 +        return s.execute("layer.select", json!({"layer": id.0, "mode": mode}));
 +    }
-+    if cmd == "edit.transform"
-+        && let Some(d) = s.active()
-+    {
-+        let layer = d.active_layer.and_then(|id| d.doc.layer(id));
-+        let bounds = layer.and_then(|l| l.surface()).map(|s| s.content_bounds());
-+        let (w, h) = bounds.map(|r| (r.width(), r.height())).unwrap_or((d.doc.size.width, d.doc.size.height));
-+        let extent = |axis: &str, dim: u32| params[axis].as_f64().unwrap_or(100.).abs() * f64::from(dim) / 100.;
-+        let (w, h) = (extent("scaleX", w), extent("scaleY", h));
-+        if w.max(h) > 32768. || w * h > 24_000_000. {
-+            return Err(EngineError::BadParams { cmd: cmd.into(), msg: "transform exceeds workspace limit".into() });
-+        }
-+    }
++    // `edit.transform` prices every warp it would build (actual output size and format, for any
++    // scale, rotation, offset or quad) against the budget `serve_session` sets for this worker,
++    // and refuses before allocating. Temporary results larger than the canvas are expected:
++    // plug-ins supersample at 200 % and scale back, keeping the pixels off the canvas.
 +    if cmd == "layer.smartObjects.convertToSmartObject"
 +        && let Some(d) = s.active()
 +        && let Some(id) = d.active_layer
@@ -301,14 +293,84 @@ index 0000000..ff71f60
 +}
 +
 +type Error = Box<dyn std::error::Error>;
-+fn run() -> Result<(), Error> {
-+    let dir = PathBuf::from(std::env::args_os().nth(2).ok_or("missing workspace")?).canonicalize()?;
-+    serve_session(dir, &mut io::stdin().lock(), &mut io::stdout().lock())
++
++/// The share of physical memory a worker plans within: three quarters, at least 2 GiB. The editor
++/// keeps its own copy of the document in another process, and a worker past this would page the
++/// Mac to disk until the host's step timeout closed the workspace.
++fn memory_limit(physical: Option<u64>) -> u64 {
++    // Unknown memory keeps the engine's default Memory Usage.
++    physical.map_or(8 << 30, |ram| (ram / 4).saturating_mul(3).max(2 << 30))
 +}
 +
-+fn serve_session(dir: PathBuf, mut input: &mut impl BufRead, out: &mut impl Write) -> Result<(), Error> {
++/// Scratch buffers the worker keeps for reuse. The engine default (2 GiB) suits an editor that
++/// renders continuously; in a worker it only raised the peak of its largest merge.
++const SCRATCH_BYTES: usize = 256 << 20;
++
++/// Smallest transform result a worker admits however much it already holds; the memory check
++/// after each step still applies.
++const MIN_TRANSFORM_BYTES: u64 = 16 << 20;
++
++/// Pixel bytes of every open document and of the history state kept for its rollback.
++fn held_bytes(s: &Session) -> u64 {
++    s.documents().iter().map(|d| d.history.pixel_bytes(&d.doc) as u64).fold(0, u64::saturating_add)
++}
++
++/// The bytes one transform result may take: a quarter of what the worker has left under `limit`,
++/// because later steps composite and merge the result (a merge holds about three times its
++/// source). A 200 % supersample of a 4096 x 4096 canvas, about 270 MB, fits on an 8 GB Mac.
++fn transform_budget(limit: u64, held: u64) -> u64 {
++    (limit.saturating_sub(held) / 4).max(MIN_TRANSFORM_BYTES)
++}
++
++/// Refuses to continue once the worker's resident memory passed `limit`, with the step that
++/// passed it and both sizes, rather than continue into swap. The document in the editor is not
++/// touched: the host discards this workspace.
++fn check_memory(limit: u64, resident: u64, step: &str) -> Result<(), Error> {
++    if resident <= limit {
++        return Ok(());
++    }
++    Err(format!(
++        "The Photoshop filter needs more memory than this Mac can give it: the workspace held {} MB after {step}, more than its {} MB limit. Close other apps or apply to a smaller image, then Apply again. The document was not changed.",
++        resident >> 20,
++        limit >> 20
++    )
++    .into())
++}
++
++/// What a read-only request must leave as it was for the worker to keep serving after it fails.
++fn session_fingerprint(s: &Session) -> (Option<usize>, Vec<(usize, Option<LayerId>, Vec<LayerId>)>) {
++    let docs = s.documents().iter().map(|d| (std::sync::Arc::as_ptr(&d.doc) as usize, d.active_layer, d.selected_layers())).collect();
++    (s.active_index(), docs)
++}
++
++fn run() -> Result<(), Error> {
++    let dir = PathBuf::from(std::env::args_os().nth(2).ok_or("missing workspace")?).canonicalize()?;
++    serve_session(dir, &mut io::stdin().lock(), &mut io::stdout().lock(), Memory::of_this_mac())
++}
++
++/// The memory a session holds itself within.
++#[derive(Clone, Copy)]
++struct Memory {
++    /// [`memory_limit`] of this Mac.
++    limit: u64,
++    /// The worker's resident bytes now.
++    resident: fn() -> u64,
++}
++
++impl Memory {
++    fn of_this_mac() -> Self {
++        Self { limit: memory_limit(photocraft_engine::memory::physical_memory()), resident: || photocraft_raster::memory::measure().process_resident_bytes }
++    }
++}
++
++/// Serves one workspace within `memory`.
++fn serve_session(dir: PathBuf, mut input: &mut impl BufRead, out: &mut impl Write, memory: Memory) -> Result<(), Error> {
++    let limit = memory.limit;
 +    let mut s = Session::new();
 +    s.authorize = Some(authorize);
++    photocraft_raster::scratch::set_budget(SCRATCH_BYTES);
++    photocraft_engine::transform_cmds::set_budget(transform_budget(limit, 0));
++    photocraft_engine::transform_cmds::set_budget_source(Some("the Photoshop filter workspace allows for one transform result on this Mac".into()));
 +    let mut root_size = None;
 +    let mut source_siblings = None;
 +    for _ in 0..512 {
@@ -321,6 +383,14 @@ index 0000000..ff71f60
 +        }
 +        let req: Value = serde_json::from_str(&line)?;
 +        let command = req["command"].as_str().unwrap_or("");
++        let action = req["descriptor"]["_obj"].as_str().unwrap_or("");
++        // A failed read leaves the session as it was and the panel may go on (Photoshop reports a
++        // failed `get` without ending the operation); a failed edit ends the workspace.
++        let read_only = command == "step" && action == "get";
++        let before = read_only.then(|| session_fingerprint(&s));
++        if matches!(action, "transform" | "placeEvent") {
++            photocraft_engine::transform_cmds::set_budget(transform_budget(limit, held_bytes(&s)));
++        }
 +        let result = (|| -> Result<Value, Error> {
 +            let value = match command {
 +                "abort" => return Ok(json!({})),
@@ -478,12 +548,22 @@ index 0000000..ff71f60
 +                }
 +                _ => return Err("invalid workspace request".into()),
 +            };
++            // The worker never undoes: one state keeps each edit's rollback (a failed command
++            // leaves the document as it was) without holding every earlier step's pixels.
++            if let Some(d) = s.active_mut() {
++                d.history.max_states = 1;
++            }
++            if !read_only && matches!(command, "begin" | "step" | "writePixels") {
++                check_memory(limit, (memory.resident)(), if action.is_empty() { command } else { action })?;
++            }
 +            let state = workspace_state(s.active().ok_or("missing document")?);
 +            Ok(json!({"value":value,"state":state}))
 +        })();
-+        let failed = result.is_err();
++        let recoverable = result.is_err() && before.is_some_and(|before| before == session_fingerprint(&s));
++        let failed = result.is_err() && !recoverable;
 +        let response = match result {
 +            Ok(result) => json!({"id":req["id"],"ok":true,"result":result}),
++            Err(e) if recoverable => json!({"id":req["id"],"ok":false,"error":e.to_string(),"recoverable":true}),
 +            Err(e) => json!({"id":req["id"],"ok":false,"error":e.to_string()}),
 +        };
 +        writeln!(out, "{response}")?;
@@ -567,9 +647,17 @@ index 0000000..ff71f60
 +    }
 +
 +    fn exchange(dir: &std::path::Path, requests: &[Value]) -> Vec<Value> {
++        exchange_within(dir, requests, Memory { limit: 8 << 30, resident: || 0 })
++    }
++
++    /// The transform budget a session sets is process-wide: sessions in this test binary take turns.
++    static SESSIONS: std::sync::Mutex<()> = std::sync::Mutex::new(());
++
++    fn exchange_within(dir: &std::path::Path, requests: &[Value], memory: Memory) -> Vec<Value> {
++        let _turn = SESSIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 +        let input = requests.iter().map(|r| format!("{r}\n")).collect::<String>();
 +        let mut out = Vec::new();
-+        serve_session(dir.canonicalize().unwrap(), &mut input.as_bytes(), &mut out).unwrap();
++        serve_session(dir.canonicalize().unwrap(), &mut input.as_bytes(), &mut out, memory).unwrap();
 +        String::from_utf8(out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
 +    }
 +
@@ -584,6 +672,141 @@ index 0000000..ff71f60
 +        let png = photocraft_io::export(doc, "png", &photocraft_io::ExportOptions::default()).unwrap().bytes;
 +        std::fs::write(dir.join("source.png"), &png).unwrap();
 +        photocraft_compose::flatten(doc).to_rgba8().pixels
++    }
++
++    /// An opaque `w` x `h` source with a filled rectangle covering it.
++    fn filled_png(dir: &std::path::Path, w: u32, h: u32) {
++        let mut session = Session::new();
++        session.execute("file.new", json!({"width":w,"height":h,"background":"transparent"})).unwrap();
++        session.execute("select.all", json!({})).unwrap();
++        session.execute("edit.fill", json!({"color":"#3366cc"})).unwrap();
++        let doc = &session.active().unwrap().doc;
++        let png = photocraft_io::export(doc, "png", &photocraft_io::ExportOptions::default()).unwrap().bytes;
++        std::fs::write(dir.join("source.png"), &png).unwrap();
++    }
++
++    /// The Scale-below-31 supersampling step a halftone plug-in sends: `percent` about the top left.
++    fn scale(id: u64, percent: f64) -> Value {
++        let px = |v: f64| json!({"_unit":"pixelsUnit","_value":v});
++        json!({"command":"step","id":id,"descriptor":{"_obj":"transform","_target":[{"_ref":"layer","_enum":"ordinal","_value":"targetEnum"}],
++            "freeTransformCenterState":{"_enum":"quadCenterState","_value":"QCSIndependent"},
++            "position":{"_obj":"paint","horizontal":px(0.),"vertical":px(0.)},"offset":{"_obj":"offset","horizontal":px(0.),"vertical":px(0.)},
++            "width":{"_unit":"percentUnit","_value":percent},"height":{"_unit":"percentUnit","_value":percent},"linked":true,
++            "interfaceIconFrameDimmed":{"_enum":"interpolationType","_value":"bilinear"}}})
++    }
++
++    fn files(dir: &std::path::Path) -> Vec<String> {
++        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
++        names.sort();
++        names
++    }
++
++    #[test]
++    fn worker_memory_policy_numbers() {
++        // Three quarters of physical memory, at least 2 GiB; unknown memory keeps 8 GiB.
++        assert_eq!(memory_limit(Some(8 << 30)), 6 << 30);
++        assert_eq!(memory_limit(Some(1 << 30)), 2 << 30);
++        assert_eq!(memory_limit(None), 8 << 30);
++        // A quarter of what is left, never below the floor, never wrapping.
++        assert_eq!(transform_budget(6 << 30, 2 << 30), 1 << 30);
++        assert_eq!(transform_budget(1 << 20, 4 << 30), MIN_TRANSFORM_BYTES);
++        // A 200 % supersample of a 4096 x 4096 canvas (8-bit RGBA, about 270 MB) fits on an 8 GB
++        // Mac, which v0.4.10's fixed 24,000,000 px guard refused.
++        assert!(transform_budget(memory_limit(Some(8 << 30)), 700 << 20) > 8218 * 8218 * 4);
++        assert!(check_memory(100, 100, "x").is_ok());
++        let refused = check_memory(100 << 20, (100 << 20) + 1, "mergeLayersNew").unwrap_err().to_string();
++        assert!(
++            refused.contains("held 100 MB after mergeLayersNew, more than its 100 MB limit") && refused.contains("The document was not changed"),
++            "{refused}"
++        );
++    }
++
++    /// The old guard refused any 200 % result over 24,000,000 px or 32,768 px on a side, whatever it
++    /// cost. The worker now prices the actual warp: a thin layer whose supersample is 40,000 px wide
++    /// takes a few hundred kilobytes and transforms, and scaling back returns it to the canvas.
++    #[test]
++    fn supersampling_past_the_old_pixel_guard_transforms_and_scales_back() {
++        let dir = tempfile::tempdir().unwrap();
++        filled_png(dir.path(), 20_000, 3);
++        let replies = exchange(dir.path(), &[json!({"command":"begin","id":1}), scale(2, 200.), scale(3, 50.)]);
++        assert!(replies.iter().all(|r| r["ok"] == true), "{replies:?}");
++        let bounds = |r: &Value| r["result"]["state"]["layers"][0]["bounds"].clone();
++        assert!(bounds(&replies[1])[2].as_i64().unwrap() >= 40_000, "{:?}", bounds(&replies[1]));
++        assert_eq!(bounds(&replies[2]), json!([0, 0, 20_000, 3]));
++    }
++
++    /// A transform whose result does not fit is refused before anything is allocated, with its
++    /// measured size; the worker ends without a result, so the editor's document is untouched, and
++    /// the same request succeeds where the memory allows it. Scale and rotation (which the
++    /// plug-ins send as different descriptors) meet the same limit.
++    #[test]
++    fn a_transform_that_does_not_fit_is_refused_before_allocation_and_retry_succeeds() {
++        let tight = Memory { limit: 0, resident: || 0 };
++        let dir = tempfile::tempdir().unwrap();
++        filled_png(dir.path(), 64, 64);
++        let replies = exchange_within(dir.path(), &[json!({"command":"begin","id":1}), scale(2, 4000.), scale(3, 25.)], tight);
++        assert_eq!(replies.len(), 2, "the session ends at the refusal: {replies:?}");
++        let error = replies[1]["error"].as_str().unwrap();
++        assert!(error.contains("would be 2562 x 2562 px (26 MB), more than the 16 MB the Photoshop filter workspace allows"), "{error}");
++        assert!(error.ends_with("the document was not changed"), "{error}");
++        assert_eq!(files(dir.path()), ["source.png"]);
++
++        let rotate = json!({"command":"step","id":2,"descriptor":{"_obj":"transform","_target":[{"_ref":"layer","_enum":"ordinal","_value":"targetEnum"}],
++            "freeTransformCenterState":{"_enum":"quadCenterState","_value":"QCSAverage"},"angle":{"_unit":"angleUnit","_value":45.0},"linked":true,
++            "interfaceIconFrameDimmed":{"_enum":"interpolationType","_value":"bicubicSharper"}}});
++        let large = tempfile::tempdir().unwrap();
++        filled_png(large.path(), 2048, 2048);
++        let replies = exchange_within(large.path(), &[json!({"command":"begin","id":1}), rotate.clone()], tight);
++        assert!(replies[1]["error"].as_str().unwrap().contains("more than the 16 MB the Photoshop filter workspace allows"), "{replies:?}");
++
++        let retry = tempfile::tempdir().unwrap();
++        filled_png(retry.path(), 64, 64);
++        let finish = json!({"command":"finish","id":4,"renderOnly":true});
++        let replies = exchange(retry.path(), &[json!({"command":"begin","id":1}), scale(2, 4000.), scale(3, 2.5), finish]);
++        assert!(replies.iter().all(|r| r["ok"] == true), "{replies:?}");
++        assert!(retry.path().join("result.png").exists());
++        let replies = exchange(large.path(), &[json!({"command":"begin","id":1}), rotate]);
++        assert!(replies.iter().all(|r| r["ok"] == true), "{replies:?}");
++    }
++
++    /// Past its memory limit the worker stops with the step and both sizes instead of paging the
++    /// Mac to disk, and writes no result.
++    #[test]
++    fn a_worker_past_its_memory_limit_stops_with_a_clear_reason() {
++        let dir = tempfile::tempdir().unwrap();
++        source_png(dir.path());
++        let full = Memory { limit: 64 << 20, resident: || 65 << 20 };
++        let replies =
++            exchange_within(dir.path(), &[json!({"command":"begin","id":1}), json!({"command":"step","id":2,"descriptor":{"_obj":"newPlacedLayer"}})], full);
++        assert_eq!(replies.len(), 1, "{replies:?}");
++        let error = replies[0]["error"].as_str().unwrap();
++        assert!(error.contains("held 65 MB after begin, more than its 64 MB limit"), "{error}");
++        assert_eq!(files(dir.path()), ["source.png"]);
++    }
++
++    /// A failed read changes nothing, so the panel may go on after it as Photoshop allows; a failed
++    /// edit still ends the workspace.
++    #[test]
++    fn a_failed_read_keeps_the_workspace_and_a_failed_edit_ends_it() {
++        let dir = tempfile::tempdir().unwrap();
++        let expected = source_png(dir.path());
++        let get = json!({"command":"step","id":2,"descriptor":{"_obj":"get","_target":[{"_property":"noSuchProperty"},{"_ref":"layer","_enum":"ordinal","_value":"targetEnum"}]}});
++        let place = json!({"command":"step","id":3,"descriptor":{"_obj":"newPlacedLayer"}});
++        let replies = exchange(dir.path(), &[json!({"command":"begin","id":1}), get, place, json!({"command":"finish","id":4,"renderOnly":true})]);
++        assert_eq!(replies.len(), 4, "{replies:?}");
++        assert_eq!((replies[1]["ok"].clone(), replies[1]["recoverable"].clone()), (json!(false), json!(true)), "{replies:?}");
++        assert!(replies[2..].iter().all(|r| r["ok"] == true), "{replies:?}");
++        let mut decoded = Session::new();
++        photocraft_engine::file_cmds::open_bytes_as(&mut decoded, "result.png", &std::fs::read(dir.path().join("result.png")).unwrap(), Some("png"), None)
++            .unwrap();
++        assert_eq!(photocraft_compose::flatten(&decoded.active().unwrap().doc).to_rgba8().pixels, expected);
++
++        let edit = tempfile::tempdir().unwrap();
++        source_png(edit.path());
++        let bad = json!({"command":"step","id":2,"descriptor":{"_obj":"noSuchAction"}});
++        let replies = exchange(edit.path(), &[json!({"command":"begin","id":1}), bad, json!({"command":"step","id":3,"descriptor":{"_obj":"newPlacedLayer"}})]);
++        assert_eq!(replies.len(), 2, "{replies:?}");
++        assert_eq!(replies[1]["recoverable"], Value::Null);
 +    }
 +
 +    /// A composite Apply delivers only the rendered pixels. The worker writes no PSD or native
@@ -2702,6 +2925,165 @@ index 59bd768..7b703a1 100644
 +    }
 +}
 +
+diff --git a/crates/compose/src/ctx.rs b/crates/compose/src/ctx.rs
+index f54c798..a5f6ce9 100644
+--- a/crates/compose/src/ctx.rs
++++ b/crates/compose/src/ctx.rs
+@@ -189,0 +190,3 @@ pub(crate) fn prepare_effects(layers: &[Layer], rect: Rect, cx: &Ctx, setting: i
++    // Every layer after its descendants (they follow it in `todo`): a styled group's shape then
++    // composites children whose own maps this render already holds instead of building them again.
++    todo.reverse();
+@@ -198 +201,9 @@ pub(crate) fn prepare_effects(layers: &[Layer], rect: Rect, cx: &Ctx, setting: i
+-        todo.par_iter().for_each(build);
++        // Running every build at once held every styled layer's whole-region float buffers
++        // together: merging a group of four styled groups on a 4096 x 4096 canvas peaked at
++        // 2.9 GB of heap, 1.5 GB in batches (with `effect_shape`'s banded alpha), in the same
++        // time because each build renders in parallel itself. Builds are independent, so the
++        // batching does not change any pixel.
++        let costs: Vec<u64> = todo.iter().map(|l| build_bytes(l, rect, cx)).collect();
++        for batch in concurrent_batches(&costs, MAX_CONCURRENT_BUILD_BYTES) {
++            todo[batch].par_iter().for_each(build);
++        }
+@@ -203,0 +215,36 @@ pub(crate) fn prepare_effects(layers: &[Layer], rect: Rect, cx: &Ctx, setting: i
++#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
++/// Most estimated bytes of effect-map builds [`prepare_effects`] runs at the same time. A single
++/// build larger than this still runs, alone.
++pub(crate) const MAX_CONCURRENT_BUILD_BYTES: u64 = 1 << 30;
++
++#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
++/// Rough, deliberately high peak bytes of building `layer`'s effect maps for `rect`: the shape
++/// and each map over the effect region (`f32`), plus RGBA `f32` working pixels (a layer's own
++/// source, or a styled group's rendered children).
++pub(crate) fn build_bytes(layer: &Layer, rect: Rect, cx: &Ctx) -> u64 {
++    let (region, _) = super::fx_cache::effect_region(layer, rect, cx);
++    let px = u64::from(region.width()).saturating_mul(u64::from(region.height()));
++    let source = if layer.is_group() { 32 } else { 16 };
++    let maps = (effects::map_count(layer) as u64).saturating_add(2).saturating_mul(4);
++    px.saturating_mul(source + maps)
++}
++
++#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
++/// Consecutive runs of `costs` whose sum stays within `limit` (a run holds at least one item),
++/// in order: the builds [`prepare_effects`] runs together.
++pub(crate) fn concurrent_batches(costs: &[u64], limit: u64) -> Vec<std::ops::Range<usize>> {
++    let mut out = Vec::new();
++    let (mut start, mut sum) = (0, 0u64);
++    for (i, &c) in costs.iter().enumerate() {
++        if i > start && sum.saturating_add(c) > limit {
++            out.push(start..i);
++            (start, sum) = (i, 0);
++        }
++        sum = sum.saturating_add(c);
++    }
++    if start < costs.len() {
++        out.push(start..costs.len());
++    }
++    out
++}
++
+@@ -225,0 +273,18 @@ pub(crate) fn effect_layers<'l>(layers: &'l [Layer], rect: Rect, depth: u32, out
++
++#[cfg(test)]
++mod prepare_tests {
++    use super::concurrent_batches;
++
++    #[test]
++    fn effect_builds_run_together_only_within_the_byte_limit() {
++        // Small builds (a viewport tile's maps) all run together.
++        assert_eq!(concurrent_batches(&[1, 2, 3], 10), vec![0..3]);
++        // Whole-region builds of a large canvas run one or two at a time, in order.
++        assert_eq!(concurrent_batches(&[6, 6, 3, 3, 9], 10), vec![0..1, 1..3, 3..4, 4..5]);
++        // A single build over the limit still runs, alone; an empty list runs nothing.
++        assert_eq!(concurrent_batches(&[20, 1], 10), vec![0..1, 1..2]);
++        assert!(concurrent_batches(&[], 10).is_empty());
++        // Saturating sums never wrap into a small number.
++        assert_eq!(concurrent_batches(&[u64::MAX, u64::MAX], u64::MAX - 1), vec![0..1, 1..2]);
++    }
++}
+diff --git a/crates/compose/src/extents.rs b/crates/compose/src/extents.rs
+index d111ab8..1d0b101 100644
+--- a/crates/compose/src/extents.rs
++++ b/crates/compose/src/extents.rs
+@@ -1 +1 @@
+-use super::content::{render_content, surface_to_buffer};
++use super::content::{RENDER_TILE, render_content, surface_to_buffer};
+@@ -124 +124 @@ pub(crate) fn effect_shape(layer: &Layer, rect: Rect, cx: &Ctx) -> Vec<f32> {
+-        return render_content(layer, rect, cx).map(|b| b.px.iter().map(|p| p[3]).collect()).unwrap_or_else(|| vec![0.0; n]);
++        return content_alpha(layer, rect, cx);
+@@ -153,0 +154,32 @@ pub(crate) fn effect_shape(layer: &Layer, rect: Rect, cx: &Ctx) -> Vec<f32> {
++/// The alpha of `layer`'s rendered content over `rect`, rendered in bands of [`RENDER_TILE`] rows
++/// (concurrently off wasm) so that no RGBA buffer of the whole region is held: a styled group's
++/// shape over a 4096 x 4096 canvas took a 256 MB composite on one thread. Content renders the same
++/// pixels whatever rectangle it is asked for (tiles and bands composite the canvas this way), so
++/// the alpha is the one the whole rectangle would give.
++fn content_alpha(layer: &Layer, rect: Rect, cx: &Ctx) -> Vec<f32> {
++    let (w, h) = (rect.width() as usize, rect.height() as usize);
++    let mut out = vec![0.0; w * h];
++    if out.is_empty() {
++        return out;
++    }
++    let rows = RENDER_TILE as usize;
++    let band = |i: usize, alpha: &mut [f32]| {
++        // `i * rows` is below the rect's height, an `i32` span, and so is the band's.
++        let y0 = rect.y0.saturating_add((i * rows) as i32);
++        let part = Rect::new(rect.x0, y0, rect.x1, y0.saturating_add((alpha.len() / w) as i32).min(rect.y1));
++        if let Some(b) = render_content(layer, part, cx) {
++            for (a, p) in alpha.iter_mut().zip(&b.px) {
++                *a = p[3];
++            }
++        }
++    };
++    #[cfg(not(target_arch = "wasm32"))]
++    {
++        use rayon::prelude::*;
++        out.par_chunks_mut(w.saturating_mul(rows)).enumerate().for_each(|(i, alpha)| band(i, alpha));
++    }
++    #[cfg(target_arch = "wasm32")]
++    out.chunks_mut(w.saturating_mul(rows)).enumerate().for_each(|(i, alpha)| band(i, alpha));
++    out
++}
++
+diff --git a/crates/compose/src/tests.rs b/crates/compose/src/tests.rs
+index 0018d22..69d4118 100644
+--- a/crates/compose/src/tests.rs
++++ b/crates/compose/src/tests.rs
+@@ -4893,0 +4894,36 @@ fn softer_outer_glow_fades_out_before_its_size() {
++
++/// A styled group's effect shape is its content's alpha. It is rendered in bands of
++/// `content::RENDER_TILE` rows so no whole-region RGBA buffer is held; the bands must give exactly
++/// the alpha the whole region does, across band edges, with Blend If, a feathered mask (which blurs
++/// across bands) and a styled child (whose maps the shape composites).
++#[test]
++fn banded_group_shape_matches_the_whole_region_alpha() {
++    use photocraft_doc::blend_if::BlendRange;
++    use photocraft_doc::effects::{Effect, FxCommon};
++    let (w, h) = (37, 3 * content::RENDER_TILE as u32 + 29);
++    let mut d = Document::new("t", Size::new(w, h), ColorMode::Rgb, SampleType::U8);
++    let mut ink = Layer::raster("ink", PixelFormat::RGBA8);
++    for y in 0..h as i32 {
++        let v = ((y * 7) % 251) as f32 / 255.0;
++        ink.surface_mut().unwrap().fill_rect(Rect::new((y * 3) % 11, y, w as i32 - (y % 5), y + 1), &[v, 1.0 - v, 0.5, (y % 17) as f32 / 16.0]);
++    }
++    ink.blend_if.set(0, [BlendRange::FULL, BlendRange { black: [20, 90], white: [255, 255] }]);
++    let mut mask = LayerMask::hide_all();
++    mask.surface.fill_rect(Rect::new(4, 200, 30, 600), &[1.0]);
++    mask.feather = 6.0;
++    ink.mask = Some(mask);
++    let mut styled = solid_layer("styled", Rect::new(10, 250, 20, 540), [0.3, 0.6, 0.9, 0.8]);
++    styled.effects.items.push(Effect::ColorOverlay { common: FxCommon::new(photocraft_color::BlendMode::Multiply, 0.5), color: Color::BLACK });
++    let mut g = Layer::group("g", vec![ink, styled]);
++    g.fill_opacity = 0.0;
++    g.effects.items.push(Effect::ColorOverlay { common: FxCommon::new(photocraft_color::BlendMode::Normal, 0.5), color: Color::BLACK });
++    d.layers.push(g);
++    let region = Rect::new(-3, -2, w as i32 + 3, h as i32 + 2);
++    let banded = layer_shape(&d, &d.layers[0], region);
++    let patterns = pattern::PreparedPatterns::new(&d.patterns, pattern::PREPARED_PATTERN_BYTES).in_mode(d.pixel_format().mode);
++    let cx = ctx::Ctx::for_doc(&d, &patterns);
++    let whole: Vec<f32> = content::render_content(&d.layers[0], region, &cx).unwrap().px.iter().map(|p| p[3]).collect();
++    assert_eq!(banded.len(), whole.len());
++    assert!(whole.iter().any(|a| *a > 0.0 && *a < 1.0), "the fixture has partial coverage");
++    assert!(banded.iter().zip(&whole).all(|(a, b)| a.to_bits() == b.to_bits()), "banded alpha differs from the whole region's");
++}
 diff --git a/crates/engine/src/cmd/image_cmds.rs b/crates/engine/src/cmd/image_cmds.rs
 index 9eff784..11ce4b6 100644
 --- a/crates/engine/src/cmd/image_cmds.rs
@@ -3206,6 +3588,32 @@ index e6ce545..4502e87 100644
 +    let patterns = unpack_patterns(doc, &mut layers, patterns);
 @@ -189,0 +278 @@ pub(super) fn convert_to_layers(s: &mut Session, p: &Value) -> Result<Value> {
 +        doc.patterns.extend(patterns);
+diff --git a/crates/engine/src/cmd/transform_cmds.rs b/crates/engine/src/cmd/transform_cmds.rs
+index 4243569..886e8a0 100644
+--- a/crates/engine/src/cmd/transform_cmds.rs
++++ b/crates/engine/src/cmd/transform_cmds.rs
+@@ -361,0 +362,14 @@ pub fn budget() -> u64 {
++/// What a refusal names as setting [`budget`]; `None` names Memory Usage.
++static BUDGET_SOURCE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
++
++/// Name what sets [`budget`] in a refusal, for a host that sets the budget itself (a worker
++/// process sizing transforms to the memory it may use) rather than from Memory Usage. `None`
++/// restores the default.
++pub fn set_budget_source(source: Option<String>) {
++    *BUDGET_SOURCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = source;
++}
++
++fn budget_source() -> String {
++    BUDGET_SOURCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_else(|| "Memory Usage allows (Preferences › Performance)".into())
++}
++
+@@ -394 +408 @@ fn check_budget_with_limit(src: Rect, h: &Homography, what: &str, format: PixelF
+-            "too large to transform: the transformed {what} would be {w} x {ht} px ({} MB), more than the {} MB Memory Usage allows (Preferences › Performance); the document was not changed",
++            "too large to transform: the transformed {what} would be {w} x {ht} px ({} MB), more than the {} MB {}; the document was not changed",
+@@ -396 +410,2 @@ fn check_budget_with_limit(src: Rect, h: &Homography, what: &str, format: PixelF
+-            budget >> 20
++            budget >> 20,
++            budget_source()
 diff --git a/crates/engine/src/doc_state.rs b/crates/engine/src/doc_state.rs
 index 5137fa8..d004c7f 100644
 --- a/crates/engine/src/doc_state.rs

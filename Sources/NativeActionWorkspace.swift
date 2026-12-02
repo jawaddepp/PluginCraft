@@ -26,6 +26,12 @@ final class NativeActionWorkspace: @unchecked Sendable {
         var releasedResult: ReleasedResult?
     }
 
+    /// A failed request that left the worker's documents unchanged (a read): the worker keeps
+    /// serving and the operation may continue.
+    struct RecoverableFailure: LocalizedError {
+        let errorDescription: String?
+    }
+
     struct Source: Sendable {
         let file: URL
         var layerIndex: Int? = nil
@@ -141,7 +147,11 @@ final class NativeActionWorkspace: @unchecked Sendable {
             guard case .integer(let id)? = reply.id, id >= 0, UInt64(id) == nextID, case .boolean(let ok)? = reply.ok else {
                 throw WorkspaceFailure("The Photoshop action worker returned an invalid reply.")
             }
-            guard ok else { throw WorkspaceFailure(reply.error ?? "The Photoshop action could not run.") }
+            guard ok else {
+                let reason = reply.error ?? "The Photoshop action could not run."
+                if reply.recoverable, command == "step" { throw RecoverableFailure(errorDescription: reason) }
+                throw WorkspaceFailure(reason)
+            }
             if command == "finish" {
                 guard case .object(let value)? = try reply.result?.value.map({ try JSONValue(foundation: $0) }) else {
                     throw WorkspaceFailure("The Photoshop action worker returned no result.")
@@ -228,6 +238,8 @@ final class NativeActionWorkspace: @unchecked Sendable {
                 return Answer(result: reply.result, pixels: bytes)
             }
             return Answer(result: reply.result)
+        } catch let error as RecoverableFailure {
+            throw error
         } catch {
             stop()
             throw error
@@ -239,6 +251,7 @@ final class NativeActionWorkspace: @unchecked Sendable {
         let ok: JSONValue?
         let result: ResultBody?
         let error: String?
+        let recoverable: Bool
     }
 
     /// Replies carry the panel's whole layer tree after every step. Foundation parses it far
@@ -264,7 +277,10 @@ final class NativeActionWorkspace: @unchecked Sendable {
         }
         return Reply(id: try field(frame, "id").map { try JSONValue(shallow: $0) },
                      ok: try field(frame, "ok").map { try JSONValue(shallow: $0) },
-                     result: result, error: error as? String)
+                     result: result, error: error as? String,
+                     recoverable: (field(frame, "recoverable") as? NSNumber).map {
+                         CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue
+                     } ?? false)
     }
 
     private func stage(_ asset: Asset) throws -> String {

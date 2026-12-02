@@ -203,14 +203,14 @@
             }
         },
         readWorkspacePixels: size => readChunks('actionWorkspacePixels', { kind: 'read' }, size),
-        async writeWorkspacePixels(bytes, options) {
-            await request('actionWorkspace', { command: 'beginPutPixels', options });
+        async writeWorkspacePixels(bytes, options, transaction) {
+            await request('actionWorkspace', { command: 'beginPutPixels', options, transaction });
             for (let offset = 0; offset < bytes.length; offset += chunkSize) {
                 await request('actionWorkspacePixels', {
                     kind: 'write', offset, base64: encode(bytes.subarray(offset, offset + chunkSize))
                 });
             }
-            return request('actionWorkspace', { command: 'finishPutPixels' });
+            return request('actionWorkspace', { command: 'finishPutPixels', transaction });
         },
         async commit(bytes) {
             if (!(bytes instanceof Uint8Array) || bytes.length !== config.width * config.height * 4) {

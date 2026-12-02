@@ -27,6 +27,18 @@
     let sourcePromise;
     let transaction;
     let committed = false;
+    // Every top-level operation owns its workspace requests; the host ignores a request from an
+    // operation that already ended (a stale completion or an old abort).
+    let nextOwner = 1;
+    // Independent operations run one at a time in call order: each call reserves its turn when
+    // it is made (see `executeAsModal`).
+    let turns = Promise.resolve();
+    let waitingOperations = 0;
+    const maxWaitingOperations = 8;
+    const idleWaiters = [];
+    // A call made while the running operation waits on PhotoCraft is another Apply, unless that
+    // operation then stays idle this long (its own code awaiting the call): it joins it then.
+    const nestedCallGraceMs = 250;
     let resolvePackageFileToken;
     if (job.nativeActions) {
         globalThis.pluginCraftBindPackageFileTokens = resolver => { resolvePackageFileToken = resolver; };
@@ -365,7 +377,7 @@
             throw new Error('Start native Photoshop actions before editing the captured image in this modal operation.');
         }
         modal.workspaceAttempted = true;
-        const { state: snapshot } = await job.request('actionWorkspace', { command: 'begin' });
+        const { state: snapshot } = await workspaceRequest(modal, { command: 'begin' });
         const workspace = { documents: new Map(), documentAliases: new Map(), activeID: null,
             nextDocumentID: documentID, nextLayerID: Math.max(nextLayerID, sourceID + 1) };
         captureWorkspaceState(workspace, snapshot);
@@ -373,15 +385,22 @@
         return workspace;
     }
 
+    function workspaceRequest(modal, params) {
+        return job.request('actionWorkspace', { ...params, transaction: modal.owner });
+    }
+
     function workspaceTask(work) {
         requireModal();
         const modal = transaction;
         if (modal.finishing) return Promise.reject(new Error('The native Photoshop operation is finishing.'));
+        modal.tasks++;
+        modal.busy++;
         const next = modal.workspaceQueue.then(() => {
             if (modal.workspaceFailure) throw modal.workspaceFailure;
             return work(modal);
         });
-        modal.workspaceQueue = next.then(() => {}, error => { modal.workspaceFailure ??= error; });
+        modal.workspaceQueue = next.then(() => {}, error => { modal.workspaceFailure ??= error; })
+            .finally(() => { modal.busy--; });
         return next;
     }
 
@@ -451,7 +470,7 @@
             throw new Error('The workspace source document must stay open for Apply.');
         }
         const params = descriptorForWorkspace(descriptor, active);
-        const { state, result } = await job.request('actionWorkspace', {command: 'step', ...params});
+        const { state, result } = await workspaceRequest(transaction, {command: 'step', ...params});
         if (descriptor._obj !== 'get' && result?._obj !== 'error') {
             transaction.nativeChanged = true;
         }
@@ -479,6 +498,13 @@
             const results = [];
             for (const descriptor of descriptors) {
                 let result;
+                if (modal.workspaceFailure) {
+                    // The workspace ended with that failure: later steps are not sent, and their
+                    // results keep its cause rather than report the closed workspace.
+                    results.push(actionError(modal.workspaceFailure, descriptor));
+                    if (options.continueOnError !== true) break;
+                    continue;
+                }
                 try {
                     if (descriptor._obj === 'get') {
                         try { result = actionGet(descriptor); }
@@ -705,7 +731,7 @@
         return workspaceTask(async modal => {
             const location = nativeImageOptions(modal.workspace, options);
             const { colorSpace, componentSize = options.bitDepth, applyAlpha, sourceBounds, targetSize } = options;
-            const meta = await job.request('actionWorkspace', { command: 'readPixels', options: {
+            const meta = await workspaceRequest(modal, { command: 'readPixels', options: {
                 ...location, colorSpace, componentSize, applyAlpha, sourceBounds, targetSize
             }});
             const { width: w, height: h, components } = meta ?? {};
@@ -729,7 +755,7 @@
             }
             const outcome = await job.writeWorkspacePixels(imageBytes(input), {
                 ...location, width: input.width, height: input.height, components: input.components, targetBounds, replace
-            });
+            }, modal.owner);
             modal.nativeChanged = true;
             if (outcome?.state) captureWorkspaceState(modal.workspace, outcome.state);
         });
@@ -816,114 +842,180 @@
         return /(?:^|\s)(?:convert(?: to layers)?|remove(?: effect)?|consolidate)$/i.test(title || '');
     }
 
+    // Whether a call made while `modal` runs is another, independent operation rather than one
+    // made by `modal`'s own code. JavaScriptCore keeps no async context, so this watches what
+    // `modal` does: a call that arrives while it waits on PhotoCraft comes from elsewhere (its
+    // code is suspended on that request) unless, once the request is done, `modal` stays idle
+    // for `nestedCallGraceMs`, which is what an operation awaiting this very call does.
+    async function independentOf(modal) {
+        await modal.workspaceQueue;
+        if (transaction !== modal || modal.finishing) return true;
+        const tasks = modal.tasks;
+        await Promise.race([new Promise(resolve => setTimeout(resolve, nestedCallGraceMs)), whenIdle()]);
+        return transaction !== modal || modal.finishing || modal.tasks !== tasks || modal.busy > 0;
+    }
+
+    function whenIdle() {
+        return new Promise(resolve => idleWaiters.push(resolve));
+    }
+
+    async function runNested(fn, options) {
+        const modal = transaction;
+        const run = (async () => fn(modal.context, options.descriptor))();
+        modal.joined.add(run);
+        try { return await run; }
+        catch (error) {
+            modal.workspaceFailure ??= error;
+            throw error;
+        } finally {
+            modal.joined.delete(run);
+        }
+    }
+
+    const joinable = modal => modal?.context && modal.workspace && !modal.finishing;
+
     const core = Object.freeze({
         async executeAsModal(fn, options = {}) {
-            if (transaction?.context && transaction.workspace && !transaction.finishing) {
-                try { return await fn(transaction.context, options.descriptor); }
-                catch (error) {
-                    transaction.workspaceFailure ??= error;
-                    throw error;
-                }
-            }
-            if (transaction) throw new Error('A panel operation is already running.');
-            if (committed) throw new Error('The panel has finished applying its result.');
-            const saved = snapshot();
-            const name = String(options.commandName || 'PluginCraft');
-            const preview = /(?:^|\bcanvas )preview$/i.test(name);
-            transaction = { preview, releaseLayers: releasesLayerStructure(name), wrote: false, suspended: null, unsupportedAction: null,
-                workspace: null, workspaceRequested: false, workspaceAttempted: false, workspaceFinished: false,
-                workspaceQueue: Promise.resolve(), workspaceFailure: null };
-            const hostControl = Object.freeze({
-                async suspendHistory(options) {
-                    const id = options.documentID ?? options.historyStateInfo?.target?.find(ref => ref._ref === 'document')?._id;
-                    const title = options.name ?? options.historyStateInfo?.name;
-                    verifyDocument(id);
-                    const suspension = {
-                        id: nextHistoryID++, saved: snapshot(), wrote: transaction.wrote,
-                        unsupportedAction: transaction.unsupportedAction
-                    };
-                    transaction.suspended = suspension;
-                    transaction.preview ||= /^(?:Filter Archive )?preview$/i.test(title || '');
-                    transaction.releaseLayers ||= releasesLayerStructure(title);
-                    return suspension.id;
-                },
-                async resumeHistory(id, commit = true) {
-                    const suspension = transaction.suspended;
-                    if (!suspension || suspension.id !== id) throw new Error('The history suspension is no longer active.');
-                    if (!commit) {
-                        if (transaction.workspaceAttempted) {
-                            transaction.workspaceFailure ??= new Error('The native Photoshop operation rolled back its history.');
-                        }
-                        restore(suspension.saved);
-                        transaction.wrote = suspension.wrote;
-                        transaction.unsupportedAction = suspension.unsupportedAction;
-                    }
-                    transaction.suspended = null;
-                }
-            });
+            const previous = turns;
+            let release;
+            turns = new Promise(resolve => { release = resolve; });
+            let own = false;
             try {
-                if (editableLayer && job.nativeActions) {
-                    transaction.workspaceRequested = true;
-                    await startWorkspace(transaction);
+                // A nested executeAsModal runs inside the operation that is running, sharing its
+                // workspace, history and single result.
+                if (joinable(transaction) && (transaction.busy === 0 || !await independentOf(transaction)) && joinable(transaction)) {
+                    return await runNested(fn, options);
                 }
-                transaction.context = Object.freeze({ hostControl, isCancelled: false, reportProgress() {} });
-                const result = await fn(transaction.context, options.descriptor);
-                transaction.finishing = true;
-                await transaction.workspaceQueue;
-                if (transaction.workspaceFailure) throw transaction.workspaceFailure;
-                if (transaction.unsupportedAction) throw new Error(transaction.unsupportedAction.message);
-                if (transaction.suspended) throw new Error('The operation did not finish its history transaction.');
-                if (transaction.workspace && transaction.nativeChanged && !transaction.preview) {
-                    const outcome = await job.request('actionWorkspace', {
-                        command: 'finish', ...(transaction.releaseLayers ? { releaseLayers: true } : {})
-                    });
-                    if (outcome?.editableLayer) {
-                        setEditableLayer(outcome.editableLayer);
-                        transaction.notifySelection = true;
-                    }
-                    else if (outcome?.releasedLayers === true) committed = true;
-                    else if (outcome !== true && outcome?.placedAsset !== true) throw new Error('PhotoCraft did not apply the native workspace result.');
-                    transaction.workspaceFinished = true;
-                    if (!job.persistentApply) committed = true;
-                } else if (transaction.wrote) {
-                    history = { id: nextHistoryID++, name };
-                    if (!transaction.preview) {
-                        await job.commit(await renderLayers(roots, false));
-                        if (job.persistentApply) {
-                            // The editor owns the output layer. Keep the panel on its captured
-                            // input so a second Apply uses that source and its current settings.
-                            restore(saved);
-                        } else {
-                            committed = true;
-                        }
-                    }
+                if (transaction?.context && !transaction.finishing && !transaction.workspace) {
+                    // A running operation without a native workspace cannot share its state.
+                    throw new Error('A panel operation is already running.');
                 }
-                return result;
-            } catch (error) {
-                transaction.finishing = true;
-                restore(saved);
-                if (transaction.unsupportedAction && job.request) {
-                    await job.request('unsupportedPhotoshopAction', {
-                        name: transaction.unsupportedAction.name
-                    }).catch(() => {});
-                }
-                throw error;
+                // Another Apply (a burst of setting changes, or one made while the last result is
+                // delivered) waits for the earlier ones instead of mixing its steps into theirs or
+                // being dropped, so the latest settings are applied last.
+                if (waitingOperations >= maxWaitingOperations) throw new Error('A panel operation is already running.');
+                waitingOperations++;
+                try { await previous; } finally { waitingOperations--; }
+                while (transaction) await whenIdle();
+                own = true;
+                return await runOperation(fn, options);
             } finally {
-                await transaction.workspaceQueue;
-                if (transaction.workspaceAttempted && !transaction.workspaceFinished) {
-                    await job.request('actionWorkspace', { command: 'abort' }).catch(() => {});
-                }
-                const notifySelection = transaction.notifySelection;
-                transaction = null;
-                if (notifySelection) {
-                    for (const listener of notificationListeners.keys()) notifyEditableSelection(listener);
-                }
-                for (const id of handles.keys()) {
-                    if (!records.has(id)) handles.delete(id);
-                }
+                // A call that did not run its own operation passes its turn on in order.
+                if (own) release(); else previous.then(release);
             }
         }
     });
+
+    async function runOperation(fn, options) {
+        if (committed) throw new Error('The panel has finished applying its result.');
+        const saved = snapshot();
+        const name = String(options.commandName || 'PluginCraft');
+        const preview = /(?:^|\bcanvas )preview$/i.test(name);
+        transaction = { owner: nextOwner++, preview, releaseLayers: releasesLayerStructure(name), wrote: false,
+            suspensions: [], unsupportedAction: null,
+            workspace: null, workspaceRequested: false, workspaceAttempted: false, workspaceFinished: false,
+            workspaceQueue: Promise.resolve(), workspaceFailure: null, tasks: 0, busy: 0, joined: new Set() };
+        const modal = transaction;
+        const hostControl = Object.freeze({
+            async suspendHistory(options) {
+                const id = options.documentID ?? options.historyStateInfo?.target?.find(ref => ref._ref === 'document')?._id;
+                const title = options.name ?? options.historyStateInfo?.name;
+                verifyDocument(id);
+                const suspension = {
+                    id: nextHistoryID++, saved: snapshot(), wrote: modal.wrote,
+                    unsupportedAction: modal.unsupportedAction
+                };
+                // A nested scope suspends inside the outer one; neither replaces the other.
+                modal.suspensions.push(suspension);
+                modal.preview ||= /^(?:Filter Archive )?preview$/i.test(title || '');
+                modal.releaseLayers ||= releasesLayerStructure(title);
+                return suspension.id;
+            },
+            async resumeHistory(id, commit = true) {
+                const index = modal.suspensions.findIndex(suspension => suspension.id === id);
+                if (index < 0) throw new Error('The history suspension is no longer active.');
+                const suspension = modal.suspensions[index];
+                if (!commit) {
+                    if (modal.workspaceAttempted) {
+                        modal.workspaceFailure ??= new Error('The native Photoshop operation rolled back its history.');
+                    }
+                    restore(suspension.saved);
+                    modal.wrote = suspension.wrote;
+                    modal.unsupportedAction = suspension.unsupportedAction;
+                    // Rolling back a scope also ends the scopes opened inside it.
+                    modal.suspensions.length = index;
+                } else {
+                    modal.suspensions.splice(index, 1);
+                }
+            }
+        });
+        try {
+            if (editableLayer && job.nativeActions) {
+                transaction.workspaceRequested = true;
+                await startWorkspace(transaction);
+            }
+            transaction.context = Object.freeze({ hostControl, isCancelled: false, reportProgress() {} });
+            const result = await fn(transaction.context, options.descriptor);
+            // Calls that joined this operation finish before it does.
+            while (transaction.joined.size) await Promise.allSettled([...transaction.joined]);
+            transaction.finishing = true;
+            await transaction.workspaceQueue;
+            if (transaction.workspaceFailure) throw transaction.workspaceFailure;
+            if (transaction.unsupportedAction) throw new Error(transaction.unsupportedAction.message);
+            if (transaction.suspensions.length) throw new Error('The operation did not finish its history transaction.');
+            if (transaction.workspace && transaction.nativeChanged && !transaction.preview) {
+                const outcome = await workspaceRequest(transaction, {
+                    command: 'finish', ...(transaction.releaseLayers ? { releaseLayers: true } : {})
+                });
+                if (outcome?.editableLayer) {
+                    setEditableLayer(outcome.editableLayer);
+                    transaction.notifySelection = true;
+                }
+                else if (outcome?.releasedLayers === true) committed = true;
+                else if (outcome !== true && outcome?.placedAsset !== true) throw new Error('PhotoCraft did not apply the native workspace result.');
+                transaction.workspaceFinished = true;
+                if (!job.persistentApply) committed = true;
+            } else if (transaction.wrote) {
+                history = { id: nextHistoryID++, name };
+                if (!transaction.preview) {
+                    await job.commit(await renderLayers(roots, false));
+                    if (job.persistentApply) {
+                        // The editor owns the output layer. Keep the panel on its captured
+                        // input so a second Apply uses that source and its current settings.
+                        restore(saved);
+                    } else {
+                        committed = true;
+                    }
+                }
+            }
+            return result;
+        } catch (error) {
+            transaction.finishing = true;
+            restore(saved);
+            if (transaction.unsupportedAction && job.request) {
+                await job.request('unsupportedPhotoshopAction', {
+                    name: transaction.unsupportedAction.name
+                }).catch(() => {});
+            }
+            throw error;
+        } finally {
+            transaction.finishing = true;
+            while (transaction.joined.size) await Promise.allSettled([...transaction.joined]);
+            await transaction.workspaceQueue;
+            if (transaction.workspaceAttempted && !transaction.workspaceFinished) {
+                await workspaceRequest(transaction, { command: 'abort' }).catch(() => {});
+            }
+            const notifySelection = transaction.notifySelection;
+            transaction = null;
+            if (notifySelection) {
+                for (const listener of notificationListeners.keys()) notifyEditableSelection(listener);
+            }
+            for (const id of handles.keys()) {
+                if (!records.has(id)) handles.delete(id);
+            }
+            for (const resume of idleWaiters.splice(0)) resume();
+        }
+    }
 
     const actionPixels = value => ({ _unit: 'pixelsUnit', _value: value });
     const actionEnum = (_enum, _value) => ({ _enum, _value });

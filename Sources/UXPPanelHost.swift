@@ -177,6 +177,12 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private var subjectMaskWaiters = 0
     private var commitBuffer: Data?
     private var actionWorkspace: NativeActionWorkspace?
+    /// The panel operation that began the current (or last) workspace. A request from an operation
+    /// that already ended is answered without touching the current one.
+    private var actionOwner: Int64?
+    /// The failure that ended the current operation's workspace. Later requests of that operation
+    /// report it instead of a closed workspace, and show no further notice.
+    private var actionFailure: String?
     private var actionInFlight = false
     private var actionHasMutation = false
     private var actionPlacedAsset = false
@@ -712,6 +718,16 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
 
     private func handleActionWorkspace(_ parameters: [String: Any],
                                        replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
+        let owner = (parameters["transaction"] as? NSNumber).map { $0.int64Value }
+        if let owner, let actionOwner, owner != actionOwner, parameters["command"] as? String != "begin" {
+            // A late request or abort of an operation that already ended: the current one stays.
+            if parameters["command"] as? String == "abort" {
+                replyHandler(true, nil)
+            } else {
+                replyHandler(nil, "This Photoshop operation has already ended.")
+            }
+            return
+        }
         do {
             guard let actionSource, let executable = actionExecutable,
                   let command = parameters["command"] as? String, !actionInFlight, !applyInFlight,
@@ -736,6 +752,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                 let source = actionSource()
                 workspace = try NativeActionWorkspace(executable: executable, source: source)
                 actionWorkspace = workspace
+                actionOwner = owner
+                actionFailure = nil
                 fields["documentName"] = document.map { .string($0.name) }
                 if source.layerIndex == nil {
                     fields["sourceName"] = document.map { .string($0.layerName) }
@@ -743,7 +761,15 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                 fields["zoom"] = document?.zoom.map { .number($0) }
                 fields["dpi"] = .number(dpi)
             } else {
-                guard let current = actionWorkspace else { throw PanelError("The Photoshop action workspace has closed.") }
+                guard let current = actionWorkspace else {
+                    if let actionFailure {
+                        // The plug-in continued after its failed step: keep the first cause on
+                        // screen and in the reply rather than a closed-workspace notice.
+                        replyHandler(nil, actionFailure)
+                        return
+                    }
+                    throw PanelError("The Photoshop action workspace has closed.")
+                }
                 workspace = current
             }
             switch command {
@@ -831,8 +857,12 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                         return
                     }
                     switch outcome {
+                    case .failure(let error as NativeActionWorkspace.RecoverableFailure):
+                        // A failed read left the worker's documents unchanged; the plug-in decides.
+                        replyHandler(nil, error.localizedDescription)
                     case .failure(let error):
                         self.clearActionWorkspace()
+                        self.actionFailure = error.localizedDescription
                         self.showActionFailure(error.localizedDescription)
                         replyHandler(nil, error.localizedDescription)
                     case .success(let answer):
@@ -859,6 +889,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                             }
                         } catch {
                             self.clearActionWorkspace()
+                            self.actionFailure = error.localizedDescription
                             self.showActionFailure(error.localizedDescription)
                             replyHandler(nil, error.localizedDescription)
                         }
