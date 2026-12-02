@@ -1,0 +1,116 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+python3 - "$work" <<'PY'
+import json
+import sys
+from pathlib import Path
+from zipfile import ZipFile
+
+work = Path(sys.argv[1])
+for filename, package_id, name, version in (
+    ('first', 'org.plugincraft.library.first', 'Zeta', '1.0.0'),
+    ('update', 'org.plugincraft.library.first', 'Zeta Updated', '2.0.0'),
+    ('second', 'org.plugincraft.library.second', 'Alpha', '1.0.0'),
+):
+    with ZipFile(work / (filename + '.ccx'), 'w') as archive:
+        archive.writestr('manifest.json', json.dumps({
+            'id': package_id, 'name': name, 'version': version, 'manifestVersion': 5,
+            'main': 'index.html', 'host': {'app': 'PS', 'minVersion': '24.0.0'},
+            'entrypoints': [{'id': 'panel', 'type': 'panel', 'label': name}],
+        }))
+        archive.writestr('index.html', '<p>' + name + '</p>')
+PY
+
+cat > "$work/main.swift" <<'SWIFT'
+import Foundation
+
+let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+let store = root.appendingPathComponent("Saved Plug-ins", isDirectory: true)
+let library = SavedCCXLibrary(directory: store)
+let manager = FileManager.default
+let first = root.appendingPathComponent("first.ccx")
+let update = root.appendingPathComponent("update.ccx")
+let second = root.appendingPathComponent("second.ccx")
+let panel = try CCXPackage.loadPanel(first)
+let upgradedPanel = try CCXPackage.loadPanel(update)
+
+let empty = try library.entries()
+precondition(empty.isEmpty)
+try library.save(first, panel: panel)
+let initial = try library.entries()
+precondition(initial.count == 1 && initial[0].name == "Zeta" && initial[0].version == "1.0.0")
+let saved = initial[0].url
+let savedBytes = try Data(contentsOf: saved)
+let firstBytes = try Data(contentsOf: first)
+precondition(savedBytes == firstBytes && saved != first)
+let concurrentCopy = root.appendingPathComponent("other-instance.ccx")
+try manager.moveItem(at: first, to: concurrentCopy)
+let reopened = try CCXPackage.loadPanel(saved)
+precondition(reopened.fingerprint == panel.fingerprint)
+
+do {
+    try library.save(update, panel: panel)
+    fatalError("A changed package was saved under the existing name.")
+} catch {
+    let retained = try Data(contentsOf: saved)
+    precondition(retained == savedBytes)
+}
+try library.save(update, panel: upgradedPanel)
+do {
+    _ = try library.load(initial[0])
+    fatalError("Opened an update using a stale picker selection.")
+} catch {}
+do {
+    try library.remove(initial[0])
+    fatalError("Removed an update using a stale confirmation.")
+} catch {}
+// Two app instances updating one ID must leave a complete, openable package.
+DispatchQueue.concurrentPerform(iterations: 8) { index in
+    let isUpdate = index.isMultiple(of: 2)
+    try! SavedCCXLibrary(directory: store).save(isUpdate ? update : concurrentCopy, panel: isUpdate ? upgradedPanel : panel)
+}
+let raced = try library.entries()
+precondition(raced.count == 1)
+let winner = try library.load(raced[0])
+precondition([panel.fingerprint, upgradedPanel.fingerprint].contains(winner.fingerprint))
+try library.save(update, panel: upgradedPanel)
+try library.save(second, panel: CCXPackage.loadPanel(second))
+
+// A corrupt file and alias in the private directory do not prevent valid plugins from opening.
+try Data("bad archive".utf8).write(to: store.appendingPathComponent("broken.ccx"))
+try manager.createSymbolicLink(at: store.appendingPathComponent("alias.ccx"), withDestinationURL: update)
+
+let restarted = SavedCCXLibrary(directory: store)
+let entries = try restarted.entries()
+precondition(entries.map(\.name) == ["Alpha", "Zeta Updated"])
+precondition(entries[1].url == saved && entries[1].version == "2.0.0")
+let upgraded = try restarted.load(entries[1])
+precondition(upgraded.fingerprint == upgradedPanel.fingerprint)
+
+do {
+    try SavedCCXLibrary(directory: root.appendingPathComponent("different-library")).remove(entries[1])
+    fatalError("A different library accepted a managed entry that it does not own.")
+} catch {
+    precondition(manager.fileExists(atPath: saved.path))
+}
+try restarted.remove(entries[1])
+let remaining = try restarted.entries()
+precondition(remaining.map(\.name) == ["Alpha"] && manager.fileExists(atPath: update.path))
+let isolated = SavedCCXLibrary.current()
+let isolatedBefore = try isolated.entries()
+precondition(isolatedBefore.isEmpty)
+try isolated.save(update, panel: upgradedPanel)
+let isolatedAfter = try isolated.entries()
+precondition(isolatedAfter.map(\.name) == ["Zeta Updated"])
+let isolatedDirectory = isolatedAfter[0].url.deletingLastPathComponent()
+precondition(isolatedDirectory.path.hasSuffix("/Profile/PluginCraft/Saved Plug-ins"))
+print("Saved CCX library verified persistence, original bytes, atomic replacement, and managed removal.")
+SWIFT
+
+xcrun swiftc -swift-version 6 -warnings-as-errors Sources/CCXPackage.swift Sources/SavedCCXLibrary.swift \
+    "$work/main.swift" -o "$work/check"
+PHOTOCRAFT_CONFIG_DIR="$work/Profile" "$work/check" "$work"

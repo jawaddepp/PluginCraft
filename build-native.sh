@@ -20,7 +20,9 @@ library="$work/libPluginCraftHost.dylib"
 /usr/bin/xcrun clang -arch "$(uname -m)" -mmacosx-version-min=13.0 -c NativeHost/install.c -o "$work/install.o"
 /usr/bin/xcrun swiftc -O -swift-version 6 -parse-as-library -emit-library -target "$target" \
   Shared/UXPWire.swift Sources/CCXPackage.swift Sources/PhotoCraftBridge.swift Sources/UXPPanelHost.swift Sources/PanelNetworkPolicy.swift Sources/EditorPanelDock.swift \
-  Sources/UXPPixels.swift Sources/NativeActionWorkspace.swift NativeHost/EmbeddedPhotoCraft.swift "$work/install.o" -o "$library" \
+  Sources/PanelRemoteWebView.swift \
+  Sources/UXPPixels.swift Sources/NativeActionWorkspace.swift Sources/SavedCCXLibrary.swift Sources/PanelFolderGrants.swift \
+  NativeHost/EmbeddedPhotoCraft.swift NativeHost/SavedCCXPicker.swift "$work/install.o" -o "$library" \
   -Xlinker -install_name -Xlinker @rpath/libPluginCraftHost.dylib
 
 (

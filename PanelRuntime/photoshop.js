@@ -395,6 +395,7 @@
 
     function descriptorForWorkspace(descriptor, fallback) {
         let assetPath;
+        let assetFile;
         function translate(value, doc, depth) {
             if (depth > 64) throw new Error('The Photoshop descriptor is nested too deeply.');
             if (Array.isArray(value)) {
@@ -405,11 +406,13 @@
             const entries = [];
             for (const [key, child] of Object.entries(value)) {
                 if (key === '_path') {
-                    if (assetPath || !fileActions.has(descriptor._obj)) {
+                    if (assetPath || assetFile || !fileActions.has(descriptor._obj)) {
                         throw new Error('The native operation does not accept this file reference.');
                     }
-                    assetPath = resolvePackageFileToken?.(child);
-                    if (!assetPath) throw new Error('Use a session token for a file inside the plug-in package.');
+                    const asset = resolvePackageFileToken?.(child);
+                    if (typeof asset === 'string') assetPath = asset;
+                    else if (asset && descriptor._obj === 'placeEvent') assetFile = asset;
+                    else throw new Error('Use a session token for a file this Photoshop operation can open.');
                     entries.push([key, '']);
                 } else if (key === '_id' && Number.isSafeInteger(child) && value._ref === 'layer') {
                     const raw = doc.rawLayerIDs.get(child);
@@ -426,7 +429,7 @@
             return Object.fromEntries(entries);
         }
         const nativeDescriptor = translate(descriptor, referenceDocument(descriptor._target, fallback), 0);
-        return assetPath ? {descriptor: nativeDescriptor, assetPath} : {descriptor: nativeDescriptor};
+        return {descriptor: nativeDescriptor, ...(assetPath ? {assetPath} : {}), ...(assetFile ? {assetFile} : {})};
     }
 
     function workspaceResult(result, workspace, doc) {
@@ -449,7 +452,9 @@
         }
         const params = descriptorForWorkspace(descriptor, active);
         const { state, result } = await job.request('actionWorkspace', {command: 'step', ...params});
-        if (descriptor._obj !== 'get' && result?._obj !== 'error') transaction.nativeChanged = true;
+        if (descriptor._obj !== 'get' && result?._obj !== 'error') {
+            transaction.nativeChanged = true;
+        }
         const next = state ? captureWorkspaceState(workspace, state) : active;
         if (descriptor._obj === 'close' && result?._obj !== 'error' && next.id !== target.id) {
             workspace.documents.delete(target.id);
@@ -878,7 +883,7 @@
                         transaction.notifySelection = true;
                     }
                     else if (outcome?.releasedLayers === true) committed = true;
-                    else if (outcome !== true) throw new Error('PhotoCraft did not apply the native workspace result.');
+                    else if (outcome !== true && outcome?.placedAsset !== true) throw new Error('PhotoCraft did not apply the native workspace result.');
                     transaction.workspaceFinished = true;
                     if (!job.persistentApply) committed = true;
                 } else if (transaction.wrote) {

@@ -70,6 +70,13 @@ final class NativeActionWorkspace: @unchecked Sendable {
     struct Asset: Sendable {
         let path: String
         let data: Data
+        let immutable: Bool
+
+        init(path: String, data: Data, immutable: Bool = true) {
+            self.path = path
+            self.data = data
+            self.immutable = immutable
+        }
     }
 
     private let executable: URL
@@ -79,6 +86,7 @@ final class NativeActionWorkspace: @unchecked Sendable {
     private var socket: FileHandle?
     private var pending = Data()
     private var stagedAssets: [String: String] = [:]
+    private var stagedAssetCount = 0
     private var stagedBytes = 0
     private var nextID: UInt64 = 0
 
@@ -251,13 +259,19 @@ final class NativeActionWorkspace: @unchecked Sendable {
     }
 
     private func stage(_ asset: Asset) throws -> String {
-        if let name = stagedAssets[asset.path] { return name }
-        guard asset.data.count <= 256 * 1_024 * 1_024 - stagedBytes, stagedAssets.count < 256 else {
+        if asset.immutable, let name = stagedAssets[asset.path] { return name }
+        let ext = (asset.path as NSString).pathExtension.lowercased()
+        guard ["psd", "png", "jpg", "jpeg"].contains(ext) else {
+            throw WorkspaceFailure("Photoshop placement supports PSD, PNG, and JPEG files.")
+        }
+        guard asset.data.count <= 64 * 1_024 * 1_024, asset.data.count <= 256 * 1_024 * 1_024 - stagedBytes,
+              stagedAssetCount < 256 else {
             throw WorkspaceFailure("The panel exceeded the Photoshop template storage limit.")
         }
-        let name = "asset-\(UUID().uuidString).psd"
+        let name = "asset-\(UUID().uuidString).\(ext)"
         try asset.data.write(to: directory.appendingPathComponent(name), options: .withoutOverwriting)
-        stagedAssets[asset.path] = name
+        if asset.immutable { stagedAssets[asset.path] = name }
+        stagedAssetCount += 1
         stagedBytes += asset.data.count
         return name
     }

@@ -90,6 +90,29 @@ do {
                 precondition((result.renderedFile == nil) == prefersLayers)
                 guard case .object = try session.applyNative(result) else { preconditionFailure("Expected an editable result.") }
             }
+        } else if args.count > 4, args[4] == "--place-asset" {
+            let executable = URL(fileURLWithPath: args[5])
+            let file = URL(fileURLWithPath: args[6])
+            let session = try bridge.prepareLayer(filterName: "Placement Test", allowsEditable: true)
+            for _ in 0..<2 {
+                let source = session.actionSource()
+                precondition(source.layerIndex == nil)
+                let worker = try NativeActionWorkspace(executable: executable, source: source)
+                _ = try worker.perform([:], command: "begin")
+                let descriptor: [String: JSONValue] = [
+                    "_obj": .string("placeEvent"), "null": .object(["_kind": .string("local"), "_path": .string("")]),
+                    "freeTransformCenterState": .object(["_enum": .string("quadCenterState"), "_value": .string("QCSAverage")]),
+                    "offset": .object(["_obj": .string("offset"),
+                        "horizontal": .object(["_unit": .string("pixelsUnit"), "_value": .integer(0)]),
+                        "vertical": .object(["_unit": .string("pixelsUnit"), "_value": .integer(0)])]),
+                    "_options": .object(["dialogOptions": .string("dontDisplay")])
+                ]
+                _ = try worker.perform(["descriptor": .object(descriptor), "assetName": .string(file.lastPathComponent)], command: "step",
+                    asset: .init(path: file.lastPathComponent, data: try Data(contentsOf: file), immutable: false))
+                let result = try worker.perform(["preferLayeredResult": .boolean(true)], command: "finish")
+                guard case .object(let outcome) = try session.applyNative(result, placingAsset: true),
+                      case .boolean(true) = outcome["placedAsset"] else { preconditionFailure("Expected an inserted asset.") }
+            }
         } else if args.count > 4, args[4] == "--release-effect" {
             let executable = URL(fileURLWithPath: args[5])
             let session = try bridge.prepareLayer(filterName: "Release Test", allowsEditable: true)
@@ -258,8 +281,11 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
     }
     persistent = "Persistent.png"
     editable = "Editable.png"
-    for name in (*cases, persistent, editable):
+    placement = "Placement Canvas.png"
+    asset = "Amber Shape.png"
+    for name in (*cases, persistent, editable, placement):
         fixture(exchange / name)
+    fixture(exchange / asset, pixels=((237,147,18,255),))
     harness = root / "main.swift"
     harness.write_text(HARNESS)
     runner = root / "bridge-smoke"
@@ -445,6 +471,25 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
         restored = document()
         assert restored["layers"] == before_release["layers"], restored
         print("Releasing workspace layers preserved the source and restored the original effect with one Undo.")
+
+        control(port, token, "app.open", {"path": placement})
+        original = document()["layers"][0]
+        subprocess.run([runner, str(port), token_file, exchange, "--place-asset", sys.argv[1], exchange / asset],
+                       check=True, timeout=75)
+        placed = document()
+        layer_content = lambda layer: {key: value for key, value in layer.items() if key != "selected"}
+        assert len(placed["layers"]) == 3 and layer_content(placed["layers"][-1]) == layer_content(original), placed
+        assert all(layer["kind"] == "Smart Object" and layer["visible"] and layer["name"] == "Amber Shape"
+                   and layer["smartSource"] == {"kind": "embedded", "fileName": asset}
+                   for layer in placed["layers"][:-1]), placed
+        command("edit.undo")
+        undone = document()
+        assert [layer_content(layer) for layer in undone["layers"]] == [
+            layer_content(layer) for layer in placed["layers"][1:]], undone
+        control(port, token, "app.save", {"path": "Placed-pixels.png"})
+        actual = subprocess.check_output([runner, "--read-result", exchange / "Placed-pixels.png"], text=True)
+        assert actual.strip() == "237,147,18,255", actual
+        print("Two asset imports kept the original visible and produced separate embedded Smart Objects with Undo.")
 
         def run_format(name, mode, depth, makes_rgb_document=False):
             if makes_rgb_document:

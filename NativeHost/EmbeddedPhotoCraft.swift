@@ -12,6 +12,11 @@ private final class EmbeddedPhotoCraft: NSObject {
     private var running = false
     private var timer: Timer?
 
+    private enum Selection: Sendable {
+        case saved(SavedCCXLibrary.Entry)
+        case picked(URL)
+    }
+
     func register() {
         guard let path = ProcessInfo.processInfo.environment["PLUGINCRAFT_HOST_COMMAND_FILE"] else { return }
         let command = URL(fileURLWithPath: path)
@@ -19,7 +24,7 @@ private final class EmbeddedPhotoCraft: NSObject {
             Task { @MainActor in
                 guard let self, NSApp.modalWindow == nil,
                       (try? FileManager.default.removeItem(at: command)) != nil else { return }
-                self.openCCX()
+                await self.openCCX()
             }
         }
         timer.tolerance = 0.05
@@ -27,13 +32,13 @@ private final class EmbeddedPhotoCraft: NSObject {
         self.timer = timer
     }
 
-    @objc private func openCCX() {
+    private func openCCX() async {
         guard let window = NSApp.keyWindow ?? NSApp.mainWindow, window.attachedSheet == nil else { return }
         guard !running else {
             let alert = NSAlert()
             alert.messageText = "A PluginCraft panel is already open."
             alert.informativeText = "Use the PluginCraft dock on the right to expand it or close it before opening another panel."
-            alert.beginSheetModal(for: window)
+            await alert.beginSheetModal(for: window)
             return
         }
         let environment = ProcessInfo.processInfo.environment
@@ -46,34 +51,92 @@ private final class EmbeddedPhotoCraft: NSObject {
               let token = environment["PLUGINCRAFT_HOST_TOKEN_FILE"],
               let exchange = environment["PLUGINCRAFT_HOST_EXCHANGE"] else {
             let alert = NSAlert(error: HostConfigurationError())
-            alert.beginSheetModal(for: window)
+            await alert.beginSheetModal(for: window)
             return
         }
         let bridge = PhotoCraftBridge(port: port, tokenFile: URL(fileURLWithPath: token),
                                      workspace: URL(fileURLWithPath: exchange))
         let windowNumber = window.windowNumber
+        let library = SavedCCXLibrary.current()
+        running = true
+        do {
+            guard let selection = try await chooseCCX(in: library) else { running = false; return }
+            let panel = try await Task.detached(priority: .userInitiated) {
+                switch selection {
+                case .saved(let entry): try library.load(entry)
+                case .picked(let url): try CCXPackage.loadPanel(url)
+                }
+            }.value
+            openPanel(panel, selection: selection, library: library, bridge: bridge, in: windowNumber)
+        } catch {
+            panelClosed(in: windowNumber, error: error)
+        }
+    }
+
+    private func chooseCCX(in library: SavedCCXLibrary) async throws -> Selection? {
+        var saved = try await Task.detached(priority: .userInitiated) { try library.entries() }.value
+        if saved.isEmpty { return browseForCCX() }
+        while true {
+            switch SavedCCXPicker.choose(from: saved) {
+            case .open(let entry):
+                return .saved(entry)
+            case .browse:
+                if let selection = browseForCCX() { return selection }
+            case .remove(let entry):
+                let confirmation = NSAlert()
+                confirmation.messageText = "Remove \(entry.name)?"
+                confirmation.informativeText = "This removes the saved copy from PhotoCraft."
+                confirmation.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+                confirmation.addButton(withTitle: "Remove").hasDestructiveAction = true
+                if confirmation.runModal() == .alertSecondButtonReturn {
+                    saved = try await Task.detached(priority: .userInitiated) {
+                        try library.remove(entry)
+                        return try library.entries()
+                    }.value
+                    if saved.isEmpty { return nil }
+                }
+            case .cancel:
+                return nil
+            }
+        }
+    }
+
+    private func browseForCCX() -> Selection? {
         let picker = NSOpenPanel()
         picker.title = "Open Photoshop CCX"
         picker.message = "Choose an HTML UXP panel for the selected PhotoCraft pixel layer."
+        picker.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         picker.allowedContentTypes = [UTType(filenameExtension: "ccx") ?? .data]
-        running = true
-        guard picker.runModal() == .OK, let file = picker.url else { running = false; return }
-        openPanel(file, bridge: bridge, in: windowNumber)
+        guard picker.runModal() == .OK, let file = picker.url else { return nil }
+        return .picked(file)
     }
 
-    private func openPanel(_ file: URL, bridge: PhotoCraftBridge, in windowNumber: Int,
+    private func openPanel(_ panel: CCXPackage.Panel, selection: Selection, library: SavedCCXLibrary, bridge: PhotoCraftBridge, in windowNumber: Int,
                            approvedReduction: ReducedFilterResolution? = nil) {
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             do {
-                let panel = try CCXPackage.loadPanel(file)
                 let host = UXPPanelHost(panel: panel)
                 let session = try bridge.prepareLayer(filterName: panel.name, maxPixels: UXPPanelHost.maxPixels,
                                                       approvedReduction: approvedReduction, allowsEditable: true)
                 try host.openEmbedded(session: session, editorWindowNumber: windowNumber) { [weak self] error in
                     self?.panelClosed(in: windowNumber, error: error)
                 }
+                if case .picked(let url) = selection {
+                    do {
+                        try library.save(url, panel: panel)
+                    } catch {
+                        DispatchQueue.main.async {
+                            guard let window = NSApp.window(withWindowNumber: windowNumber), window.attachedSheet == nil else { return }
+                            let alert = NSAlert(error: error)
+                            alert.messageText = "The plug-in could not be saved."
+                            alert.beginSheetModal(for: window)
+                        }
+                    }
+                }
             } catch let resolution as ReducedFilterResolution {
-                DispatchQueue.main.async { self.confirmReducedResolution(resolution, file: file, bridge: bridge, in: windowNumber) }
+                DispatchQueue.main.async {
+                    self.confirmReducedResolution(resolution, panel: panel, selection: selection, library: library, bridge: bridge, in: windowNumber)
+                }
             } catch {
                 DispatchQueue.main.async {
                     self.panelClosed(in: windowNumber, error: error)
@@ -82,8 +145,8 @@ private final class EmbeddedPhotoCraft: NSObject {
         }
     }
 
-    private func confirmReducedResolution(_ resolution: ReducedFilterResolution, file: URL,
-                                          bridge: PhotoCraftBridge, in windowNumber: Int) {
+    private func confirmReducedResolution(_ resolution: ReducedFilterResolution, panel: CCXPackage.Panel, selection: Selection,
+                                          library: SavedCCXLibrary, bridge: PhotoCraftBridge, in windowNumber: Int) {
         guard let editor = NSApp.window(withWindowNumber: windowNumber) else {
             running = false
             return
@@ -95,7 +158,7 @@ private final class EmbeddedPhotoCraft: NSObject {
         alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: editor) { response in
             if response == .alertFirstButtonReturn {
-                self.openPanel(file, bridge: bridge, in: windowNumber, approvedReduction: resolution)
+                self.openPanel(panel, selection: selection, library: library, bridge: bridge, in: windowNumber, approvedReduction: resolution)
             } else {
                 self.running = false
             }

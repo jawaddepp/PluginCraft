@@ -4,7 +4,7 @@
 
     class TextField extends HTMLElement {
         static observedAttributes = ['value', 'type', 'placeholder', 'disabled', 'readonly', 'required',
-                                     'maxlength', 'minlength', 'label', 'aria-label'];
+                                     'maxlength', 'minlength', 'label', 'aria-label', 'aria-invalid', 'invalid'];
         #input;
 
         constructor() {
@@ -13,7 +13,7 @@
             const style = document.createElement('style');
             style.textContent = `
                 :host { display: inline-flex; flex-direction: column; inline-size: 100%;
-                        box-sizing: border-box; vertical-align: middle; font: inherit; }
+                        min-inline-size: 0; max-inline-size: 100%; box-sizing: border-box; vertical-align: middle; font: inherit; }
                 :host([hidden]) { display: none; }
                 input { box-sizing: border-box; inline-size: 100%; min-inline-size: 0;
                         font: inherit; padding: 5px 8px; color: FieldText; background: Field;
@@ -29,6 +29,7 @@
 
             this.#input = document.createElement('input');
             this.#input.autocomplete = 'off';
+            this.#input.setAttribute('part', 'input');
             this.#input.addEventListener('change', event => {
                 event.stopPropagation();
                 this.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
@@ -48,7 +49,11 @@
 
         attributeChangedCallback(name, previous, value) {
             if (name === 'value') this.value = value;
-            else if (name === 'label' || name === 'aria-label') this.#syncLabel();
+            else if (name === 'aria-invalid' || name === 'invalid') {
+                const invalid = this.getAttribute('aria-invalid') ?? (this.hasAttribute('invalid') ? 'true' : null);
+                if (invalid == null) this.#input.removeAttribute('aria-invalid');
+                else this.#input.setAttribute('aria-invalid', invalid);
+            } else if (name === 'label' || name === 'aria-label') this.#syncLabel();
             else if (value === null) this.#input.removeAttribute(name);
             else this.#input.setAttribute(name, value);
             if (name === 'placeholder') this.#syncLabel();

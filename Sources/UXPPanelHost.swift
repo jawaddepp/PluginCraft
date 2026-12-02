@@ -50,8 +50,8 @@ struct UXPPanelHost {
                 defer { try? FileManager.default.removeItem(at: session.output) }
                 try image.save(rgba: rgba, output: session.output)
                 try session.apply()
-            }, applyActionResult: { answer in
-                try session.applyNative(answer)
+            }, applyActionResult: { answer, placingAsset in
+                try session.applyNative(answer, placingAsset: placingAsset)
             }) { outcome in
                 switch outcome {
                 case .success: onClose(nil)
@@ -65,6 +65,50 @@ struct UXPPanelHost {
 private struct PanelError: LocalizedError {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
+}
+
+private final class PanelStorageUpload {
+    private let directory: Int32
+    private let destination: String
+    private let temporary = ".plugincraft-\(UUID().uuidString).tmp"
+    private let file: FileHandle
+    private let size: Int
+    private var written = 0
+
+    init(directory: Int32, destination: String, size: Int) throws {
+        self.destination = destination
+        self.size = size
+        self.directory = fcntl(directory, F_DUPFD_CLOEXEC, 0)
+        guard self.directory >= 0 else { throw PanelError("The panel data folder could not be opened.") }
+        let descriptor = openat(self.directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else {
+            Darwin.close(self.directory)
+            throw PanelError("The panel file could not be created.")
+        }
+        file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    }
+
+    deinit {
+        try? file.close()
+        _ = unlinkat(directory, temporary, 0)
+        Darwin.close(directory)
+    }
+
+    func append(_ bytes: Data, at offset: Int) throws {
+        guard offset == written, !bytes.isEmpty, bytes.count <= size - written else {
+            throw PanelError("Invalid panel file chunk.")
+        }
+        try file.write(contentsOf: bytes)
+        written += bytes.count
+    }
+
+    func finish() throws {
+        guard written == size else { throw PanelError("The panel file write is incomplete.") }
+        try file.close()
+        guard renameat(directory, temporary, directory, destination) == 0 else {
+            throw PanelError("The panel file could not be saved.")
+        }
+    }
 }
 
 // The result is written once on the main actor before the background waiter wakes.
@@ -91,6 +135,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private static let webStorageLimit = 256 * 1_024
     private static let webStorageFile = ".browser-local-storage.json"
     nonisolated private static let textLimit = 2 * 1_024 * 1_024
+    nonisolated private static let binaryLimit = 64 * 1_024 * 1_024
     private let panel: CCXPackage.Panel
     private let width: Int
     private let height: Int
@@ -104,11 +149,12 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private let actionSource: (@Sendable () -> NativeActionWorkspace.Source)?
     private let actionExecutable: URL?
     private let apply: (@Sendable (Data) throws -> Void)?
-    private let applyActionResult: (@Sendable (NativeActionWorkspace.Answer) throws -> JSONValue)?
+    private let applyActionResult: (@Sendable (NativeActionWorkspace.Answer, Bool) throws -> JSONValue)?
     private let onFinish: @MainActor (Result<Data?, Error>) -> Void
     private var window: NSWindow?
     private var embeddedView: EditorPanelDock?
     private var webView: WKWebView?
+    private var remoteWebViews: PanelRemoteWebViews?
     private var loadedNavigation: WKNavigation?
     private var desiredVisibility: Bool
     private var selectedPanelID: String
@@ -121,11 +167,17 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private var visibilityInFlight = false
     private var menuAvailabilityDuringShow: Bool?
     private var networkTasks: [UUID: Task<Void, Never>] = [:]
+    private var largeNetworkRequests = 0
+    private var byteTransfers: [String: Data] = [:]
+    private var storageUploads: [String: PanelStorageUpload] = [:]
+    private var temporaryFolder: URL?
     private var subjectMaskWork: Task<Data, Error>?
     private var subjectMaskWaiters = 0
     private var commitBuffer: Data?
     private var actionWorkspace: NativeActionWorkspace?
     private var actionInFlight = false
+    private var actionHasMutation = false
+    private var actionPlacedAsset = false
     private var actionPixels: Data?
     private var pixelUpload: PixelUpload?
     private var applyInFlight = false
@@ -137,7 +189,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
          editableLayer: NativeActionWorkspace.EditableLayer? = nil, supportsEditable: Bool = false,
          actionSource: (@Sendable () -> NativeActionWorkspace.Source)? = nil,
          apply: (@Sendable (Data) throws -> Void)? = nil,
-         applyActionResult: (@Sendable (NativeActionWorkspace.Answer) throws -> JSONValue)? = nil,
+         applyActionResult: (@Sendable (NativeActionWorkspace.Answer, Bool) throws -> JSONValue)? = nil,
          onFinish: @escaping @MainActor (Result<Data?, Error>) -> Void) {
         self.panel = panel
         self.selectedPanelID = panel.entrypoints[0].id
@@ -196,6 +248,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             let persistentApply: Bool
             let nativeActions: Bool
             let editableLayer: NativeActionWorkspace.EditableLayer?
+            let assetDownloadURL: String?
         }
         let paths = panel.assetPaths
         let config = Configuration(width: width, height: height, dpi: dpi, layerName: document?.layerName ?? "PhotoCraft layer",
@@ -204,10 +257,11 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                                    manifestVersion: panel.manifestVersion, panels: panel.entrypoints,
                                    assets: paths, modules: localModules(paths), webStorage: (try? readWebStorage()) ?? [],
                                    permissions: panel.permissions, persistentApply: apply != nil,
-                                   nativeActions: actionExecutable != nil, editableLayer: editableLayer)
+                                   nativeActions: actionExecutable != nil, editableLayer: editableLayer,
+                                   assetDownloadURL: PanelNetworkPolicy.assetDownloadURL(packageID: panel.id))
         let json = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
         controller.addUserScript(WKUserScript(source: "globalThis.pluginCraftConfig = \(json);", injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        var resources = ["presentation", "bootstrap", "photoshop", "uxp"]
+        var resources = ["presentation", "bootstrap", "photoshop", "uxp", "remote-webview"]
         // This package expects the UXP host to register these widgets. Other panels
         // may register their own Spectrum Web Components after navigation starts.
         if panel.id == "df770c28" {
@@ -225,6 +279,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         webView.underPageBackgroundColor = .windowBackgroundColor
         webView.navigationDelegate = self
         self.webView = webView
+        remoteWebViews = PanelRemoteWebViews(parent: webView, packageID: panel.id, permissions: panel.permissions)
         var location = URLComponents()
         location.scheme = Self.scheme
         location.host = "panel"
@@ -435,6 +490,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { withExtendedLifetime(webView) {} }
         }
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "pluginCraft", contentWorld: .page)
+        remoteWebViews?.reset()
+        remoteWebViews = nil
         embeddedView?.detach()
         embeddedView = nil
         if close { window?.close() }
@@ -443,6 +500,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         subjectMaskWork?.cancel()
         subjectMaskWork = nil
         cancelNetworkTasks()
+        if let temporaryFolder { try? FileManager.default.removeItem(at: temporaryFolder) }
+        temporaryFolder = nil
         commitBuffer = nil
         clearActionWorkspace()
         if applyInFlight {
@@ -464,6 +523,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        remoteWebViews?.reset()
         clearActionWorkspace()
         loadedNavigation = nil
         deliveredVisibility = nil
@@ -478,6 +538,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     }
 
     private func syncPanelVisibility() {
+        remoteWebViews?.setVisible(desiredVisibility)
         guard !finished, !visibilityInFlight, (deliveredVisibility != desiredVisibility || deliveredPanelID != selectedPanelID),
               let navigation = loadedNavigation, let webView else { return }
         visibilityInFlight = true
@@ -625,6 +686,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
 
     private func clearActionWorkspace() {
         actionWorkspace = nil
+        actionHasMutation = false
+        actionPlacedAsset = false
         actionPixels = nil
         pixelUpload = nil
     }
@@ -656,6 +719,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             var asset: NativeActionWorkspace.Asset?
             var upload: Data?
             var workerCommand = command
+            let placingAsset = command == "finish" && actionPlacedAsset
             if command == "begin" {
                 guard actionWorkspace == nil, height <= NativeActionWorkspace.maxPixels / width else {
                     throw PanelError("The Photoshop action workspace needs a canvas of at most \(NativeActionWorkspace.maxPixels.formatted()) pixels.")
@@ -678,7 +742,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                 guard pixelUpload == nil else { throw PanelError("There is an incomplete Photoshop pixel write.") }
                 if command == "finish" {
                     fields["preferLayeredResult"] = .boolean(supportsEditable)
-                    if parameters["releaseLayers"] as? Bool == true {
+                    if !placingAsset, parameters["releaseLayers"] as? Bool == true {
                         fields["releaseLayers"] = .boolean(true)
                     }
                 }
@@ -686,18 +750,35 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                 guard pixelUpload == nil else { throw PanelError("There is an incomplete Photoshop pixel write.") }
                 let descriptor = try actionFields(parameters["descriptor"])
                 fields["descriptor"] = .object(descriptor)
-                if case .string("placeEvent") = descriptor["_obj"] {
-                    guard let path = parameters["assetPath"] as? String, path.utf8.count <= 4_096,
-                          (path as NSString).pathExtension.lowercased() == "psd",
-                          let data = try panel.asset(path) else {
-                        throw PanelError("This Photoshop placement needs a bundled PSD file.")
+                guard case .string(let action) = descriptor["_obj"] else {
+                    throw PanelError("The Photoshop action name is missing.")
+                }
+                if actionPlacedAsset, action != "get" {
+                    throw PanelError("Place a downloaded asset in its own Photoshop operation.")
+                }
+                if action == "placeEvent" {
+                    asset = try placementAsset(parameters)
+                    if let asset, !asset.immutable {
+                        guard supportsEditable, editableLayer == nil else {
+                            throw PanelError("Select a pixel layer in a full-resolution 8-bit RGB document to place the asset.")
+                        }
+                        guard !actionHasMutation else {
+                            throw PanelError("Place a downloaded asset in its own Photoshop operation.")
+                        }
+                        fields["assetName"] = .string((asset.path as NSString).lastPathComponent)
                     }
-                    asset = .init(path: path, data: data)
+                }
+                if action != "get" {
+                    actionHasMutation = true
+                    actionPlacedAsset = asset?.immutable == false
                 }
             case "readPixels":
                 guard pixelUpload == nil else { throw PanelError("There is an incomplete Photoshop pixel write.") }
                 fields["options"] = .object(try actionFields(parameters["options"]))
             case "beginPutPixels":
+                guard !actionPlacedAsset else {
+                    throw PanelError("Place a downloaded asset in its own Photoshop operation.")
+                }
                 let options = try actionFields(parameters["options"])
                 let limit = Int64(NativeActionWorkspace.maxPixels)
                 guard pixelUpload == nil, case .integer(let width) = options["width"], (1...limit).contains(width),
@@ -714,6 +795,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                     throw PanelError("The Photoshop pixel write is incomplete.")
                 }
                 pixelUpload = nil
+                actionHasMutation = true
                 fields["options"] = staged.options
                 workerCommand = "writePixels"
                 upload = staged.bytes
@@ -745,7 +827,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                                     throw PanelError("The Photoshop action returned no image.")
                                 }
                                 self.deliverToEditor({
-                                    try withExtendedLifetime(workspace) { try applyActionResult(answer) }
+                                    try withExtendedLifetime(workspace) { try applyActionResult(answer, placingAsset) }
                                 }, replyHandler: replyHandler)
                             case "readPixels":
                                 self.actionPixels = answer.pixels
@@ -794,6 +876,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
 
     private func handle(_ operation: String, parameters p: [String: Any]) throws -> Any {
         switch operation {
+        case "remoteWebView": return try remoteWebViews?.handle(p) ?? false
         case "actionWorkspacePixels": return try workspacePixels(p)
         case "stackedPanelLayout":
             if panel.entrypoints.count > 1, let minimumWidth = panel.entrypoints.compactMap(\.minimumWidth).max() {
@@ -847,6 +930,15 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             commitBuffer = nil
         case "webStorageUpdate":
             try updateWebStorage(p)
+        case "storagePickFolder":
+            return try pickPanelFolder()
+        case "storageResolvePickedEntry":
+            guard let address = p["url"] as? String, address.utf8.count <= 4_096 else {
+                throw PanelError("Invalid panel file URL.")
+            }
+            let (grant, path) = try panelFolderGrants().resolve(fileURL: address)
+            guard let kind = try panelDataEntryKind(["grant": grant.id, "path": path]) else { return NSNull() }
+            return pickedFolderEntry(grant, path: path, kind: kind)
         case "storagePrepareHome":
             try createPanelDataFolder(["path": "Library"], allowExisting: true)
             try createPanelDataFolder(["path": "Library/Application Support"], allowExisting: true)
@@ -855,20 +947,46 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         case "storageList":
             return try listPanelDataEntries(p)
         case "storageEntry":
-            if p["path"] as? String == "" { return "folder" }
-            let kind: String? = try withPanelDataParent(p) { directory, name in
-                var info = stat()
-                guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
-                    if errno == ENOENT { return nil }
-                    throw PanelError("Panel data could not be inspected.")
+            return try panelDataEntryKind(p) as Any? ?? NSNull()
+        case "storageBeginReadBytes":
+            return try retainBytes(readStorageFile(p, limit: Self.binaryLimit))
+        case "readByteTransfer":
+            guard let id = p["id"] as? String, let data = byteTransfers[id] else {
+                throw PanelError("The panel transfer has closed.")
+            }
+            return try chunk(data, p)
+        case "releaseByteTransfer":
+            if let id = p["id"] as? String { byteTransfers[id] = nil }
+        case "storageBeginWriteBytes":
+            guard storageUploads.count < 4, let size = p["size"] as? Int, (0...Self.binaryLimit).contains(size),
+                  let upload = try withPanelDataParent(p, { try PanelStorageUpload(directory: $0, destination: $1, size: size) }) else {
+                throw PanelError("The panel could not start writing this file.")
+            }
+            let id = UUID().uuidString
+            storageUploads[id] = upload
+            return id
+        case "storageWriteBytesChunk":
+            guard let id = p["id"] as? String, let upload = storageUploads[id] else {
+                throw PanelError("The panel file write has closed.")
+            }
+            do {
+                guard let offset = p["offset"] as? Int, let base64 = p["base64"] as? String,
+                      base64.utf8.count <= 4 * ((Self.chunkLimit + 2) / 3),
+                      let data = Data(base64Encoded: base64), data.count <= Self.chunkLimit else {
+                    throw PanelError("Invalid panel file chunk.")
                 }
-                switch info.st_mode & S_IFMT {
-                case S_IFREG: return "file"
-                case S_IFDIR: return "folder"
-                default: return nil
-                }
-            } ?? nil
-            return kind as Any? ?? NSNull()
+                try upload.append(data, at: offset)
+            } catch {
+                storageUploads[id] = nil
+                throw error
+            }
+        case "storageFinishWriteBytes":
+            guard let id = p["id"] as? String, let upload = storageUploads.removeValue(forKey: id) else {
+                throw PanelError("The panel file write has closed.")
+            }
+            try upload.finish()
+        case "storageAbortWriteBytes":
+            if let id = p["id"] as? String { storageUploads[id] = nil }
         case "storageRead":
             let value: String? = try withPanelDataParent(p) { directory, name in
                 let fd = openat(directory, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
@@ -933,6 +1051,30 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         return data
     }
 
+    private func readStorageFile(_ parameters: [String: Any], limit: Int) throws -> Data {
+        guard let data = try withPanelDataParent(parameters, { directory, name in
+            let fd = openat(directory, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw PanelError("The panel file could not be opened.") }
+            return try readPanelData(fileDescriptor: fd, limit: limit)
+        }) else { throw PanelError("The panel file could not be found.") }
+        return data
+    }
+
+    private func placementAsset(_ parameters: [String: Any]) throws -> NativeActionWorkspace.Asset {
+        if let local = parameters["assetFile"] as? [String: Any],
+           local["grant"] != nil || local["temporary"] as? Bool == true,
+           let path = local["path"] as? String,
+           ["psd", "png", "jpg", "jpeg"].contains((path as NSString).pathExtension.lowercased()) {
+            return .init(path: path, data: try readStorageFile(local, limit: Self.binaryLimit), immutable: false)
+        }
+        guard let path = parameters["assetPath"] as? String, path.utf8.count <= 4_096,
+              ["psd", "png", "jpg", "jpeg"].contains((path as NSString).pathExtension.lowercased()),
+              let data = try panel.asset(path) else {
+            throw PanelError("Use a panel file token for a PSD, PNG, or JPEG image.")
+        }
+        return .init(path: path, data: data)
+    }
+
     private func writePanelData(_ data: Data, in directory: Int32, name: String) throws {
         let temporary = ".plugincraft-\(UUID().uuidString).tmp"
         let fd = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -956,6 +1098,72 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         }) != nil else { throw PanelError("The parent panel data folder was not found.") }
     }
 
+    private func panelFolderGrants() throws -> PanelFolderGrants {
+        guard case .string(let permission) = panel.permissions["localFileSystem"],
+              ["request", "fullAccess"].contains(permission) else {
+            throw PanelError("This plug-in has not requested permission to choose folders.")
+        }
+        return PanelFolderGrants(directory: try pluginSupportDirectory().appendingPathComponent("Folder Grants", isDirectory: true),
+                                 fingerprint: panel.fingerprint)
+    }
+
+    private func checkPickedFolderScope(_ folder: URL) throws {
+        var privateDirectories = [try pluginSupportDirectory()]
+        if let profile = ProcessInfo.processInfo.environment["PHOTOCRAFT_CONFIG_DIR"], !profile.isEmpty {
+            privateDirectories.append(URL(fileURLWithPath: profile).appendingPathComponent("PluginCraft", isDirectory: true))
+        }
+        func components(_ url: URL) -> [String] {
+            url.resolvingSymlinksInPath().standardizedFileURL.pathComponents.map { $0.lowercased() }
+        }
+        let chosen = components(folder)
+        guard !privateDirectories.map(components).contains(where: { $0.starts(with: chosen) || chosen.starts(with: $0) }) else {
+            throw PanelError("Choose a folder outside PluginCraft’s settings, such as a folder in Documents.")
+        }
+    }
+
+    private func pickPanelFolder() throws -> Any {
+        let grants = try panelFolderGrants()
+        let picker = NSOpenPanel()
+        picker.title = "Choose a Folder"
+        picker.prompt = "Select Folder"
+        picker.message = "Choose a folder that \(panel.name) may use."
+        picker.directoryURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        picker.canChooseFiles = false
+        picker.canChooseDirectories = true
+        picker.canCreateDirectories = true
+        picker.allowsMultipleSelection = false
+        guard picker.runModal() == .OK, let folder = picker.url else { return NSNull() }
+        try checkPickedFolderScope(folder)
+        return pickedFolderEntry(try grants.grant(folder), path: "", kind: "folder")
+    }
+
+    private func pickedFolderEntry(_ grant: PanelFolderGrants.Grant, path: String, kind: String) -> [String: String] {
+        let url = path.isEmpty ? grant.root : grant.root.appendingPathComponent(path, isDirectory: kind == "folder")
+        return ["id": grant.id, "path": path, "kind": kind, "name": url.lastPathComponent,
+                "nativePath": url.path, "url": url.absoluteString]
+    }
+
+    private func panelDataEntryKind(_ parameters: [String: Any]) throws -> String? {
+        if parameters["path"] as? String == "" {
+            if parameters["grant"] != nil || parameters["temporary"] != nil {
+                Darwin.close(try openPanelDataRoot(parameters))
+            }
+            return "folder"
+        }
+        return try withPanelDataParent(parameters) { directory, name -> String? in
+            var info = stat()
+            guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                if errno == ENOENT { return nil }
+                throw PanelError("Panel data could not be inspected.")
+            }
+            switch info.st_mode & S_IFMT {
+            case S_IFREG: return "file"
+            case S_IFDIR: return "folder"
+            default: return nil
+            }
+        } ?? nil
+    }
+
     private func panelDataPathParts(_ path: String) -> [Substring]? {
         guard path.utf8.count <= 1_024 else { return nil }
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
@@ -972,8 +1180,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         guard let path = parameters["path"] as? String else { throw PanelError("Invalid panel data path.") }
         let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
         if path.isEmpty {
-            let root = try panelStorageRoot()
-            return try listPanelDataDirectory(Darwin.open(root.path, flags), path: path)
+            return try listPanelDataDirectory(openPanelDataRoot(parameters), path: path)
         }
         guard let entries = try withPanelDataParent(parameters, { directory, name in
             try listPanelDataDirectory(openat(directory, name, flags), path: path)
@@ -1026,9 +1233,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
               let parts = panelDataPathParts(path), let leaf = parts.last else {
             throw PanelError("Invalid panel data path.")
         }
-        let root = try panelStorageRoot()
-        var directory = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard directory >= 0 else { throw PanelError("The panel data folder could not be opened.") }
+        var directory = try openPanelDataRoot(parameters)
         defer { Darwin.close(directory) }
         // Resolve every component relative to an open directory. A symlink or a rename
         // during traversal cannot redirect the request through a different path.
@@ -1042,6 +1247,44 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             directory = next
         }
         return try perform(directory, String(leaf))
+    }
+
+    private func openPanelDataRoot(_ parameters: [String: Any]) throws -> Int32 {
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        if let value = parameters["temporary"] {
+            guard value as? Bool == true, parameters["grant"] == nil else {
+                throw PanelError("Invalid temporary panel storage scope.")
+            }
+            if temporaryFolder == nil {
+                let path = FileManager.default.temporaryDirectory.appendingPathComponent("plugincraft-panel-\(UUID().uuidString)",
+                                                                                      isDirectory: true)
+                try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false,
+                                                        attributes: [.posixPermissions: 0o700])
+                temporaryFolder = path
+            }
+            guard let temporaryFolder else { throw PanelError("Temporary panel storage is unavailable.") }
+            let fd = Darwin.open(temporaryFolder.path, flags)
+            guard fd >= 0 else { throw PanelError("The temporary panel folder could not be opened.") }
+            return fd
+        }
+        if let value = parameters["grant"] {
+            guard let id = value as? String else { throw PanelError("Invalid panel folder permission.") }
+            let grant = try panelFolderGrants().resolve(id: id)
+            try checkPickedFolderScope(grant.root)
+            let fd = Darwin.open(grant.root.path, flags)
+            var info = stat()
+            guard fd >= 0 else { throw PanelError("The selected folder could not be opened.") }
+            guard fstat(fd, &info) == 0, UInt64(UInt32(bitPattern: info.st_dev)) == grant.device,
+                  info.st_ino == grant.inode else {
+                Darwin.close(fd)
+                throw PanelError("The selected folder changed. Choose it again.")
+            }
+            return fd
+        }
+        let root = try panelStorageRoot()
+        let fd = Darwin.open(root.path, flags)
+        guard fd >= 0 else { throw PanelError("The panel data folder could not be opened.") }
+        return fd
     }
 
     private func readWebStorage() throws -> [[String]] {
@@ -1098,11 +1341,15 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     }
 
     private func panelStorageRoot() throws -> URL {
-        let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        let dir = support.appendingPathComponent("PluginCraft/Panels/\(panel.fingerprint)", isDirectory: true)
+        let dir = try pluginSupportDirectory().appendingPathComponent("Panels/\(panel.fingerprint)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard dir.resolvingSymlinksInPath().path == dir.path else { throw PanelError("Invalid panel storage directory.") }
         return dir
+    }
+
+    private func pluginSupportDirectory() throws -> URL {
+        try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            .appendingPathComponent("PluginCraft", isDirectory: true)
     }
 
     private func chunk(_ data: Data, _ parameters: [String: Any]) throws -> [String: Any] {
@@ -1144,13 +1391,35 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         do {
             guard networkTasks.count < 8 else { throw PanelError("Too many pending panel network requests.") }
             let request = try networkRequest(parameters)
+            let route = request.url.map {
+                PanelNetworkPolicy.isAssetDownload($0, method: request.httpMethod ?? "", packageID: panel.id)
+            } ?? false
+            let asset = request.url.map {
+                PanelNetworkPolicy.usesAssetTransfer($0, method: request.httpMethod ?? "", packageID: panel.id)
+            } ?? false
+            let redirectPermissions = route && parameters["redirect"] as? String == "follow" ? panel.permissions : nil
+            if asset {
+                guard largeNetworkRequests < 2 else { throw PanelError("Too many pending asset downloads.") }
+                largeNetworkRequests += 1
+            }
             let id = UUID()
             networkTasks[id] = Task { @MainActor [weak self] in
-                defer { self?.networkTasks.removeValue(forKey: id) }
+                defer {
+                    self?.networkTasks.removeValue(forKey: id)
+                    if asset { self?.largeNetworkRequests -= 1 }
+                }
                 do {
-                    let response = try await Self.fetch(request)
+                    let response = try await Self.fetch(request, limit: asset ? Self.binaryLimit : Self.textLimit,
+                                                        assetRedirectPermissions: redirectPermissions)
                     try Task.checkCancellation()
-                    replyHandler(["status": response.status, "headers": response.headers, "base64": response.base64], nil)
+                    guard let self else { throw PanelError("The panel has closed.") }
+                    var reply: [String: Any] = ["status": response.status, "headers": response.headers]
+                    if asset, !response.data.isEmpty {
+                        reply["transfer"] = try self.retainBytes(response.data)
+                    } else {
+                        reply["base64"] = response.data.base64EncodedString()
+                    }
+                    replyHandler(reply, nil)
                 } catch { replyHandler(nil, error.localizedDescription) }
             }
         } catch { replyHandler(nil, error.localizedDescription) }
@@ -1159,33 +1428,59 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private func cancelNetworkTasks() {
         for task in networkTasks.values { task.cancel() }
         networkTasks.removeAll()
+        byteTransfers.removeAll()
+        storageUploads.removeAll()
+    }
+
+    private func retainBytes(_ data: Data) throws -> [String: Any] {
+        let retained = byteTransfers.values.reduce(0) { $0 + $1.count }
+        guard byteTransfers.count < 8, data.count <= Self.binaryLimit,
+              data.count <= 2 * Self.binaryLimit - retained else {
+            throw PanelError("Finish the current panel transfers before starting another.")
+        }
+        let id = UUID().uuidString
+        byteTransfers[id] = data
+        return ["id": id, "size": data.count]
     }
 
     private struct NetworkReply: Sendable {
         let status: Int
         let headers: [String: String]
-        let base64: String
+        let data: Data
     }
 
-    nonisolated private static func fetch(_ request: URLRequest) async throws -> NetworkReply {
+    nonisolated private static func fetch(_ request: URLRequest, limit: Int,
+                                          assetRedirectPermissions: [String: JSONValue]?) async throws -> NetworkReply {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
         configuration.urlCache = nil
         let session = URLSession(configuration: configuration, delegate: RejectRedirects(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        let (bytes, received) = try await session.bytes(for: request)
+        var (bytes, received) = try await session.bytes(for: request)
+        if let response = received as? HTTPURLResponse, response.statusCode == 302,
+           let permissions = assetRedirectPermissions, let origin = request.url,
+           let location = response.value(forHTTPHeaderField: "Location"),
+           let destination = PanelNetworkPolicy.assetRedirectURL(location, from: origin, permissions: permissions) {
+            try Task.checkCancellation()
+            // Start a new request so no credentials or caller headers cross to the CDN.
+            let asset = URLRequest(url: destination, cachePolicy: .reloadIgnoringLocalCacheData,
+                                   timeoutInterval: request.timeoutInterval)
+            (bytes, received) = try await session.bytes(for: asset)
+        }
         guard let response = received as? HTTPURLResponse, (200...599).contains(response.statusCode),
-              !(300...399).contains(response.statusCode), response.expectedContentLength <= Self.textLimit else {
+              !(300...399).contains(response.statusCode), response.expectedContentLength <= Int64(limit) else {
             throw PanelError("The panel’s network service returned an unsupported response.")
         }
         var data = Data()
+        if response.expectedContentLength > 0 { data.reserveCapacity(Int(response.expectedContentLength)) }
         for try await byte in bytes {
-            guard data.count < Self.textLimit else { throw PanelError("The network response is too large.") }
+            guard data.count < limit else { throw PanelError("The network response is too large.") }
             data.append(byte)
         }
         let headers = response.value(forHTTPHeaderField: "Content-Type").map { ["content-type": $0] } ?? [:]
-        return NetworkReply(status: response.statusCode, headers: headers, base64: data.base64EncodedString())
+        return NetworkReply(status: response.statusCode, headers: headers, data: data)
     }
 }
 

@@ -61,10 +61,10 @@
             super(`
                 <style>
                     ${sharedStyle}
-                    label { display: inline-flex; align-items: center; gap: .5em; }
+                    label { display: inline-flex; max-width: 100%; align-items: center; gap: .5em; overflow-wrap: anywhere; }
                     input { flex: none; accent-color: #b3b3b3; }
                 </style>
-                <label><input type="checkbox"><slot></slot></label>
+                <label><input type="checkbox" part="input"><slot></slot></label>
             `);
         }
 
@@ -140,7 +140,7 @@
                         <span part="label"><slot name="label"><slot><span id="fallback-label"></span></slot></slot></span>
                         <span part="value" aria-hidden="true"></span>
                     </span>
-                    <input type="range">
+                    <input type="range" part="input">
                 </label>
             `);
             this.#label = this.shadowRoot.getElementById('fallback-label');

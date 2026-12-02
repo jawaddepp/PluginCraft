@@ -81,7 +81,7 @@ entrypoints.setup({ panels: { test: { async show() {
 '''
 
 storage_url_script = '''
-const {entrypoints,storage:{localFileSystem:fs,types}} = require('uxp');
+const {entrypoints,storage:{localFileSystem:fs,types,formats}} = require('uxp');
 const {app,core,imaging} = require('photoshop');
 async function mustReject(operation) {
     try { await operation(); } catch { return; }
@@ -153,6 +153,39 @@ entrypoints.setup({ panels:{ test:{async show() {
     }
     const virtualRoot = await fs.getEntryWithUrl('file://' + home);
     await mustReject(() => virtualRoot.createFolder('External/Escaped'));
+    const temporary = await fs.getTemporaryFolder();
+    const raster = await temporary.createFile('sample.png');
+    const bytes = Uint8Array.from({length: 262151}, (_, i) => (i * 31) & 255);
+    if (await raster.write(bytes, {format: formats.binary}) !== bytes.length) {
+        throw new Error('A chunked file write returned the wrong length.');
+    }
+    const duplicate = await fs.getEntryWithUrl(raster.url);
+    const loaded = new Uint8Array(await duplicate.read({format: formats.binary}));
+    if (loaded.length !== bytes.length || !loaded.every((value, index) => value === bytes[index])) {
+        throw new Error('The temporary file did not preserve exact binary bytes.');
+    }
+    const job = globalThis.pluginCraftJob;
+    const upload = await job.request('storageBeginWriteBytes', {path:'sample.png', temporary:true, size:5});
+    await job.request('storageWriteBytesChunk', {id:upload, offset:0, base64:'AAE='});
+    await mustReject(() => job.request('storageFinishWriteBytes', {id:upload}));
+    const original = new Uint8Array(await raster.read({format: formats.binary}));
+    if (original.length !== bytes.length || !original.every((value, index) => value === bytes[index])) {
+        throw new Error('An incomplete upload replaced the file.');
+    }
+    const thumbnail = await fs.getEntryWithUrl('plugin:/defaults/thumbnail.png');
+    const previewFile = await temporary.createFile('thumbnail.png');
+    await previewFile.write(await thumbnail.read({format: formats.binary}), {format: formats.binary});
+    const preview = new Image();
+    const previewURL = URL.createObjectURL(new Blob([await previewFile.read({format: formats.binary})]));
+    try {
+        preview.src = previewURL;
+        await preview.decode();
+        if (preview.naturalWidth !== 1 || preview.naturalHeight !== 1) {
+            throw new Error('The panel could not render a binary thumbnail.');
+        }
+    } finally {
+        URL.revokeObjectURL(previewURL);
+    }
     await core.executeAsModal(async () => {
         const layerID = app.activeDocument.activeLayers[0].id;
         const imageData = await imaging.createImageDataFromBuffer(new Uint8Array([213,100,89,128]),
@@ -591,6 +624,7 @@ guard pixels.rgba == expected else {
         'index.html': b'<!doctype html><script src="panel.js"></script>',
         'panel.js': storage_url_script.encode(),
         'defaults/base palette.txt': b'bundled palette',
+        'defaults/thumbnail.png': source.read_bytes(),
     }
     with zipfile.ZipFile(storage_archive, 'w', zipfile.ZIP_DEFLATED) as package:
         for name, contents in storage_assets.items():
@@ -621,6 +655,7 @@ guard pixels.rgba == expected else {
         shutil.rmtree(data_root)
     print('The CCX storage bridge listed scoped data entries, resolved entry URLs, and rejected directory traversal.')
     print('The UXP os module provisioned a virtual home and persisted a file inside the scoped data folder.')
+    print('Temporary binary storage preserved every byte across chunks and rolled back an incomplete overwrite.')
 
     lifecycle = root / 'Lifecycle.ccx'
     with zipfile.ZipFile(lifecycle, 'w', zipfile.ZIP_DEFLATED) as package:

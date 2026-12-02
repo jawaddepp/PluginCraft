@@ -3,6 +3,7 @@
     const bridge = window.webkit.messageHandlers.pluginCraft;
     const nativeFetch = window.fetch.bind(window);
     const chunkSize = 256 * 1024;
+    const binaryLimit = 64 * 1024 * 1024;
     const request = (operation, params = {}) => bridge.postMessage({ operation, params });
     const decode = base64 => {
         if (typeof Uint8Array.fromBase64 === 'function') return Uint8Array.fromBase64(base64);
@@ -20,13 +21,15 @@
         return btoa(string);
     };
 
-    async function readChunks(operation, params, expectedSize) {
+    async function readChunks(operation, params, expectedSize, signal) {
+        signal?.throwIfAborted();
         const first = await request(operation, { ...params, offset: 0, length: chunkSize });
         if (expectedSize !== undefined && first.size !== expectedSize) throw new Error('Invalid native pixel buffer length.');
         const result = new Uint8Array(first.size);
         let bytes = decode(first.base64);
         let offset = 0;
         while (true) {
+            signal?.throwIfAborted();
             if (!bytes.length && offset < result.length) throw new Error('Incomplete host data.');
             result.set(bytes, offset);
             offset += bytes.length;
@@ -34,6 +37,49 @@
             const next = await request(operation, { ...params, offset, length: chunkSize });
             bytes = decode(next.base64);
         }
+    }
+
+    async function readTransfer({id, size}, signal) {
+        if (typeof id !== 'string' || !Number.isSafeInteger(size) || size < 0 || size > binaryLimit) {
+            throw new Error('Invalid panel byte transfer.');
+        }
+        try {
+            return size ? await readChunks('readByteTransfer', {id}, size, signal) : new Uint8Array();
+        } finally {
+            await request('releaseByteTransfer', {id}).catch(() => {});
+        }
+    }
+
+    function networkQueue(limit) {
+        const waiting = [];
+        let running = 0;
+        function startNext() {
+            while (running < limit && waiting.length) waiting.shift()();
+        }
+        return (work, signal) => new Promise((resolve, reject) => {
+            signal.throwIfAborted();
+            if (waiting.length >= 256) {
+                reject(new Error('Too many queued panel network requests.'));
+                return;
+            }
+            function abort() {
+                const index = waiting.indexOf(start);
+                if (index >= 0) waiting.splice(index, 1);
+                reject(signal.reason);
+            }
+            function start() {
+                running++;
+                // Keep the slot until the host request and any byte transfer finish.
+                work().then(resolve, reject).finally(() => {
+                    signal.removeEventListener('abort', abort);
+                    running--;
+                    startNext();
+                });
+            }
+            signal.addEventListener('abort', abort, {once: true});
+            waiting.push(start);
+            startNext();
+        });
     }
 
     function installLocalStorage(initial) {
@@ -125,6 +171,22 @@
         pixels: () => readChunks('pixels', {}),
         subjectMask: () => readChunks('subjectMask', {}),
         asset: path => readChunks('assetRead', { path }),
+        async readStorageBytes(params) {
+            return readTransfer(await request('storageBeginReadBytes', params));
+        },
+        async writeStorageBytes(bytes, params) {
+            if (bytes.byteLength > binaryLimit) throw new Error('This panel file is larger than 64 MiB.');
+            const id = await request('storageBeginWriteBytes', {...params, size: bytes.byteLength});
+            try {
+                for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+                    await request('storageWriteBytesChunk', {id, offset, base64: encode(bytes.subarray(offset, offset + chunkSize))});
+                }
+                await request('storageFinishWriteBytes', {id});
+            } catch (error) {
+                await request('storageAbortWriteBytes', {id}).catch(() => {});
+                throw error;
+            }
+        },
         readWorkspacePixels: size => readChunks('actionWorkspacePixels', { kind: 'read' }, size),
         async writeWorkspacePixels(bytes, options) {
             await request('actionWorkspace', { command: 'beginPutPixels', options });
@@ -154,6 +216,8 @@
     });
     Object.defineProperty(globalThis, 'pluginCraftJob', { value: job });
 
+    const requests = networkQueue(4);
+    const downloads = networkQueue(2);
     window.fetch = async (resource, init) => {
         const url = new URL(resource instanceof Request ? resource.url : String(resource), location.href);
         if (url.protocol === location.protocol && url.host === location.host) {
@@ -162,11 +226,21 @@
         }
         if (url.protocol !== 'https:') return nativeFetch(resource, init);
         const outgoing = new Request(resource instanceof Request ? resource : url.href, init);
-        const body = outgoing.body ? await outgoing.text() : null;
-        const result = await request('network', {
-            url: outgoing.url, method: outgoing.method,
-            headers: Object.fromEntries(outgoing.headers), body,
-        });
-        return new Response(result.base64 ? decode(result.base64) : null, { status: result.status, headers: result.headers });
+        const endpoint = new URL(outgoing.url);
+        const download = outgoing.method === 'GET' && config.assetDownloadURL === endpoint.origin + endpoint.pathname &&
+            !endpoint.searchParams.getAll('thumbnail').includes('true');
+        const queue = download ? downloads : requests;
+        return queue(async () => {
+            const body = outgoing.body ? await outgoing.text() : null;
+            outgoing.signal.throwIfAborted();
+            const result = await request('network', {
+                url: outgoing.url, method: outgoing.method,
+                headers: Object.fromEntries(outgoing.headers), body, redirect: outgoing.redirect,
+            });
+            const data = result.transfer ? await readTransfer(result.transfer, outgoing.signal) :
+                result.base64 ? decode(result.base64) : null;
+            outgoing.signal.throwIfAborted();
+            return new Response(data, { status: result.status, headers: result.headers });
+        }, outgoing.signal);
     };
 })();

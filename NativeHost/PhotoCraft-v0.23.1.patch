@@ -748,47 +748,218 @@ index 0000000..9a6ab7b
 +}
 diff --git a/apps/photocraft/src/actionjson/assets.rs b/apps/photocraft/src/actionjson/assets.rs
 new file mode 100644
-index 0000000..26f4e08
+index 0000000..b157fcd
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/assets.rs
-@@ -0,0 +1,38 @@
-+use super::{Error, mapper};
+@@ -0,0 +1,209 @@
++use super::{Error, MAX_SOURCE_PIXELS, mapper, source_size};
++use photocraft_codecs::{DecodeOptions, Format, Limits};
 +use photocraft_engine::{Session, file_cmds};
++use rustix::fs::{Mode, OFlags, open};
 +use serde_json::{Value, json};
-+use std::path::Path;
++use std::{fs::File, io::Read, path::Path};
++
++const MAX_ASSET_BYTES: u64 = 64 << 20;
 +
 +pub(super) fn place(dir: &Path, request: &Value, session: &mut Session) -> Result<Value, Error> {
 +    let desc = &request["descriptor"];
 +    let leaf = request["file"].as_str().ok_or("missing staged asset")?;
-+    let uuid = leaf.strip_prefix("asset-").and_then(|s| s.strip_suffix(".psd")).ok_or("invalid asset leaf")?;
++    let (uuid, ext) = leaf.strip_prefix("asset-").and_then(|s| s.rsplit_once('.')).ok_or("invalid asset leaf")?;
++    if !matches!(ext, "psd" | "png" | "jpg" | "jpeg") {
++        return Err("unsupported staged asset format".into());
++    }
 +    if uuid.len() != 36 || !uuid.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }) {
 +        return Err("invalid asset identifier".into());
 +    }
++    let name = match request.get("assetName") {
++        Some(value) => value.as_str().filter(|name| valid_asset_name(name, ext)).ok_or("invalid staged asset display name")?,
++        None => leaf,
++    };
++    let linked = match desc.get("linked") {
++        None | Some(Value::Bool(false)) => false,
++        Some(Value::Bool(true)) if ext == "psd" => true,
++        _ => return Err("unsupported placement options".into()),
++    };
 +    if !mapper::action_fields(desc, &["null", "linked", "freeTransformCenterState", "offset"])
 +        || desc["null"]["_kind"] != "local"
 +        || !desc["null"]["_path"].is_string()
-+        || !desc["linked"].is_boolean()
 +        || desc["freeTransformCenterState"] != json!({"_enum":"quadCenterState","_value":"QCSAverage"})
 +        || desc["offset"] != json!({"_obj":"offset","horizontal":{"_unit":"pixelsUnit","_value":0},"vertical":{"_unit":"pixelsUnit","_value":0}})
 +    {
 +        return Err("unsupported placement options".into());
 +    }
 +    let path = dir.join(leaf);
-+    let meta = path.symlink_metadata()?;
-+    if !meta.is_file() || meta.len() > 64 << 20 {
-+        return Err("invalid staged PSD".into());
++    let data = read_asset(&path)?;
++    check_asset(ext, &data)?;
++    if ext == "psd" {
++        super::ASSET_PATHS.lock().map_err(|_| "asset registry unavailable")?.push(path.clone());
 +    }
-+    let data = std::fs::read(&path)?;
-+    if data.len() < 26 || &data[..6] != b"8BPS\0\x01" {
-+        return Err("expected PSD".into());
++    let linked = linked.then(|| path.to_string_lossy().into_owned());
++    Ok(file_cmds::place_bytes(session, name, data, linked, &json!({"smartObject":true}))?)
++}
++
++fn valid_asset_name(name: &str, staged_ext: &str) -> bool {
++    !name.trim().is_empty()
++        && name.len() <= 255
++        && !name.contains(['/', '\\'])
++        && !name.chars().any(char::is_control)
++        && Path::new(name).extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
++            ext.eq_ignore_ascii_case(staged_ext)
++                || (matches!(staged_ext, "jpg" | "jpeg") && (ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg")))
++        })
++}
++
++fn read_asset(path: &Path) -> Result<Vec<u8>, Error> {
++    // The host stages regular files. Open without following symlinks or blocking on a FIFO.
++    let file = File::from(open(path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())?);
++    let meta = file.metadata()?;
++    if !meta.is_file() || meta.len() > MAX_ASSET_BYTES {
++        return Err("invalid staged asset".into());
 +    }
-+    let dim = |i| u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
-+    if u64::from(dim(14)) * u64::from(dim(18)) > 16_777_216 {
-+        return Err("asset too large".into());
++    let mut bytes = Vec::new();
++    bytes.try_reserve_exact(meta.len() as usize + 1)?;
++    file.take(meta.len() + 1).read_to_end(&mut bytes)?;
++    if bytes.len() as u64 != meta.len() {
++        return Err("the staged asset changed while reading".into());
 +    }
-+    super::ASSET_PATHS.lock().map_err(|_| "asset registry unavailable")?.push(path.clone());
-+    let linked = (desc["linked"] == true).then(|| path.to_string_lossy().into_owned());
-+    Ok(file_cmds::place_bytes(session, leaf, data, linked, &json!({"smartObject":true}))?)
++    Ok(bytes)
++}
++
++fn check_asset(ext: &str, data: &[u8]) -> Result<(), Error> {
++    if matches!(ext, "jpg" | "jpeg") {
++        if photocraft_codecs::detect(data) != Some(Format::Jpeg) {
++            return Err("expected JPEG".into());
++        }
++        // JPEG has no public header-only probe. Validate with the same decoder and a
++        // stricter pixel budget before the engine places the original encoded bytes.
++        let options = DecodeOptions {
++            limits: Limits { max_pixels: MAX_SOURCE_PIXELS, max_alloc: MAX_SOURCE_PIXELS * 8, ..Limits::default() },
++            ..DecodeOptions::default()
++        };
++        photocraft_codecs::decode_as_with(Format::Jpeg, data, &options)?;
++        return Ok(());
++    }
++
++    if ext == "png" && data.get(8..16) != Some(b"\0\0\0\x0dIHDR") {
++        return Err("expected PNG header".into());
++    }
++    let size = source_size(ext, data)?;
++    if size.width == 0 || size.height == 0 || u64::from(size.width) * u64::from(size.height) > MAX_SOURCE_PIXELS {
++        return Err("invalid staged asset dimensions".into());
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use photocraft_codecs::{ChannelLayout, EncodeOptions, Image};
++    use photocraft_engine::doc::{LayerContent, LayerId, SmartSource};
++
++    fn workspace() -> Session {
++        let mut session = Session::new();
++        session.execute("file.new", json!({"width":16,"height":16,"background":"transparent"})).unwrap();
++        session
++    }
++
++    fn staged_name(ext: &str) -> String {
++        format!("asset-28c86862-6477-4314-9e05-924435a915ce.{ext}")
++    }
++
++    fn request(leaf: &str) -> Value {
++        json!({"file":leaf, "descriptor":{
++            "_obj":"placeEvent", "null":{"_path":"","_kind":"local"},
++            "freeTransformCenterState":{"_enum":"quadCenterState","_value":"QCSAverage"},
++            "offset":{"_obj":"offset","horizontal":{"_unit":"pixelsUnit","_value":0},"vertical":{"_unit":"pixelsUnit","_value":0}},
++            "_options":{"dialogOptions":"dontDisplay"}
++        }})
++    }
++
++    fn bitmap(format: Format) -> Vec<u8> {
++        let image = Image::from_u8(2, 2, ChannelLayout::Rgb, [206, 37, 89].repeat(4)).unwrap();
++        photocraft_codecs::encode(&image, format, &EncodeOptions::default()).unwrap()
++    }
++
++    #[test]
++    fn embeds_staged_png_and_jpeg_when_linked_is_omitted() {
++        let dir = tempfile::tempdir().unwrap();
++        for (ext, format) in [("png", Format::Png), ("jpeg", Format::Jpeg), ("jpg", Format::Jpeg)] {
++            let leaf = staged_name(ext);
++            let name = if ext == "png" { "Sample artwork.PNG" } else { "Sample artwork.JPEG" };
++            let source = bitmap(format);
++            std::fs::write(dir.path().join(&leaf), &source).unwrap();
++            let mut session = workspace();
++            let mut request = request(&leaf);
++            request["assetName"] = json!(name);
++            let result = place(dir.path(), &request, &mut session).unwrap();
++            let id = LayerId(result["layer"].as_u64().unwrap());
++            let layer = session.active().unwrap().doc.layer(id).unwrap();
++            let LayerContent::Smart(smart) = &layer.content else { panic!("expected Smart Object") };
++            let SmartSource::Embedded { bytes, file_name } = &smart.source else { panic!("expected embedded source") };
++            assert_eq!(bytes.as_ref(), &source);
++            assert_eq!(layer.name, "Sample artwork");
++            assert_eq!(file_name, name);
++        }
++    }
++
++    #[test]
++    fn places_linked_psd_as_before() {
++        let dir = tempfile::tempdir().unwrap();
++        let leaf = staged_name("psd");
++        let path = dir.path().join(&leaf);
++        let mut session = workspace();
++        let psd = photocraft_io::export(&session.active().unwrap().doc, "psd", &Default::default()).unwrap();
++        std::fs::write(&path, psd.bytes).unwrap();
++        let mut request = request(&leaf);
++        request["descriptor"]["linked"] = json!(true);
++        let result = place(dir.path(), &request, &mut session).unwrap();
++        let id = LayerId(result["layer"].as_u64().unwrap());
++        let layer = session.active().unwrap().doc.layer(id).unwrap();
++        let LayerContent::Smart(smart) = &layer.content else { panic!("expected Smart Object") };
++        assert!(matches!(&smart.source, SmartSource::Linked { path: source } if Path::new(source) == path));
++    }
++
++    #[test]
++    fn rejects_mismatched_formats_large_dimensions_and_symlinks() {
++        let dir = tempfile::tempdir().unwrap();
++        let leaf = staged_name("png");
++        let path = dir.path().join(&leaf);
++        let mut session = workspace();
++        let jpeg = bitmap(Format::Jpeg);
++        std::fs::write(&path, &jpeg).unwrap();
++        assert!(place(dir.path(), &request(&leaf), &mut session).is_err());
++
++        let mut png = bitmap(Format::Png);
++        png[16..20].copy_from_slice(&16_777_216u32.to_be_bytes());
++        assert!(check_asset("png", &png).unwrap_err().to_string().contains("dimensions"));
++
++        let mut oversized = jpeg;
++        let sof = oversized.windows(2).position(|marker| marker == [0xff, 0xc0]).unwrap();
++        oversized[sof + 5..sof + 9].copy_from_slice(&[0x20, 0, 0x20, 0]);
++        assert!(check_asset("jpg", &oversized).unwrap_err().to_string().contains("exceed max"));
++
++        let original = dir.path().join("original.png");
++        std::fs::write(&original, bitmap(Format::Png)).unwrap();
++        std::fs::remove_file(&path).unwrap();
++        std::os::unix::fs::symlink(original, path).unwrap();
++        assert!(place(dir.path(), &request(&leaf), &mut session).is_err());
++        assert!(place(dir.path(), &request("asset-../original.png"), &mut session).is_err());
++        assert_eq!(session.active().unwrap().doc.layers.len(), workspace().active().unwrap().doc.layers.len());
++    }
++
++    #[test]
++    fn rejects_unsafe_or_mismatched_display_names() {
++        let dir = tempfile::tempdir().unwrap();
++        let leaf = staged_name("png");
++        std::fs::write(dir.path().join(&leaf), bitmap(Format::Png)).unwrap();
++        let mut session = workspace();
++        let mut request = request(&leaf);
++        let long = format!("{}.png", "x".repeat(252));
++        for name in ["", " ", "../Artwork.png", "a\\Artwork.png", "a\n.png", "Artwork.jpg", &long] {
++            request["assetName"] = json!(name);
++            assert!(place(dir.path(), &request, &mut session).is_err(), "{name:?}");
++        }
++    }
 +}
 diff --git a/apps/photocraft/src/actionjson/effects.rs b/apps/photocraft/src/actionjson/effects.rs
 new file mode 100644
@@ -2428,11 +2599,11 @@ index 59bd768..7b703a1 100644
 +}
 +
 diff --git a/crates/engine/src/cmd/layer_copy_cmds.rs b/crates/engine/src/cmd/layer_copy_cmds.rs
-index f8a4f06..3307341 100644
+index f8a4f06..d4a373b 100644
 --- a/crates/engine/src/cmd/layer_copy_cmds.rs
 +++ b/crates/engine/src/cmd/layer_copy_cmds.rs
-@@ -213,0 +214,55 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
-+    copy_layers_to_document(s, p, &[], None)
+@@ -213,0 +214,56 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
++    copy_layers_to_document(s, p, None, None)
 +}
 +
 +#[derive(Clone, Copy)]
@@ -2449,7 +2620,7 @@ index f8a4f06..3307341 100644
 +        }
 +        self.precheck(CMD, params)?;
 +        let before = self.active_layer_stamp();
-+        let result = copy_layers_to_document(self, params, &[], Some(PluginCraftReplacement::SmartObject(target)));
++        let result = copy_layers_to_document(self, params, None, Some(PluginCraftReplacement::SmartObject(target)));
 +        self.note_layer_change(before);
 +        result
 +    }
@@ -2461,16 +2632,16 @@ index f8a4f06..3307341 100644
 +        }
 +        self.precheck(CMD, params)?;
 +        let before = self.active_layer_stamp();
-+        let result = copy_layers_to_document(self, params, &[], Some(PluginCraftReplacement::ReleasedLayers(target)));
++        let result = copy_layers_to_document(self, params, None, Some(PluginCraftReplacement::ReleasedLayers(target)));
 +        self.note_layer_change(before);
 +        result
 +    }
 +
-+    /// Insert an already-processed PluginCraft result and hide the replaced pixel layers in one
-+    /// destination history step. The control caller must verify its document guard first.
++    /// Insert an already-processed PluginCraft result in one destination history step.
++    /// An empty hide list preserves all existing layers. The caller must verify its document guard.
 +    pub fn copy_plugincraft_result(&mut self, params: &Value, hide: &[LayerId]) -> Result<Value> {
-+        if !matches!(hide.len(), 1 | 2) || (hide.len() == 2 && hide.first() == hide.last()) {
-+            return Err(bad("expected one or two distinct destination layers to hide"));
++        if hide.len() > 2 || (hide.len() == 2 && hide.first() == hide.last()) {
++            return Err(bad("expected at most two distinct destination layers to hide"));
 +        }
 +        if let Some(authorize) = self.authorize {
 +            authorize(CMD, params)?;
@@ -2480,14 +2651,15 @@ index f8a4f06..3307341 100644
 +        }
 +        self.precheck(CMD, params)?;
 +        let before = self.active_layer_stamp();
-+        let result = copy_layers_to_document(self, params, hide, None);
++        let result = copy_layers_to_document(self, params, Some(hide), None);
 +        self.note_layer_change(before);
 +        result
 +    }
 +}
 +
-+fn copy_layers_to_document(s: &mut Session, p: &Value, hide: &[LayerId], replace: Option<PluginCraftReplacement>) -> Result<Value> {
-@@ -252,0 +308,23 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
++fn copy_layers_to_document(s: &mut Session, p: &Value, guarded_hide: Option<&[LayerId]>, replace: Option<PluginCraftReplacement>) -> Result<Value> {
++    let hide = guarded_hide.unwrap_or_default();
+@@ -252,0 +309,23 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
 +    if let Some(PluginCraftReplacement::SmartObject(target)) = replace {
 +        let [id] = ids.as_slice() else { return Err(bad("expected one editable result")) };
 +        let smart = |doc: &Document, id| doc.layer(id).is_some_and(|l| matches!(l.content, LayerContent::Smart(_)));
@@ -2503,7 +2675,7 @@ index f8a4f06..3307341 100644
 +    {
 +        return Err(bad("releasing a PluginCraft result requires top-level layers and a top-level destination Smart Object"));
 +    }
-+    if !hide.is_empty()
++    if guarded_hide.is_some()
 +        && (selection_only
 +            || ids.len() != 1
 +            || !ids.first().and_then(|id| sdoc.layer(*id)).is_some_and(|layer| matches!(layer.content, LayerContent::Raster(_) | LayerContent::Smart(_)))
@@ -2511,13 +2683,13 @@ index f8a4f06..3307341 100644
 +    {
 +        return Err(bad("PluginCraft needs one raster or Smart Object result and top-level destination pixel layers"));
 +    }
-@@ -286,0 +365 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -286,0 +366 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
 +    crate::smart_cmds::embed_psd_smart_sources(&sdoc.metadata, &mut copies.layers);
-@@ -313,0 +393,3 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
-+    if (replace.is_some() || !hide.is_empty()) && sdoc.patterns.iter().any(|p| ddoc.patterns.iter().any(|d| d.id == p.id && d != p)) {
+@@ -313,0 +394,3 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
++    if (replace.is_some() || guarded_hide.is_some()) && sdoc.patterns.iter().any(|p| ddoc.patterns.iter().any(|d| d.id == p.id && d != p)) {
 +        return Err(bad("PluginCraft result conflicts with a destination pattern"));
 +    }
-@@ -317 +399,6 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -317 +400,6 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
 -    let label = if ids.len() == 1 { "Duplicate Layer" } else { "Duplicate Layers" };
 +    let label = match replace {
 +        Some(PluginCraftReplacement::SmartObject(_)) => "Update Smart Object",
@@ -2525,14 +2697,14 @@ index f8a4f06..3307341 100644
 +        None if ids.len() == 1 => "Duplicate Layer",
 +        None => "Duplicate Layers",
 +    };
-@@ -318,0 +406,6 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -318,0 +407,6 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
 +        // The result and visibility changes commit together. If adapting or inserting the result
 +        // fails, the original content and visibility survive.
 +        for id in hide {
 +            let layer = doc.layer_mut(*id).ok_or(EngineError::NoLayer(*id))?;
 +            layer.visible = false;
 +        }
-@@ -321 +414,26 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -321 +415,26 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
 -        let mut above = *active;
 +        if let Some(PluginCraftReplacement::SmartObject(target)) = replace {
 +            let incoming = copies.layers.pop().ok_or_else(|| bad("missing editable result"))?;
@@ -2560,7 +2732,7 @@ index f8a4f06..3307341 100644
 +        // A destination selection can change without editing the document. Keep the result at
 +        // the replaced layer's stack location even if a different layer is now selected there.
 +        let mut above = hide.last().copied().or(*active);
-@@ -391,0 +510 @@ pub(crate) fn duplicate_to_new_document(s: &mut Session, p: &Value) -> Result<Va
+@@ -391,0 +511 @@ pub(crate) fn duplicate_to_new_document(s: &mut Session, p: &Value) -> Result<Va
 +    crate::smart_cmds::embed_psd_smart_sources(&sdoc.metadata, &mut nd.layers);
 diff --git a/crates/engine/src/cmd/layer_copy_cmds/tests.rs b/crates/engine/src/cmd/layer_copy_cmds/tests.rs
 index ba97625..26956e5 100644

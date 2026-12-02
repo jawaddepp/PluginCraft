@@ -6,6 +6,12 @@
             :root {
                 color-scheme: light dark;
                 --uxp-border-color: ButtonBorder;
+                --uxp-host-background-color: Canvas;
+                --uxp-host-text-color: CanvasText;
+                --uxp-host-border-color: ButtonBorder;
+                --uxp-host-font-size: 13px;
+                --uxp-host-font-size-smaller: 11px;
+                --uxp-host-font-size-larger: 15px;
             }
             :where(body) {
                 margin: 0;
@@ -23,6 +29,10 @@
             :where(*, *::before, *::after) { box-sizing: border-box; }
             :where(uxp-panel) { display: block; }
             :where(button, input, select, textarea) { font: inherit; }
+            :where(button, input, select, textarea):where(:focus-visible) {
+                outline: 2px solid Highlight;
+                outline-offset: 1px;
+            }
 
             @supports (scrollbar-color: auto) {
                 :where(*) {
@@ -77,6 +87,73 @@
             isolation: isolate;
         }
     `;
+
+    // This release authors sub-3px tabs for a different renderer. Lay the
+    // toolbar out in normal flow so the actions also fit at its docked width.
+    const everythingPackControls = `
+        .header > .nav-tabs {
+            position: static;
+            transform: none;
+            flex-wrap: wrap;
+        }
+        .nav-tabs > .nav-tab {
+            font-size: 11px;
+            min-height: 26px;
+            padding: 2px 8px;
+        }
+        .header > .header-right { margin-right: 0; }
+        .header-right .control-btn { width: 32px; height: 32px; }
+        .header-right .control-btn > div { scale: .62; }
+        @media (max-width: 450px) {
+            .header:has(> .nav-tabs) { flex-wrap: wrap; row-gap: 6px; }
+            .header > .nav-tabs { flex-basis: 100%; order: 1; }
+        }
+        /* Inline bottom/auto-height on text actions coexists with a top inset
+           from the square icon button class. Release just the opposite edge. */
+        .thumb-container > button.download-btn[style*="bottom"] {
+            top: auto;
+            max-inline-size: calc(100% - 8px);
+        }
+        .thumb-container > .item-name-overlay:has(~ button.download-btn[style*="bottom"]) {
+            margin-bottom: 30px;
+        }
+        .thumb-container > img[data-plugincraft-preview-failed] { visibility: hidden; }
+        .thumb-container > .plugincraft-preview-label {
+            position: absolute;
+            inset: 0 0 32px;
+            display: grid;
+            place-items: center;
+            padding: 8px;
+            color: #d2d2d2;
+            font: 11px/1.4 system-ui, sans-serif;
+            text-align: center;
+            pointer-events: none;
+        }
+    `;
+
+    function installPackPreviewFallback() {
+        const labels = new WeakMap();
+        function update(event) {
+            const image = event.target;
+            if (!(image instanceof HTMLImageElement) || !image.matches('.thumb-container > img.thumb')) return;
+            const existing = labels.get(image);
+            if (event.type === 'load') {
+                existing?.remove();
+                labels.delete(image);
+                image.removeAttribute('data-plugincraft-preview-failed');
+                return;
+            }
+            if (existing) return;
+            image.setAttribute('data-plugincraft-preview-failed', '');
+            const label = document.createElement('span');
+            label.className = 'plugincraft-preview-label';
+            label.textContent = 'Preview unavailable';
+            image.after(label);
+            labels.set(image, label);
+        }
+        document.addEventListener('error', update, true);
+        document.addEventListener('load', update, true);
+    }
 
     let actionError;
     globalThis.pluginCraftShowActionError = (title, message) => {
@@ -155,8 +232,11 @@
     function install() {
         if (!document.head) return false;
         const style = document.createElement('style');
-        style.textContent = defaults;
+        const config = globalThis.pluginCraftConfig;
+        const compactPack = config?.pluginID === 'com.sesohq.everythingpack' && config.pluginVersion === '1.1.1';
+        style.textContent = defaults + (compactPack ? everythingPackControls : '');
         document.head.prepend(style);
+        if (compactPack) installPackPreviewFallback();
         fitMinorOverflow();
         return true;
     }

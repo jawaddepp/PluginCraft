@@ -26,10 +26,37 @@ async function main() {
     let expectedWriteOffset;
     let editableLayer;
     let releaseLayers = false;
+    let placedAsset = false;
+    let activePreviews = 0;
+    let peakPreviews = 0;
+    let previewRequests = 0;
 
     async function postMessage(message) {
         const {operation, params} = copy(message);
         if (operation === 'unsupportedPhotoshopAction') return true;
+        if (operation === 'storageEntry') return null;
+        if (operation === 'network') {
+            const url = new URL(params.url);
+            if (url.searchParams.has('thumbnail')) {
+                previewRequests++;
+                peakPreviews = Math.max(peakPreviews, ++activePreviews);
+                await new Promise(resolve => setTimeout(resolve, 5));
+                activePreviews--;
+                return {status: 200, headers: {'content-type': 'image/png'},
+                    base64: Buffer.from(source).toString('base64')};
+            }
+            assert.equal(params.url, 'https://example.invalid/download');
+            return {status: 200, headers: {'content-type': 'application/octet-stream'}, transfer: {id: 'asset', size: source.length}};
+        }
+        if (operation === 'readByteTransfer') {
+            assert.equal(params.id, 'asset');
+            assert.equal(params.offset, 0);
+            return {size: source.length, base64: Buffer.from(source).toString('base64')};
+        }
+        if (operation === 'releaseByteTransfer') {
+            assert.equal(params.id, 'asset');
+            return true;
+        }
         if (operation === 'pixels') return {size: source.length, base64: Buffer.from(source).toString('base64')};
         if (operation === 'actionWorkspacePixels') {
             if (params.kind === 'read') {
@@ -49,13 +76,14 @@ async function main() {
         switch (params.command) {
         case 'begin':
             assert.equal(open, false);
+            placedAsset = false;
             activeDocument = editableLayer ? {...root, layers: [{...pixel, kind: 'Smart Object', name: editableLayer.name,
                 actionProperties: {generatorSettings: editableLayer.generatorSettings}}]} : root;
             open = true;
             return {state: activeDocument};
         case 'step': {
             assert.equal(open, true);
-            const {descriptor, assetPath} = params;
+            const {descriptor, assetPath, assetFile} = params;
             switch (descriptor._obj) {
             case 'newPlacedLayer':
                 assert.deepEqual(descriptor._target, [layerRef(7), documentRef(41)]);
@@ -72,7 +100,10 @@ async function main() {
                 return {result: {layerEffects: {patternFill: {pattern: {name: 'Test', ID: 'ABCD'}}}}};
             case 'placeEvent':
                 assert.deepEqual(descriptor.null, {_kind: 'local', _path: ''});
-                assert.equal(assetPath, 'Patterns/example.psd');
+                if (assetFile) {
+                    assert.deepEqual(assetFile, {path: 'download.jpg', temporary: true});
+                    placedAsset = true;
+                } else assert.equal(assetPath, 'Patterns/example.psd');
                 return {result: {}, state: activeDocument};
             case 'close':
                 assert.equal(descriptor.saving._value, 'yes');
@@ -107,6 +138,7 @@ async function main() {
             open = false;
             commits++;
             assert.equal(params.releaseLayers, releaseLayers ? true : undefined);
+            if (placedAsset) return {placedAsset: true};
             return releaseLayers ? {releasedLayers: true} : editableLayer ? {editableLayer} : true;
         case 'abort':
             assert.equal(open, true);
@@ -121,11 +153,11 @@ async function main() {
     const location = new URL('plugincraft://panel/index.html');
     const context = {
         window: {fetch, webkit: {messageHandlers: {pluginCraft: {postMessage}}}},
-        location, URL, TextEncoder, TextDecoder, crypto: webcrypto, Uint8Array, atob, btoa, setTimeout,
+        location, URL, Request, Response, TextEncoder, TextDecoder, crypto: webcrypto, Uint8Array, atob, btoa, setTimeout,
         navigator: {language: 'en'}, pluginCraftConfig: {
             width: 2, height: 2, dpi: 96, documentName: 'Original document', layerName: 'Original',
             pluginID: 'test', nativeActions: true, persistentApply: true,
-            assets: ['Patterns/example.psd'], panels: [{id: 'test'}]
+            assets: ['Patterns/example.psd'], panels: [{id: 'test'}], assetDownloadURL: 'https://example.invalid/download'
         }
     };
     vm.createContext(context);
@@ -258,6 +290,40 @@ async function main() {
     }, {commandName: 'Example Apply Effects'});
     assert.equal(commits, 4);
     await assert.rejects(reopenedPS.core.executeAsModal(() => {}), /finished applying/);
+    releaseLayers = false;
+    editableLayer = undefined;
+    const placement = vm.createContext({...context, window: {...context.window}, pluginCraftConfig: {...context.pluginCraftConfig}});
+    for (const file of ['bootstrap.js', 'photoshop.js', 'uxp.js']) {
+        const path = require.resolve('../PanelRuntime/' + file);
+        vm.runInContext(fs.readFileSync(path, 'utf8'), placement, {filename: path});
+    }
+    const response = await placement.window.fetch('https://example.invalid/download');
+    assert.deepEqual(new Uint8Array(await response.arrayBuffer()), source);
+    const previews = Array.from({length: 15}, (_, index) => placement.window.fetch(
+        `https://example.invalid/download?thumbnail=true&item=${index}`));
+    const cancelled = new AbortController();
+    const obsolete = placement.window.fetch('https://example.invalid/download?thumbnail=true&item=obsolete',
+        {signal: cancelled.signal});
+    cancelled.abort();
+    await assert.rejects(obsolete, {name: 'AbortError'});
+    for (const preview of await Promise.all(previews)) {
+        assert.deepEqual(new Uint8Array(await preview.arrayBuffer()), source);
+    }
+    assert.equal(previewRequests, 15);
+    assert.equal(peakPreviews, 4);
+    const placementPS = placement.require('photoshop');
+    const placementFS = placement.require('uxp').storage.localFileSystem;
+    const tmp = await placementFS.getTemporaryFolder();
+    const downloaded = placementFS.createSessionToken(await tmp.createFile('download.jpg'));
+    for (let iteration = 0; iteration < 2; iteration++) {
+        await placementPS.core.executeAsModal(async () => {
+            const [outcome] = await placementPS.action.batchPlay([{_obj: 'placeEvent', null: {_kind:'local', _path: downloaded}}]);
+            assert.notEqual(outcome._obj, 'error');
+        });
+        assert.equal(requests.at(-1).command, 'finish');
+        assert.equal(placementPS.app.activeDocument.activeLayers[0].kind, constants.LayerKind.PIXEL);
+    }
+    assert.equal(commits, 6);
     console.log('Native Photoshop modal routing, stable IDs, scoped PSD tokens, pixel transfers, and rollback passed.');
 }
 

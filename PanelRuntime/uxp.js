@@ -13,9 +13,11 @@
     const entryRecords = new WeakMap();
     const sessionEntries = new Map();
     const sessionEntryLimit = 4096;
+    const binaryFileLimit = 64 * 1024 * 1024;
+    const arrayBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
 
-    function registerEntry(entry, packagePath) {
-        entryRecords.set(entry, { packagePath });
+    function registerEntry(entry, fileReference) {
+        entryRecords.set(entry, { fileReference });
         return Object.freeze(entry);
     }
 
@@ -55,51 +57,90 @@
         return value;
     }
 
-    function dataLocation(path, inHome) {
-        if (!inHome) return { nativePath: 'plugin-data:/' + path, url: entryUrl('plugin-data', path) };
-        const suffix = path ? '/' + path : '';
+    function binaryView(value) {
+        if (ArrayBuffer.isView(value)) {
+            return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+        }
+        let size;
+        try {
+            size = arrayBufferLength.call(value);
+        } catch {
+            throw new TypeError('Binary file data must be an ArrayBuffer or an array buffer view.');
+        }
+        return new Uint8Array(value, 0, size);
+    }
+
+    function dataScope(inHome = false) {
         return {
-            nativePath: virtualHome + suffix,
-            url: homeUrl + suffix.split('/').map(encodeURIComponent).join('/')
+            access: null,
+            locate(path) {
+                if (!inHome) return { name: basename(path), nativePath: 'plugin-data:/' + path, url: entryUrl('plugin-data', path) };
+                const suffix = path ? '/' + path : '';
+                return {
+                    name: basename(path || virtualHome), nativePath: virtualHome + suffix,
+                    url: homeUrl + suffix.split('/').map(encodeURIComponent).join('/')
+                };
+            }
         };
     }
 
-    function fileInData(path, inHome) {
+    const temporaryScope = {
+        access: { temporary: true },
+        locate(path) {
+            return { name: basename(path), nativePath: 'plugin-temp:/' + path, url: entryUrl('plugin-temp', path) };
+        }
+    };
+
+    function fileInScope(path, scope) {
+        const params = Object.freeze({ path, ...scope.access });
         return registerEntry({
-            name: basename(path), isEntry: true, isFile: true, isFolder: false,
-            ...dataLocation(path, inHome),
+            ...scope.locate(path), isEntry: true, isFile: true, isFolder: false,
             async read(options) {
-                const value = await request('storageRead', { path });
+                if (options?.format === formats.binary) {
+                    const bytes = await job.readStorageBytes(params);
+                    const { buffer, byteOffset, byteLength } = bytes;
+                    return byteOffset === 0 && byteLength === buffer.byteLength
+                        ? buffer : buffer.slice(byteOffset, byteOffset + byteLength);
+                }
+                const value = await request('storageRead', params);
                 if (typeof value !== 'string') throw new Error('Plugin data file was not found.');
-                return options?.format === formats.binary ? new TextEncoder().encode(value).buffer : value;
+                return value;
             },
             async write(value, options) {
+                if (options?.format === formats.binary) {
+                    if (options.append) throw new Error('Binary file writes replace the file.');
+                    const bytes = binaryView(value);
+                    const size = bytes.byteLength;
+                    if (size > binaryFileLimit) throw new Error('Plugin binary files are limited to 64 MiB.');
+                    await job.writeStorageBytes(bytes.slice(), params);
+                    return size;
+                }
                 const contents = textValue(value, options);
-                await request('storageWrite', { path, value: contents });
+                await request('storageWrite', { ...params, value: contents });
                 return contents.length;
             },
             async delete() {
-                await request('storageRemove', { path });
+                await request('storageRemove', params);
             }
-        });
+        }, scope.access ? params : undefined);
     }
 
-    function folderInData(path = '', inHome = false) {
+    function folderInScope(path, scope) {
+        const requestChild = (operation, child) => request(operation, { path: child, ...scope.access });
         const folder = {
-            name: basename(path || (inHome ? virtualHome : '')), isEntry: true, isFolder: true, isFile: false,
-            ...dataLocation(path, inHome),
+            ...scope.locate(path), isEntry: true, isFolder: true, isFile: false,
             async getEntries() {
-                const entries = await request('storageList', { path });
+                const entries = await requestChild('storageList', path);
                 return entries.map(({ name, kind }) => {
                     const child = pathFor(path, name);
-                    return kind === 'folder' ? folderInData(child, inHome) : fileInData(child, inHome);
+                    return kind === 'folder' ? folderInScope(child, scope) : fileInScope(child, scope);
                 });
             },
             async getEntry(name) {
                 const child = pathFor(path, name);
-                const kind = await request('storageEntry', { path: child });
-                if (kind === 'file') return fileInData(child, inHome);
-                if (kind === 'folder') return folderInData(child, inHome);
+                const kind = await requestChild('storageEntry', child);
+                if (kind === 'file') return fileInScope(child, scope);
+                if (kind === 'folder') return folderInScope(child, scope);
                 throw new Error('Plugin data entry was not found.');
             },
             async createEntry(name, options) {
@@ -110,20 +151,44 @@
             },
             async createFolder(name) {
                 const child = pathFor(path, name);
-                await request('storageCreateFolder', { path: child });
-                return folderInData(child, inHome);
+                await requestChild('storageCreateFolder', child);
+                return folderInScope(child, scope);
             },
             async createFile(name, options) {
                 const child = pathFor(path, name);
-                const kind = await request('storageEntry', { path: child });
+                const kind = await requestChild('storageEntry', child);
                 if (kind === 'folder') throw new Error('Plugin data entry is a folder.');
                 if (kind === 'file' && !options?.overwrite) {
                     throw new Error('Plugin data file already exists.');
                 }
-                return fileInData(child, inHome);
+                return fileInScope(child, scope);
             }
         };
         return registerEntry(folder);
+    }
+
+    function pickedEntry({ id, path = '', name, nativePath, url, kind = 'folder' }) {
+        if (typeof id !== 'string' || !id || typeof path !== 'string' || typeof name !== 'string' ||
+            typeof nativePath !== 'string' || typeof url !== 'string' || !['file', 'folder'].includes(kind)) {
+            throw new TypeError('Invalid selected folder entry.');
+        }
+        const scope = {
+            access: { grant: id },
+            locate(child) {
+                if (child === path) return { name, nativePath, url };
+                const suffix = child.slice(path ? path.length + 1 : 0);
+                return {
+                    name: basename(suffix),
+                    nativePath: nativePath.replace(/\/$/, '') + '/' + suffix,
+                    url: url.replace(/\/$/, '') + '/' + suffix.split('/').map(encodeURIComponent).join('/')
+                };
+            }
+        };
+        return kind === 'folder' ? folderInScope(path, scope) : fileInScope(path, scope);
+    }
+
+    function canUseFilePicker() {
+        return ['request', 'fullAccess'].includes(job.permissions?.localFileSystem);
     }
 
     function pluginEntry(path = '', folder = true) {
@@ -168,7 +233,7 @@
     if (typeof globalThis.pluginCraftBindPackageFileTokens === 'function') {
         const bind = globalThis.pluginCraftBindPackageFileTokens;
         delete globalThis.pluginCraftBindPackageFileTokens;
-        bind(token => entryRecords.get(sessionEntries.get(token))?.packagePath);
+        bind(token => entryRecords.get(sessionEntries.get(token))?.fileReference);
     }
 
     let homePreparation;
@@ -181,8 +246,14 @@
     }
 
     const localFileSystem = Object.freeze({
-        async getDataFolder() { return folderInData(); },
+        async getDataFolder() { return folderInScope('', dataScope()); },
         async getPluginFolder() { return pluginEntry(); },
+        async getTemporaryFolder() { return folderInScope('', temporaryScope); },
+        async getFolder() {
+            if (!canUseFilePicker()) throw new Error('This plugin has not requested access to the folder dialog.');
+            const entry = await request('storagePickFolder', {});
+            return entry == null ? null : pickedEntry(entry);
+        },
         createSessionToken,
         getEntryForSessionToken(token) {
             const entry = sessionEntries.get(token);
@@ -196,15 +267,19 @@
             if (inHome) {
                 const base = url.startsWith('file:///') ? homeUrl : 'file:' + virtualHome;
                 if (url !== base && !url.startsWith(base + '/')) {
-                    throw new Error('File URL is outside the virtual plugin home.');
+                    if (!canUseFilePicker()) throw new Error('File URL is outside the virtual plugin home.');
+                    const entry = await request('storageResolvePickedEntry', { url });
+                    if (!entry) throw new Error('The selected folder entry was not found.');
+                    return pickedEntry(entry);
                 }
                 path = url.slice(base.length + 1);
-                root = folderInData('', true);
+                root = folderInScope('', dataScope(true));
             } else {
-                const prefix = /^(plugin|plugin-data):\//.exec(url);
+                const prefix = /^(plugin|plugin-data|plugin-temp):\//.exec(url);
                 if (!prefix) throw new Error('Unsupported plugin file URL.');
                 path = url.slice(prefix[0].length);
-                root = prefix[1] === 'plugin' ? pluginEntry() : folderInData();
+                if (prefix[1] === 'plugin') root = pluginEntry();
+                else root = folderInScope('', prefix[1] === 'plugin-temp' ? temporaryScope : dataScope());
             }
             if (!path) {
                 if (inHome) await prepareHome();
@@ -225,8 +300,7 @@
             return entry;
         },
         async getFileForSaving(suggestedName) {
-            const permission = job.permissions?.localFileSystem;
-            if (permission !== 'request' && permission !== 'fullAccess') {
+            if (!canUseFilePicker()) {
                 throw new Error('This plugin has not requested access to the save dialog.');
             }
             const suggested = pathFor('', suggestedName);

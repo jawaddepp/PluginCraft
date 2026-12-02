@@ -1,0 +1,74 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Panel controls fixture</title>
+<style>
+    body { background: #27282a; color: #fafafa; color-scheme: dark; padding: 12px; }
+    h1 { font-size: 14px; margin: 0; }
+    .header { position: relative; display: flex; align-items: center; justify-content: space-between; }
+    .header-right, .nav-tabs { display: flex; gap: 4px; }
+    .nav-tabs { position: absolute; left: 50%; transform: translateX(-50%); }
+    .nav-tab { font-size: 2.24px; background: #3f4146; color: white; border: 0; border-radius: 5px; }
+    .control-btn { width: 46px; height: 46px; background: transparent; color: inherit; border: 0; font-size: 20px; }
+    .control-btn div { transform: scale(1.75); }
+    .thumb-container { position: relative; height: 100px; background: #36485a; margin: 12px 0; border-radius: 5px; }
+    .download-btn { position: absolute; top: 3px; width: 20px; height: 20px; }
+    .item-name-overlay { position: absolute; bottom: 4px; left: 4px; }
+    #download { border: 0; background: #e8ebf0; color: #19202a; padding: 5px 12px; border-radius: 4px; }
+    .fields { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; }
+    sp-slider { grid-column: 1 / -1; }
+</style>
+<header class="header">
+    <h1>Library</h1>
+    <nav class="nav-tabs"><button class="nav-tab">Browse</button><button class="nav-tab">Collections</button><button class="nav-tab">Recent</button></nav>
+    <div class="header-right"><button aria-label="Favorite" class="control-btn"><div>☆</div></button><button aria-label="Refresh" class="control-btn"><div>↻</div></button></div>
+</header>
+<div class="thumb-container"><img class="thumb" alt=""><span class="item-name-overlay">Sample</span><button class="download-btn" id="download" style="right: 4px; bottom: 4px; height: auto; width: auto">Download</button></div>
+<div class="fields">
+    <sp-textfield label="Search" placeholder="Search library"></sp-textfield>
+    <sp-checkbox>Show saved</sp-checkbox>
+    <sp-slider label="Preview size" min="1" max="5" value="3"></sp-slider>
+</div>
+<script>
+    function checkControls() {
+        function check(ok, message) { if (!ok) throw Error(message); }
+        const rect = element => element.getBoundingClientRect();
+        const tab = document.querySelector('.nav-tab');
+        check(parseFloat(getComputedStyle(tab).fontSize) >= 11, 'Unreadable tab');
+        for (const target of document.querySelectorAll('button')) {
+            const box = rect(target);
+            const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+            check(target.contains(hit), 'Obstructed control: ' + target.textContent);
+        }
+        check(document.scrollingElement.scrollWidth <= innerWidth, 'Horizontal overflow');
+        const action = rect(download);
+        check(rect(document.querySelector('.item-name-overlay')).bottom <= action.top, 'Caption obscured by action');
+        check(action.height < 36 && rect(download.parentNode).bottom - action.bottom === 4, 'Stretched or displaced action');
+        const preview = document.querySelector('.thumb');
+        preview.dispatchEvent(new Event('error'));
+        check(getComputedStyle(preview).visibility === 'hidden' &&
+            document.querySelector('.plugincraft-preview-label')?.textContent === 'Preview unavailable', 'Missing image fallback');
+        preview.dispatchEvent(new Event('load'));
+        check(getComputedStyle(preview).visibility === 'visible' &&
+            !document.querySelector('.plugincraft-preview-label'), 'An old preview error hid a successful image');
+        const field = document.querySelector('sp-textfield');
+        field.focus();
+        check(field.shadowRoot.activeElement === field.shadowRoot.querySelector('input'), 'Missing field focus');
+        field.setAttribute('invalid', '');
+        check(field.shadowRoot.activeElement.getAttribute('aria-invalid') === 'true', 'Missing invalid state');
+        field.removeAttribute('invalid');
+        field.blur();
+        const checkbox = document.querySelector('sp-checkbox');
+        let changes = 0;
+        checkbox.addEventListener('change', () => changes++, {once: true});
+        checkbox.click();
+        check(checkbox.checked && changes === 1, 'Checkbox did not change');
+        checkbox.disabled = true;
+        checkbox.click();
+        check(checkbox.checked, 'Disabled checkbox changed');
+        checkbox.disabled = false;
+        const slider = document.querySelector('sp-slider');
+        slider.value = 4;
+        check(slider.shadowRoot.querySelector('[part="value"]').textContent === '4', 'Slider label out of sync');
+        return 'PASS';
+    }
+</script>

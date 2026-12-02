@@ -150,7 +150,14 @@ struct PhotoCraftBridge {
             applyLock.withLock { nativeSource ?? NativeActionWorkspace.Source(file: input) }
         }
 
-        func applyNative(_ answer: NativeActionWorkspace.Answer) throws -> JSONValue {
+        func applyNative(_ answer: NativeActionWorkspace.Answer, placingAsset: Bool = false) throws -> JSONValue {
+            if placingAsset {
+                guard supportsEditable, let editable = answer.editableResult, let index = editable.source.layerIndex else {
+                    throw BridgeFailure("The asset could not be delivered as a Smart Object.")
+                }
+                try applyLayered(file: editable.source.file, indices: [index], editable: editable.layer, preservingSource: true)
+                return .object(["placedAsset": .boolean(true)])
+            }
             if let editable = answer.editableResult, let index = editable.source.layerIndex, supportsEditable {
                 try applyLayered(file: editable.source.file, indices: [index], editable: editable.layer)
                 let settings = editable.layer.generatorSettings
@@ -169,10 +176,14 @@ struct PhotoCraftBridge {
             return .boolean(true)
         }
 
-        private func applyLayered(file: URL, indices: [Int], editable: NativeActionWorkspace.EditableLayer?) throws {
+        private func applyLayered(file: URL, indices: [Int], editable: NativeActionWorkspace.EditableLayer?,
+                                  preservingSource: Bool = false) throws {
             guard applyLock.try() else { throw BridgeFailure("An Apply operation is already in progress.") }
             defer { applyLock.unlock() }
             let existingEffect = editableLayerID
+            guard !preservingSource || existingEffect == nil else {
+                throw BridgeFailure("Open the panel on a pixel layer before placing an asset.")
+            }
             guard editable != nil || existingEffect != nil else {
                 throw BridgeFailure("Only a captured Smart Object can be released into layers.")
             }
@@ -215,11 +226,12 @@ struct PhotoCraftBridge {
                       (layers[lastIndex]["smartSource"] as? [String: Any])?["kind"] as? String == "embedded") else {
                 throw BridgeFailure("PhotoCraft could not verify the layered filter result.")
             }
-            let hidden = existingEffect == nil ? [layerID, lastResult].compactMap { $0 } : []
+            let hidden = existingEffect == nil && !preservingSource ? [layerID, lastResult].compactMap { $0 } : []
             let (copied, after) = try control.copyLayers(outputs, from: opened, to: target, name: editable?.name,
                                                          offset: region?.offset, hiding: hidden,
                                                          replacing: editable != nil ? existingEffect : nil,
                                                          releasing: editable == nil ? existingEffect : nil,
+                                                         inserting: preservingSource,
                                                          sourceSelection: imported.activeLayer, commitID: UUID())
             guard let edited = after.active, edited.identifiesSameDocument(as: target), edited.revision > target.revision,
                   let active = copied.last, after.activeLayer == active, (existingEffect ?? active) == active,
@@ -228,9 +240,10 @@ struct PhotoCraftBridge {
                 throw BridgeFailure("PhotoCraft could not confirm the layered filter result.")
             }
             if let nativeSource { try? FileManager.default.removeItem(at: nativeSource.file) }
-            nativeSource = editable.map { _ in NativeActionWorkspace.Source(file: staged, layerIndex: lastIndex) }
+            nativeSource = preservingSource ? nil : editable.map { _ in NativeActionWorkspace.Source(file: staged, layerIndex: lastIndex) }
             retained = nativeSource != nil
-            editableLayerID = editable.map { _ in active }
+            editableLayerID = preservingSource ? nil : editable.map { _ in active }
+            if preservingSource { lastResult = active }
             baseline = edited
         }
 
@@ -959,6 +972,7 @@ private final class PhotoCraftControl {
 
     func copyLayers(_ ids: [UInt64], from source: PhotoCraftTab, to destination: PhotoCraftTab, name: String? = nil,
                     offset: [Int]? = nil, hiding: [UInt64] = [], replacing: UInt64? = nil, releasing: UInt64? = nil,
+                    inserting: Bool = false,
                     sourceSelection: UInt64? = nil, commitID: UUID? = nil) throws -> ([UInt64], PhotoCraftSnapshot) {
         var params: [String: Any] = [
             "source": source.index, "document": destination.index, "layers": ids,
@@ -966,7 +980,7 @@ private final class PhotoCraftControl {
         params["name"] = name
         params["offset"] = offset
         if supportsGuards == nil { _ = try snapshot() }
-        if supportsGuards == true && !hiding.isEmpty { params["pluginCraftHideLayers"] = hiding }
+        if supportsGuards == true && (inserting || !hiding.isEmpty) { params["pluginCraftHideLayers"] = hiding }
         if let replacing {
             guard supportsGuards == true else { throw BridgeFailure("Editing a Smart Object requires the matching PhotoCraft patch.") }
             params["pluginCraftReplaceLayer"] = replacing
