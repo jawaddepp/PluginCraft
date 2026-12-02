@@ -31,9 +31,72 @@ import zlib
 
 
 HARNESS = r'''
+import CryptoKit
 import Foundation
 
 let args = CommandLine.arguments
+if let timeout = ProcessInfo.processInfo.environment["PLUGINCRAFT_TEST_REPLY_TIMEOUT"].flatMap(Int.init) {
+    PhotoCraftBridge.replyTimeout = timeout
+}
+
+/// Runs a Smart Object conversion in a composite workspace, as a Photoshop panel's Apply does.
+/// The render-only finish must deliver the pixels without writing a layered document.
+func compositeWorkerApply(_ session: PhotoCraftBridge.LayerSession, executable: URL, conversions: Int = 1) throws -> JSONValue {
+    let worker = try NativeActionWorkspace(executable: executable, source: session.actionSource())
+    _ = try worker.perform([:], command: "begin")
+    for _ in 0..<conversions {
+        _ = try worker.perform(["descriptor": .object(["_obj": .string("newPlacedLayer")])], command: "step")
+    }
+    // Benchmarks compare the earlier finish, which also wrote a discarded PSD.
+    let legacy = ProcessInfo.processInfo.environment["PLUGINCRAFT_BENCH_LEGACY_FINISH"] == "1"
+    let started = Date()
+    let result = try worker.perform(legacy ? ["preferLayeredResult": .boolean(false)] : ["renderOnly": .boolean(true)], command: "finish")
+    let finish = Date().timeIntervalSince(started)
+    guard let rendered = result.renderedFile, legacy || (result.editableResult == nil && result.releasedResult == nil) else {
+        preconditionFailure("A render-only finish returned layers.")
+    }
+    let written = try FileManager.default.contentsOfDirectory(atPath: rendered.deletingLastPathComponent().path)
+    precondition(legacy || (!written.contains("result.psd") && !written.contains("result.pcraft")), "\(written)")
+    let delivered = Date()
+    let value = try session.applyNative(result)
+    FileHandle.standardError.write(Data(String(format: "timing finish=%.3f deliver=%.3f\n", finish, Date().timeIntervalSince(delivered)).utf8))
+    return value
+}
+
+func placeAsset(_ session: PhotoCraftBridge.LayerSession, executable: URL, file: URL) throws -> JSONValue {
+    let worker = try NativeActionWorkspace(executable: executable, source: session.actionSource())
+    _ = try worker.perform([:], command: "begin")
+    let descriptor: [String: JSONValue] = [
+        "_obj": .string("placeEvent"), "null": .object(["_kind": .string("local"), "_path": .string("")]),
+        "freeTransformCenterState": .object(["_enum": .string("quadCenterState"), "_value": .string("QCSAverage")]),
+        "offset": .object(["_obj": .string("offset"),
+            "horizontal": .object(["_unit": .string("pixelsUnit"), "_value": .integer(0)]),
+            "vertical": .object(["_unit": .string("pixelsUnit"), "_value": .integer(0)])]),
+        "_options": .object(["dialogOptions": .string("dontDisplay")])
+    ]
+    _ = try worker.perform(["descriptor": .object(descriptor), "assetName": .string(file.lastPathComponent)], command: "step",
+        asset: .init(path: file.lastPathComponent, data: try Data(contentsOf: file), immutable: false))
+    let result = try worker.perform(["preferLayeredResult": .boolean(true)], command: "finish")
+    return try session.applyNative(result, placingAsset: true)
+}
+
+func compositeSession(_ bridge: PhotoCraftBridge, maxPixels: Int) throws -> PhotoCraftBridge.LayerSession {
+    do {
+        return try bridge.prepareLayer(filterName: "Composite Test", maxPixels: maxPixels,
+                                       allowsEditable: true, allowsCompositePreview: true)
+    } catch let resolution as ReducedFilterResolution {
+        return try bridge.prepareLayer(filterName: "Composite Test", maxPixels: maxPixels, approvedReduction: resolution,
+                                       allowsEditable: true, allowsCompositePreview: true)
+    }
+}
+
+func say(_ line: String) { FileHandle.standardOutput.write(Data((line + "\n").utf8)) }
+
+func digest(_ file: URL) throws -> String {
+    let pixels = try UXPPixels(input: file)
+    return "\(pixels.width)x\(pixels.height):" + SHA256.hash(data: pixels.rgba).map { String(format: "%02x", $0) }.joined()
+}
+
 do {
     if args[1] == "--reply-numbers" {
         let data = Data("[9223372036854775808,9223372036854775807,true]".utf8)
@@ -43,6 +106,8 @@ do {
               case .integer(Int64.max) = values[1], case .boolean(true) = values[2] else {
             preconditionFailure("Parsed worker replies changed the type or sign of a number.")
         }
+    } else if args[1] == "--digest" {
+        say(try digest(URL(fileURLWithPath: args[2])))
     } else if args[1] == "--read-result" || args[1] == "--sample-center" {
         let pixels = try UXPPixels(input: URL(fileURLWithPath: args[2]))
         if args[1] == "--read-result" { precondition(pixels.width == 1 && pixels.height == 1) }
@@ -62,13 +127,54 @@ do {
             FileHandle.standardOutput.write(Data((sample + "\n").utf8))
             if args.count > 5 {
                 guard readLine() == "apply" else { exit(3) }
-                let worker = try NativeActionWorkspace(executable: URL(fileURLWithPath: args[5]), source: session.actionSource())
-                _ = try worker.perform([:], command: "begin")
-                _ = try worker.perform(["descriptor": .object(["_obj": .string("newPlacedLayer")])], command: "step")
-                let result = try worker.perform(["preferLayeredResult": .boolean(false)], command: "finish")
-                precondition(result.renderedFile != nil && result.editableResult != nil)
-                guard case .boolean(true) = try session.applyNative(result) else {
+                guard case .boolean(true) = try compositeWorkerApply(session, executable: URL(fileURLWithPath: args[5])) else {
                     preconditionFailure("Expected a separate RGB result.")
+                }
+            }
+        } else if args.count > 4, args[4] == "--composite-capture" {
+            // Prepare only, for capture timing and interrupted-handoff cleanup.
+            let started = Date()
+            let session = try compositeSession(bridge, maxPixels: Int(args[5])!)
+            let pixels = try UXPPixels(input: session.input)
+            let center = ((pixels.height / 2) * pixels.width + pixels.width / 2) * 4
+            say("\(pixels.width)x\(pixels.height) " + pixels.rgba[center..<center + 4].map(String.init).joined(separator: ","))
+            say(String(format: "capture %.3f", Date().timeIntervalSince(started)))
+        } else if args.count > 4, args[4] == "--composite-session" {
+            // An interactive panel session: each line is one operation, and a failure keeps the session.
+            let executable = URL(fileURLWithPath: args[5])
+            let session = try compositeSession(bridge, maxPixels: args.count > 6 ? Int(args[6])! : 24_000_000)
+            precondition(session.usesComposite && session.actionSource().layerIndex == nil)
+            let pixels = try UXPPixels(input: session.input)
+            let center = ((pixels.height / 2) * pixels.width + pixels.width / 2) * 4
+            say(pixels.rgba[center..<center + 4].map(String.init).joined(separator: ","))
+            say(session.sourceContext.map { "\($0.label)|\($0.help)" } ?? "none")
+            sessionLoop: while let line = readLine() {
+                let words = line.split(separator: " ", maxSplits: 1).map(String.init)
+                do {
+                    switch words.first {
+                    case "apply":
+                        let conversions = words.count > 1 ? Int(words[1])! : 1
+                        guard case .boolean(true) = try compositeWorkerApply(session, executable: executable, conversions: conversions) else {
+                            preconditionFailure()
+                        }
+                    case "digest":
+                        say(try digest(session.input))
+                        continue
+                    case "commit":
+                        try FileManager.default.copyItem(at: session.input, to: session.output)
+                        try session.apply()
+                    case "place":
+                        guard case .object(let outcome) = try placeAsset(session, executable: executable, file: URL(fileURLWithPath: words[1])),
+                              case .boolean(true) = outcome["placedAsset"] else { preconditionFailure() }
+                    case "quit":
+                        // Return so the session releases its private folder.
+                        break sessionLoop
+                    default:
+                        exit(3)
+                    }
+                    say("ok")
+                } catch {
+                    say("error: " + error.localizedDescription)
                 }
             }
         } else if args.count > 4, args[4] == "--editable" {
@@ -278,6 +384,25 @@ class LostCommitReply(socketserver.StreamRequestHandler):
                     if len(self.server.commits) == 1:
                         # The editor sent success, but pretend the client lost this reply.
                         return
+                self.wfile.write(reply)
+
+
+class WithheldReply(socketserver.StreamRequestHandler):
+    def handle(self):
+        with socket.create_connection(("127.0.0.1", self.server.editor_port), timeout=60) as editor, editor.makefile("rwb") as wire:
+            while request := self.rfile.readline():
+                wire.write(request)
+                wire.flush()
+                reply = wire.readline()
+                if not reply:
+                    return
+                params = json.loads(request).get("params", {})
+                if not self.server.withheld and params.get("command") == self.server.withhold:
+                    # PhotoCraft finished the command, but the client never receives the reply.
+                    self.server.withheld.append(json.loads(reply))
+                    while self.rfile.readline():
+                        pass
+                    return
                 self.wfile.write(reply)
 
 
@@ -661,6 +786,270 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
         assert len(document()["layers"][group_index]["children"]) == len(children) - 1
         print("Asset placement from a composite panel inserted separate Smart Objects without modifying existing layers.")
 
+        def session_rows():
+            return control(port, token, "ui.inspect")["session"]["documents"]
+
+        def tab_identities():
+            state = control(port, token, "ui.inspect")
+            rows = state["session"]["documents"]
+            return [(row["name"], row["path"], row["revision"], stamp)
+                    for row, stamp in zip(rows, state["pluginCraftOpenStamps"], strict=True)]
+
+        def fill(color, rect=None):
+            if rect:
+                command("select.rect", {"x": rect[0], "y": rect[1], "width": rect[2], "height": rect[3]})
+            command("edit.fill", {"contents": "color", "color": [*color, 1.0]})
+            if rect:
+                command("select.deselect")
+
+        def flat_reference(mode, depth, color):
+            # The same colour on one layer, converted the way the capture converts it.
+            command("file.new", {"name": f"Reference {mode} {depth}", "width": 2, "height": 2,
+                                 "mode": mode, "depth": depth, "background": "white"})
+            fill(color)
+            if depth != 8:
+                command("image.mode.bits8")
+            if mode != "rgb":
+                command("image.mode.rgb", {"profile": "srgb"})
+            control(port, token, "app.save", {"path": "Reference.png"})
+            sample = subprocess.check_output([runner, "--sample-center", exchange / "Reference.png"], text=True).strip()
+            command("file.close", {"save": "discard"})
+            return list(map(int, sample.split(",")))
+
+        # Colour models and depths: each capture is one merged layer in the document's own model,
+        # then one resize and conversion. Hidden layers stay out and the source is untouched.
+        blue = [0.2, 0.4, 0.8]
+        for mode, depth, reduced in (("rgb", 16, False), ("rgb", 32, False), ("gray", 16, False), ("cmyk", 8, False),
+                                     ("cmyk", 16, True), ("lab", 8, False), ("lab", 16, True)):
+            expected = flat_reference(mode, depth, blue)
+            command("file.new", {"name": f"Composite {mode} {depth}", "width": 64, "height": 48,
+                                 "mode": mode, "depth": depth, "background": "white"})
+            command("layer.new.layer", {"name": "Paint"})
+            fill(blue, (8, 8, 48, 32))
+            command("layer.layerMask.revealAll")
+            hidden = command("layer.new.layer", {"name": "Hidden"})["layer"]
+            fill([1.0, 0.0, 0.0])
+            command("layer.setProps", {"layer": hidden, "visible": False})
+            command("select.rect", {"x": 1, "y": 1, "width": 3, "height": 3})
+            before, tabs = document(), tab_identities()
+            result = subprocess.run([runner, str(port), token_file, exchange, "--composite-capture", "768" if reduced else "24000000"],
+                                    capture_output=True, text=True, timeout=90)
+            assert result.returncode == 0, (mode, depth, result.stderr)
+            size, sample = result.stdout.splitlines()[0].split()
+            assert size == ("32x24" if reduced else "64x48"), (mode, depth, result.stdout)
+            actual = list(map(int, sample.split(",")))
+            assert all(abs(a - b) <= 1 for a, b in zip(actual, expected, strict=True)), (mode, depth, actual, expected)
+            assert document() == before and tab_identities() == tabs, (mode, depth)
+            command("file.close", {"save": "discard"})
+        print("Visible composites of RGB16/32, Gray16, CMYK8/16 and Lab8/16 documents, full and reduced, kept the visible colours, skipped hidden layers and left the source unchanged.")
+
+        def composite_label(timeout=60):
+            with subprocess.Popen([runner, str(port), token_file, exchange, "--composite-session", sys.argv[1]],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
+                try:
+                    assert select.select([run.stdout], [], [], timeout)[0], run.stderr.read()
+                    run.stdout.readline()
+                    label = run.stdout.readline().strip()
+                    run.communicate("quit\n", timeout=30)
+                finally:
+                    if run.poll() is None:
+                        run.kill()
+            assert run.returncode == 0 and label.startswith("Visible composite|"), label
+            return label.split("|", 1)[1]
+
+        command("file.new", {"name": "Composite Reasons", "width": 64, "height": 48, "background": "white"})
+        paint = command("layer.new.layer", {"name": "Paint"})["layer"]
+        fill(blue, (8, 8, 48, 32))
+        command("select.rect", {"x": 2, "y": 2, "width": 8, "height": 8})
+        help_text = composite_label()
+        assert "because the canvas has an active selection" in help_text and "separate RGB document" in help_text, help_text
+        assert "replaces that document unless you have edited or saved it" in help_text, help_text
+        command("select.deselect")
+        command("select.editInQuickMaskMode", {"on": True})
+        assert "because Quick Mask is on" in composite_label()
+        command("select.editInQuickMaskMode", {"on": False})
+        command("layer.setProps", {"layer": paint, "visible": False})
+        assert "because the selected layer is hidden" in composite_label()
+        command("layer.setProps", {"layer": paint, "visible": True})
+        command("layer.groupLayers", {"layer": paint, "name": "Reasons"})
+        assert "because a group is selected" in composite_label()
+        command("file.close", {"save": "discard"})
+        command("file.new", {"name": "Oversized Smart Object", "width": 4097, "height": 4096, "background": "white"})
+        command("layer.new.layer", {"name": "Paint"})
+        fill(blue, (100, 100, 400, 400))
+        command("layer.smartObjects.convertToSmartObject")
+        assert "the limit for Smart Object editing" in composite_label(timeout=120)
+        command("file.close", {"save": "discard"})
+        print("The Visible composite help explained a canvas selection, Quick Mask, a hidden layer, a group and an oversized Smart Object.")
+
+        # One panel session: repeated Apply replaces only an untouched result, placement returns from
+        # that result to the original, and a stale Apply leaves every tab as it was.
+        command("file.new", {"name": "Composite Session", "width": 64, "height": 48, "background": "white"})
+        paint = command("layer.new.layer", {"name": "Paint"})["layer"]
+        fill(blue, (8, 8, 48, 32))
+        command("layer.layerMask.revealAll")
+        command("select.rect", {"x": 2, "y": 2, "width": 8, "height": 8})
+        original = document()
+        original_tab = control(port, token, "ui.inspect")["session"]["active"]
+        with subprocess.Popen([runner, str(port), token_file, exchange, "--composite-session", sys.argv[1]],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
+            def step(line, expect="ok"):
+                run.stdin.write(line + "\n")
+                run.stdin.flush()
+                assert select.select([run.stdout], [], [], 90)[0], (line, run.stderr.read())
+                answer = run.stdout.readline().strip()
+                assert answer == expect if expect == "ok" else answer.startswith("error:") and expect in answer, (line, answer)
+                return answer
+
+            def results():
+                return [row for row in session_rows() if row["name"] == "Composite Session — Composite Test"]
+
+            def original_document():
+                state = control(port, token, "ui.inspect")
+                return state["document"] if state["session"]["active"] == original_tab else None
+
+            try:
+                assert select.select([run.stdout], [], [], 60)[0], run.stderr.read()
+                capture = run.stdout.readline().strip()
+                run.stdout.readline()
+                rows = len(session_rows())
+                step("apply")
+                assert len(results()) == 1 and len(session_rows()) == rows + 1
+                active = control(port, token, "ui.inspect")
+                assert active["document"]["name"] == "Composite Session — Composite Test" and active["document"]["path"] is None
+                assert (active["document"]["mode"], active["document"]["depth"], len(active["document"]["layers"])) == ("Rgb", 8, 1)
+                control(port, token, "app.save", {"path": "Composite-session-result.png"})
+                saved = subprocess.check_output([runner, "--sample-center", exchange / "Composite-session-result.png"], text=True).strip()
+                assert saved == capture, (saved, capture)
+                run.stdin.write("digest\n")
+                run.stdin.flush()
+                assert select.select([run.stdout], [], [], 30)[0]
+                captured = run.stdout.readline().strip()
+                result_digest = subprocess.check_output([runner, "--digest", exchange / "Composite-session-result.png"], text=True).strip()
+                assert captured == result_digest and captured.startswith("64x48:"), (captured, result_digest)
+                command("file.close", {"save": "discard"})
+                command("document.activate", {"document": original_tab})
+                assert document() == original
+                step("apply")
+                step("apply")
+                assert len(results()) == 1 and len(session_rows()) == rows + 1, session_rows()
+                command("image.adjustments.invert")
+                edited = document()
+                step("commit")
+                assert len(results()) == 2 and len(session_rows()) == rows + 2, session_rows()
+                command("document.activate", {"document": original_tab})
+                assert document() == original
+                print("Repeated composite Apply kept one untouched result, kept an edited one, and matched the captured pixels exactly.")
+
+                step("apply")
+                assert len(results()) == 2
+                step("place " + str(exchange / asset))
+                placed = original_document()
+                assert placed is not None, "Placement did not return to the original document."
+                assert placed["layers"][0]["kind"] == "Smart Object" and placed["layers"][0]["id"] == placed["activeLayer"]
+                assert list(map(layer_content, placed["layers"][1:])) == list(map(layer_content, original["layers"])), placed
+                untouched = next(index for index, row in enumerate(session_rows())
+                                 if row["name"] == "Composite Session — Composite Test" and row["revision"] != edited["revision"])
+                command("document.activate", {"document": untouched})
+                tabs = tab_identities()
+                active = control(port, token, "ui.inspect")["session"]["active"]
+                step("apply", "composite changed")
+                step("commit", "composite changed")
+                assert tab_identities() == tabs and control(port, token, "ui.inspect")["session"]["active"] == active
+                other = next(index for index, row in enumerate(session_rows()) if row["name"] == "Verified-Persistent.png")
+                command("document.activate", {"document": other})
+                unrelated = document()
+                step("place " + str(exchange / asset), "Return to the document")
+                assert document() == unrelated and tab_identities() == tabs
+                run.communicate("quit\n", timeout=30)
+            finally:
+                if run.poll() is None:
+                    run.kill()
+        for index in sorted((i for i, row in enumerate(session_rows()) if row["name"] == "Composite Session — Composite Test"), reverse=True):
+            command("file.close", {"document": index, "save": "discard"})
+        print("Placement returned from the composite result to the original, and stale Apply or misplaced placement changed no tab.")
+
+        # Three nested Smart Objects of 4096×4096 noise would need a PSD above the 384 MiB transfer
+        # limit. The render-only finish delivers the exact pixels without writing one.
+        noise = exchange / "Noise 4096.png"
+        compressor, rows = zlib.compressobj(1), []
+        for _ in range(4096):
+            channels = os.urandom(4096 * 3)
+            row = bytearray(b"\xff" * (4096 * 4))
+            row[0::4], row[1::4], row[2::4] = channels[0::3], channels[1::3], channels[2::3]
+            rows.append(compressor.compress(b"\0" + bytes(row)))
+        rows.append(compressor.flush())
+        noise.write_bytes(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 4096, 4096, 8, 6, 0, 0, 0))
+                          + png_chunk(b"sRGB", b"\0") + png_chunk(b"IDAT", b"".join(rows)) + png_chunk(b"IEND", b""))
+        del rows
+        control(port, token, "app.open", {"path": noise.name})
+        command("select.rect", {"x": 0, "y": 0, "width": 16, "height": 16})
+        noise_tabs = len(session_rows())
+        for legacy in (True, False):
+            env = {**os.environ, "PLUGINCRAFT_BENCH_LEGACY_FINISH": "1" if legacy else "0"}
+            with subprocess.Popen([runner, str(port), token_file, exchange, "--composite-session", sys.argv[1]], env=env,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
+                try:
+                    assert select.select([run.stdout], [], [], 90)[0], run.stderr.read()
+                    run.stdout.readline()
+                    run.stdout.readline()
+                    output, error = run.communicate("apply 3\ndigest\nquit\n", timeout=180)
+                finally:
+                    if run.poll() is None:
+                        run.kill()
+            answer, captured = output.splitlines()[:2]
+            if legacy:
+                assert answer.startswith("error:") and "layered result too large" in answer, (answer, error)
+                assert len(session_rows()) == noise_tabs
+            else:
+                assert answer == "ok", (answer, error)
+                control(port, token, "app.save", {"path": "Noise-result.png"})
+                result_digest = subprocess.check_output([runner, "--digest", exchange / "Noise-result.png"], text=True).strip()
+                assert captured == result_digest and captured.startswith("4096x4096:"), (captured, result_digest)
+                assert len(session_rows()) == noise_tabs + 1
+                command("file.close", {"save": "discard"})
+        command("file.close", {"document": next(i for i, row in enumerate(session_rows()) if row["name"] == noise.name), "save": "discard"})
+        noise.unlink()
+        print("A render-only composite Apply delivered exact 4096×4096 pixels where the PSD transfer would exceed its limit.")
+
+        # A lost reply during capture leaves no temporary document, and unrelated tabs survive,
+        # including a user tab with a PluginCraft-like name.
+        command("file.new", {"name": "Interrupted Capture", "width": 96, "height": 64, "background": "white"})
+        command("layer.new.layer", {"name": "Paint"})
+        fill(blue, (8, 8, 48, 32))
+        command("layer.new.layer", {"name": "Second"})
+        fill([0.9, 0.7, 0.1], (40, 20, 30, 30))
+        command("select.rect", {"x": 2, "y": 2, "width": 8, "height": 8})
+        decoy = "PluginCraft Input 00000000-0000-0000-0000-000000000000"
+        command("image.duplicate", {"name": decoy})
+        command("document.activate", {"document": next(i for i, row in enumerate(session_rows()) if row["name"] == "Interrupted Capture")})
+        source_doc = document()
+        for withhold in ("image.imageSize", "image.duplicate"):
+            tabs = sorted(tab_identities())
+            with socketserver.ThreadingTCPServer(("127.0.0.1", 0), WithheldReply) as proxy:
+                proxy.editor_port = port
+                proxy.withhold = withhold
+                proxy.withheld = []
+                thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    started = time.monotonic()
+                    result = subprocess.run([runner, str(proxy.server_address[1]), token_file, exchange, "--composite-capture", "1536"],
+                                            capture_output=True, text=True, timeout=60,
+                                            env={**os.environ, "PLUGINCRAFT_TEST_REPLY_TIMEOUT": "3"})
+                finally:
+                    proxy.shutdown()
+                    thread.join()
+            assert result.returncode == 2 and proxy.withheld and proxy.withheld[0]["ok"], (withhold, result.stdout, result.stderr, proxy.withheld)
+            assert time.monotonic() - started < 30
+            assert sorted(tab_identities()) == tabs, (withhold, tab_identities(), tabs)
+            command("document.activate", {"document": next(i for i, row in enumerate(session_rows()) if row["name"] == "Interrupted Capture")})
+            assert document() == source_doc
+        assert sum(row["name"] == decoy for row in session_rows()) == 1
+        for name in ("Interrupted Capture", decoy):
+            command("file.close", {"document": next(i for i, row in enumerate(session_rows()) if row["name"] == name), "save": "discard"})
+        print("A lost reply during a reduced composite capture closed only PluginCraft's temporary document.")
+
         def run_format(name, mode, depth, makes_rgb_document=False):
             if makes_rgb_document:
                 control(port, token, "app.open", {"path": name})
@@ -817,7 +1206,7 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
                 sample = command("document.sampleColor", {"x": marker[0], "y": marker[1], "sampleLayer": "current"})
                 assert all(abs(a - b) < 0.005 for a, b in zip(sample, [1, 0, 1, 128/255], strict=True)), sample
             assert len(control(port, token, "ui.inspect")["session"]["documents"]) == len(docs)
-            assert not any(item.is_dir() for item in exchange.iterdir())
+            assert not any(item.is_dir() for item in exchange.iterdir()), list(exchange.iterdir())
             command("file.close", {"save": "discard"})
 
         region_case((5400, 7200), (4530, 2660), (261, 1338), (133, 1210, 4786, 2916), (260, 1338), 24_000_000)

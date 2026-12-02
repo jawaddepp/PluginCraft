@@ -7,10 +7,10 @@ index 4130022..acbec17 100644
 +plugincraft = []
 diff --git a/apps/photocraft/src/actionjson.rs b/apps/photocraft/src/actionjson.rs
 new file mode 100644
-index 0000000..9a6aa1c
+index 0000000..ff71f60
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson.rs
-@@ -0,0 +1,564 @@
+@@ -0,0 +1,635 @@
 +//! A disposable engine session. Only the host supplies exchange paths.
 +mod adjust;
 +mod assets;
@@ -303,10 +303,12 @@ index 0000000..9a6aa1c
 +type Error = Box<dyn std::error::Error>;
 +fn run() -> Result<(), Error> {
 +    let dir = PathBuf::from(std::env::args_os().nth(2).ok_or("missing workspace")?).canonicalize()?;
++    serve_session(dir, &mut io::stdin().lock(), &mut io::stdout().lock())
++}
++
++fn serve_session(dir: PathBuf, mut input: &mut impl BufRead, out: &mut impl Write) -> Result<(), Error> {
 +    let mut s = Session::new();
 +    s.authorize = Some(authorize);
-+    let mut input = io::stdin().lock();
-+    let mut out = io::stdout().lock();
 +    let mut root_size = None;
 +    let mut source_siblings = None;
 +    for _ in 0..512 {
@@ -414,8 +416,19 @@ index 0000000..9a6aa1c
 +                    if s.active_index() != Some(0) || s.active().map(|d| d.doc.size) != root_size {
 +                        return Err("root document must be active at original size".into());
 +                    }
++                    // A host that delivers only pixels (a separate document from a visible
++                    // composite) needs no layered transfer, however large its layer tree is.
++                    let render_only = req["renderOnly"] == true;
++                    if render_only && (req["preferLayeredResult"] == true || req["releaseLayers"] == true) {
++                        return Err("a render-only result has no layers".into());
++                    }
 +                    let state = s.active().ok_or("missing document")?;
-+                    let smart_index = state.doc.layers.iter().position(|l| Some(l.id) == state.active_layer && matches!(l.content, LayerContent::Smart(_)));
++                    let smart_index = state
++                        .doc
++                        .layers
++                        .iter()
++                        .position(|l| Some(l.id) == state.active_layer && matches!(l.content, LayerContent::Smart(_)))
++                        .filter(|_| !render_only);
 +                    let released = source_siblings.as_ref().filter(|_| req["releaseLayers"] == true).map(|siblings| {
 +                        state.doc.layers.iter().enumerate().filter_map(|(index, layer)| (!siblings.contains(&layer.id)).then_some(index)).collect::<Vec<_>>()
 +                    });
@@ -551,6 +564,64 @@ index 0000000..9a6aa1c
 +        let text = state.to_string();
 +        assert!(text.contains("layerEffects") && text.contains("generatorSettings") && text.contains("children"), "{text}");
 +        assert!(text.len() < serde_json::to_string(&photocraft_engine::inspect::document(d)).unwrap().len());
++    }
++
++    fn exchange(dir: &std::path::Path, requests: &[Value]) -> Vec<Value> {
++        let input = requests.iter().map(|r| format!("{r}\n")).collect::<String>();
++        let mut out = Vec::new();
++        serve_session(dir.canonicalize().unwrap(), &mut input.as_bytes(), &mut out).unwrap();
++        String::from_utf8(out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
++    }
++
++    fn source_png(dir: &std::path::Path) -> Vec<u8> {
++        let mut session = Session::new();
++        session.execute("file.new", json!({"width":16,"height":12,"background":"transparent"})).unwrap();
++        session.execute("layer.new.layer", json!({"name":"Paint"})).unwrap();
++        session.execute("select.rect", json!({"x":2,"y":3,"width":9,"height":5})).unwrap();
++        session.execute("edit.fill", json!({"color":"#3366cc"})).unwrap();
++        session.execute("select.deselect", json!({})).unwrap();
++        let doc = &session.active().unwrap().doc;
++        let png = photocraft_io::export(doc, "png", &photocraft_io::ExportOptions::default()).unwrap().bytes;
++        std::fs::write(dir.join("source.png"), &png).unwrap();
++        photocraft_compose::flatten(doc).to_rgba8().pixels
++    }
++
++    /// A composite Apply delivers only the rendered pixels. The worker writes no PSD or native
++    /// bundle for its Smart Object even though the host would otherwise receive one.
++    #[test]
++    fn render_only_finish_writes_exact_pixels_without_a_layered_document() {
++        let dir = tempfile::tempdir().unwrap();
++        let expected = source_png(dir.path());
++        let place = json!({"command":"step","id":2,"descriptor":{"_obj":"newPlacedLayer"}});
++        let replies = exchange(dir.path(), &[json!({"command":"begin","id":1}), place.clone(), json!({"command":"finish","id":3,"renderOnly":true})]);
++        assert!(replies.iter().all(|reply| reply["ok"] == true), "{replies:?}");
++        let value = &replies[2]["result"]["value"];
++        let bytes = std::fs::read(dir.path().join("result.png")).unwrap();
++        assert_eq!(value, &json!({"bytes": bytes.len()}));
++        for name in ["result.psd", "result.pcraft"] {
++            assert!(!dir.path().join(name).exists(), "{name}");
++        }
++        let mut decoded = Session::new();
++        photocraft_engine::file_cmds::open_bytes_as(&mut decoded, "result.png", &bytes, Some("png"), None).unwrap();
++        assert_eq!(photocraft_compose::flatten(&decoded.active().unwrap().doc).to_rgba8().pixels, expected);
++
++        // The same steps without the render-only intent still transfer the editable object.
++        let editable = tempfile::tempdir().unwrap();
++        source_png(editable.path());
++        let replies =
++            exchange(editable.path(), &[json!({"command":"begin","id":1}), place.clone(), json!({"command":"finish","id":3,"preferLayeredResult":true})]);
++        assert_eq!(replies[2]["result"]["value"]["resultLayerIndex"], 0, "{replies:?}");
++        assert!(editable.path().join("result.pcraft").exists() && !editable.path().join("result.png").exists());
++
++        for conflicting in [json!({"preferLayeredResult":true}), json!({"releaseLayers":true})] {
++            let refused = tempfile::tempdir().unwrap();
++            source_png(refused.path());
++            let mut finish = json!({"command":"finish","id":3,"renderOnly":true});
++            finish.as_object_mut().unwrap().extend(conflicting.as_object().unwrap().clone());
++            let replies = exchange(refused.path(), &[json!({"command":"begin","id":1}), place.clone(), finish]);
++            assert_eq!(replies[2]["ok"], false, "{replies:?}");
++            assert_eq!(std::fs::read_dir(refused.path()).unwrap().count(), 1, "only the source remains");
++        }
 +    }
 +
 +    #[test]
@@ -2631,6 +2702,111 @@ index 59bd768..7b703a1 100644
 +    }
 +}
 +
+diff --git a/crates/engine/src/cmd/image_cmds.rs b/crates/engine/src/cmd/image_cmds.rs
+index 9eff784..11ce4b6 100644
+--- a/crates/engine/src/cmd/image_cmds.rs
++++ b/crates/engine/src/cmd/image_cmds.rs
+@@ -1213,0 +1214,50 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
++impl Session {
++    /// A merged Image › Duplicate for PluginCraft's visible-composite capture.
++    ///
++    /// Unlike `mergedOnly`, the composite is rendered as Stamp Visible renders it: in bands and in
++    /// the document's own colour model and depth ([`photocraft_compose::flatten_to_surface`]). A
++    /// CMYK or Lab document is not round-tripped through RGB, and no full-size float composite is
++    /// held. The copy has one layer, so a later resize or mode change processes one surface
++    /// instead of every layer. The caller must verify its document guard.
++    pub fn duplicate_plugincraft_composite(&mut self, params: &Value) -> Result<Value> {
++        const CMD: &str = "image.duplicate";
++        if let Some(authorize) = self.authorize {
++            authorize(CMD, params)?;
++        }
++        self.precheck(CMD, params)?;
++        if params.get("mergedOnly").is_some() {
++            return Err(bad(CMD, "a PluginCraft composite is always merged"));
++        }
++        let d = self.active().ok_or(EngineError::NoDocument)?;
++        let source = &d.doc;
++        if !matches!(source.mode, ColorMode::Rgb | ColorMode::Grayscale | ColorMode::Cmyk | ColorMode::Lab) {
++            return Err(bad(CMD, "a PluginCraft composite needs an RGB, Grayscale, CMYK or Lab document"));
++        }
++        let (w, h) = (source.size.width, source.size.height);
++        if u64::from(w) * u64::from(h) > photocraft_compose::MAX_RENDER_PIXELS {
++            return Err(bad(CMD, format!("the document ({w} x {h} px) is too large to duplicate merged")));
++        }
++        let fmt = source.pixel_format();
++        let surf = photocraft_compose::flatten_to_surface(source, fmt, None);
++        // As the merged duplicate: a source with a Background gives one (opaque, locked);
++        // otherwise a plain "Layer 1" that keeps the composite's transparency.
++        let has_background = source.background().is_some();
++        let mut merged = Layer::new(if has_background { "Background" } else { "Layer 1" }, LayerContent::Raster(surf));
++        merged.locks.transparency = has_background;
++        merged.locks.position = has_background;
++        // Layer tiles are shared, so the copy is cheap until its layers are replaced.
++        let mut doc = (**source).clone();
++        doc.layers = vec![merged];
++        doc.id = photocraft_doc::DocId::fresh();
++        doc.name = params.get("name").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("{} copy", source.name));
++        doc.layer_comps.clear();
++        doc.last_applied_comp = None;
++        doc.last_document_state = None;
++        doc.variables = photocraft_doc::Variables::default();
++        reidentify_copied_layers(&mut doc);
++        let name = doc.name.clone();
++        let index = self.add_document(doc, None);
++        Ok(json!({ "document": index, "name": name }))
++    }
++}
++
+diff --git a/crates/engine/src/cmd/image_cmds/tests.rs b/crates/engine/src/cmd/image_cmds/tests.rs
+index 4d0478e..1666ea3 100644
+--- a/crates/engine/src/cmd/image_cmds/tests.rs
++++ b/crates/engine/src/cmd/image_cmds/tests.rs
+@@ -1282,0 +1283,45 @@ fn trim_and_duplicate_merged_on_too_large_document_fail_gracefully_without_panic
++
++/// PluginCraft's visible-composite capture merges in the document's own colour model, like
++/// Stamp Visible, and leaves the source document and its history unchanged.
++#[test]
++fn plugincraft_composite_duplicate_is_one_native_layer() {
++    for (mode, depth) in [("rgb", 8), ("rgb", 16), ("gray", 16), ("cmyk", 8), ("lab", 8), ("rgb", 32)] {
++        let mut s = Session::new();
++        s.execute("file.new", json!({"width": 40, "height": 20, "mode": mode, "depth": depth, "background": "white"})).unwrap();
++        s.execute("layer.new.layer", json!({})).unwrap();
++        s.edit("paint", |doc, active| {
++            let fmt = doc.pixel_format();
++            let l = doc.layer_mut(active.unwrap()).unwrap();
++            let mut px = photocraft_raster::from_rgba(&fmt, [0.9, 0.2, 0.1, 1.0]);
++            px.truncate(fmt.channels());
++            l.surface_mut().unwrap().fill_rect(Rect::new(10, 5, 20, 15), &px);
++            l.opacity = 0.5;
++            l.mask = Some(photocraft_doc::LayerMask::reveal_all());
++            Ok(())
++        })
++        .unwrap();
++        let before = s.active().unwrap().doc.clone();
++        let (rev, steps) = (s.active().unwrap().revision, s.active().unwrap().history.entries().len());
++        let expected = photocraft_compose::flatten_to_surface(&before, before.pixel_format(), None);
++        let reply = s.duplicate_plugincraft_composite(&json!({"name": "Composite"})).unwrap();
++        assert_eq!(reply["document"], 1, "{mode} {depth}");
++        let copy = doc(&s);
++        assert_eq!((copy.name.as_str(), copy.size, copy.mode, copy.depth), ("Composite", before.size, before.mode, before.depth));
++        assert_eq!(copy.layers.len(), 1, "{mode} {depth}");
++        assert_eq!(copy.layers[0].name, "Background");
++        let surface = copy.layers[0].surface().unwrap();
++        for (x, y) in [(0, 0), (15, 10), (39, 19), (10, 5), (19, 14)] {
++            assert_eq!(surface.pixel(x, y), expected.pixel(x, y), "{mode} {depth} at {x},{y}");
++        }
++        let source = &s.documents()[0];
++        assert!(std::sync::Arc::ptr_eq(&source.doc, &before), "{mode} {depth}: source changed");
++        assert_eq!((source.revision, source.history.entries().len()), (rev, steps), "{mode} {depth}");
++    }
++    let mut s = Session::new();
++    s.execute("file.new", json!({"width": 4, "height": 4, "background": "transparent"})).unwrap();
++    assert!(s.duplicate_plugincraft_composite(&json!({"name": "x", "mergedOnly": true})).is_err());
++    let copy = s.duplicate_plugincraft_composite(&json!({"name": "Transparent"})).unwrap();
++    assert_eq!(copy["document"], 1);
++    assert_eq!(doc(&s).layers[0].name, "Layer 1");
++    assert!(!doc(&s).layers[0].locks.transparency);
++}
 diff --git a/crates/engine/src/cmd/layer_copy_cmds.rs b/crates/engine/src/cmd/layer_copy_cmds.rs
 index f8a4f06..d4a373b 100644
 --- a/crates/engine/src/cmd/layer_copy_cmds.rs
@@ -4039,10 +4215,10 @@ index 5d73b00..a370e76 100644
 +            .collect()
 diff --git a/crates/ui-egui/src/control/plugincraft.rs b/crates/ui-egui/src/control/plugincraft.rs
 new file mode 100644
-index 0000000..03c6cde
+index 0000000..073132b
 --- /dev/null
 +++ b/crates/ui-egui/src/control/plugincraft.rs
-@@ -0,0 +1,319 @@
+@@ -0,0 +1,335 @@
 +//! Atomic compare-and-edit handoff for the embedded PluginCraft host.
 +
 +use super::inspect::plugincraft_content_stamps;
@@ -4103,10 +4279,18 @@ index 0000000..03c6cde
 +    let release = params.as_object_mut().and_then(|fields| fields.remove("pluginCraftReleaseLayer"));
 +    let hide = params.as_object_mut().and_then(|fields| fields.remove("pluginCraftHideLayers"));
 +    let unsaved = params.as_object_mut().and_then(|fields| fields.remove("pluginCraftUnsaved"));
++    let composite = params.as_object_mut().and_then(|fields| fields.remove("pluginCraftComposite"));
 +    let guard = match Guard::read(ctx, &req.params) {
 +        Ok(Some(guard)) if req.method == "engine.execute" => guard,
 +        Ok(Some(_)) => return Some(err("PluginCraft command guards require engine.execute.")),
-+        Ok(None) if replace.is_none() && release.is_none() && hide.is_none() && unsaved.is_none() && req.params.get("pluginCraftCommitID").is_none() => {
++        Ok(None)
++            if replace.is_none()
++                && release.is_none()
++                && hide.is_none()
++                && unsaved.is_none()
++                && composite.is_none()
++                && req.params.get("pluginCraftCommitID").is_none() =>
++        {
 +            return None;
 +        }
 +        Ok(None) => return Some(err("This PluginCraft operation requires a document guard.")),
@@ -4127,6 +4311,9 @@ index 0000000..03c6cde
 +    }
 +    if unsaved.as_ref().is_some_and(|v| id != "image.duplicate" || v.as_bool() != Some(true)) {
 +        return Some(err("An unsaved PluginCraft result requires a guarded image duplicate."));
++    }
++    if composite.as_ref().is_some_and(|v| id != "image.duplicate" || v.as_bool() != Some(true) || unsaved.is_some()) {
++        return Some(err("A PluginCraft composite capture requires a guarded image duplicate."));
 +    }
 +    let commit_id = match commit_id(&req.params) {
 +        Ok(commit_id) => commit_id,
@@ -4166,6 +4353,11 @@ index 0000000..03c6cde
 +        }
 +        if let Some(hide) = hide {
 +            let result = app.session.copy_plugincraft_result(params, &hide).map_err(|e| e.to_string())?;
++            app.sync_views();
++            return Ok(result_state(app, ctx, result));
++        }
++        if composite.is_some() {
++            let result = app.session.duplicate_plugincraft_composite(params).map_err(|e| e.to_string())?;
 +            app.sync_views();
 +            return Ok(result_state(app, ctx, result));
 +        }
@@ -4363,10 +4555,10 @@ index 0000000..03c6cde
 +    outcome
 +}
 diff --git a/crates/ui-egui/src/control/tests.rs b/crates/ui-egui/src/control/tests.rs
-index e6191dc..6041908 100644
+index e6191dc..8bc7a0d 100644
 --- a/crates/ui-egui/src/control/tests.rs
 +++ b/crates/ui-egui/src/control/tests.rs
-@@ -10,0 +11,227 @@ fn call(app: &mut PhotocraftApp, ctx: &egui::Context, method: &str, params: Valu
+@@ -10,0 +11,267 @@ fn call(app: &mut PhotocraftApp, ctx: &egui::Context, method: &str, params: Valu
 +fn plugincraft_guard(app: &mut PhotocraftApp, ctx: &egui::Context) -> Value {
 +    let inspected = call(app, ctx, "ui.inspect", json!({}));
 +    let state = &inspected["result"];
@@ -4592,6 +4784,46 @@ index e6191dc..6041908 100644
 +    assert_eq!(reply["ok"], true, "{reply}");
 +    assert_eq!(reply["result"]["pluginCraftState"]["session"]["documents"][1]["dirty"], true);
 +    assert_eq!(call(&mut app, &ctx, "engine.execute", json!({"command": "file.close", "params": {"document": 1, "save": "ask"}}))["ok"], false);
++}
++
++#[test]
++fn plugincraft_composite_capture_requires_a_guarded_duplicate() {
++    let ctx = egui::Context::default();
++    super::plugincraft::enable_for_test(&ctx);
++    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
++    app.run("file.new", json!({"width": 16, "height": 16, "mode": "cmyk"})).unwrap();
++    app.run("layer.new.layer", json!({})).unwrap();
++    let source = app.session.active().unwrap().revision;
++    let unguarded = call(&mut app, &ctx, "engine.execute", json!({"command": "image.duplicate", "params": {"name": "Capture", "pluginCraftComposite": true}}));
++    assert_eq!(unguarded["ok"], false, "{unguarded}");
++    let guard = plugincraft_guard(&mut app, &ctx);
++    for params in
++        [json!({"name": "Capture", "pluginCraftComposite": false}), json!({"name": "Capture", "pluginCraftComposite": true, "pluginCraftUnsaved": true})]
++    {
++        let reply = call(&mut app, &ctx, "engine.execute", json!({"command": "image.duplicate", "params": params, "pluginCraftGuard": guard.clone()}));
++        assert_eq!(reply["ok"], false, "{reply}");
++    }
++    let wrong = call(
++        &mut app,
++        &ctx,
++        "engine.execute",
++        json!({"command": "image.crop", "params": {"x": 0, "y": 0, "width": 4, "height": 4, "pluginCraftComposite": true}, "pluginCraftGuard": guard.clone()}),
++    );
++    assert_eq!(wrong["ok"], false, "{wrong}");
++    assert_eq!(app.session.documents().len(), 1);
++    let reply = call(
++        &mut app,
++        &ctx,
++        "engine.execute",
++        json!({"command": "image.duplicate", "params": {"name": "Capture", "pluginCraftComposite": true}, "pluginCraftGuard": guard}),
++    );
++    assert_eq!(reply["ok"], true, "{reply}");
++    let state = &reply["result"]["pluginCraftState"];
++    assert_eq!(state["session"]["active"], 1);
++    assert_eq!(state["document"]["name"], "Capture");
++    assert_eq!(state["document"]["mode"], "Cmyk");
++    assert_eq!(state["document"]["layers"].as_array().unwrap().len(), 1);
++    assert_eq!(app.session.documents()[0].revision, source);
 +}
 +
 diff --git a/crates/ui-egui/src/file_open.rs b/crates/ui-egui/src/file_open.rs

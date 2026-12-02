@@ -211,6 +211,10 @@
         document.body.append(notice);
         actionError = notice;
     };
+    globalThis.pluginCraftClearActionError = () => {
+        actionError?.remove();
+        actionError = null;
+    };
 
     function fitMinorOverflow() {
         const style = document.createElement('style');

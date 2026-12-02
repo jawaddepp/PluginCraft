@@ -156,6 +156,15 @@ final class NativeActionWorkspace: @unchecked Sendable {
                     try Self.checkFile(file, maxBytes: maxPNGBytes, exactBytes: Int(length))
                     answer.renderedFile = file
                 }
+                if case .boolean(true) = fields["renderOnly"] {
+                    // The host delivers only pixels, so the worker must not spend time or space on layers.
+                    guard answer.renderedFile != nil,
+                          ["resultLayerIndex", "releasedLayerIndices", "psdBytes", "nativeBytes"].allSatisfy({ value[$0] == nil }) else {
+                        throw WorkspaceFailure("The Photoshop worker returned an unexpected layered result.")
+                    }
+                    stop()
+                    return answer
+                }
                 if value["resultLayerIndex"] != nil || value["releasedLayerIndices"] != nil {
                     let layeredFile: URL
                     let size: JSONValue?

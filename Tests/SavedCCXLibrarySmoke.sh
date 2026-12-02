@@ -108,7 +108,48 @@ let isolatedAfter = try isolated.entries()
 precondition(isolatedAfter.map(\.name) == ["Zeta Updated"])
 let isolatedDirectory = isolatedAfter[0].url.deletingLastPathComponent()
 precondition(isolatedDirectory.path.hasSuffix("/Profile/PluginCraft/Saved Plug-ins"))
-print("Saved CCX library verified persistence, original bytes, atomic replacement, and managed removal.")
+
+// Both launchers set the same support folder, so the in-place and separate apps share one library.
+// Plug-ins saved by earlier separate-app builds in its settings folder are imported once.
+let shared = root.appendingPathComponent("Support", isDirectory: true)
+let legacyProfile = shared.appendingPathComponent("PhotoCraft Host/Settings", isDirectory: true)
+let legacyStore = legacyProfile.appendingPathComponent("PluginCraft/Saved Plug-ins", isDirectory: true)
+let inPlace = ["PLUGINCRAFT_SUPPORT_DIR": shared.path]
+let separate = ["PLUGINCRAFT_SUPPORT_DIR": shared.path, "PHOTOCRAFT_CONFIG_DIR": legacyProfile.path]
+try SavedCCXLibrary(directory: legacyStore).save(second, panel: CCXPackage.loadPanel(second))
+try SavedCCXLibrary(directory: legacyStore).save(update, panel: upgradedPanel)
+// The shared library already has an older Zeta. An import must not replace the user's entry.
+try SavedCCXLibrary.current(inPlace).save(concurrentCopy, panel: panel)
+func files(_ directory: URL) throws -> [String: Data] {
+    var result: [String: Data] = [:]
+    for name in try FileManager.default.contentsOfDirectory(atPath: directory.path) {
+        result[name] = try Data(contentsOf: directory.appendingPathComponent(name))
+    }
+    return result
+}
+let legacyBefore = try files(legacyStore)
+let fromSeparate = try SavedCCXLibrary.current(separate).entries()
+precondition(fromSeparate.map { "\($0.name) \($0.version)" } == ["Alpha 1.0.0", "Zeta 1.0.0"], "\(fromSeparate.map(\.name))")
+let fromInPlace = try SavedCCXLibrary.current(inPlace).entries()
+precondition(fromInPlace.map(\.url) == fromSeparate.map(\.url))
+let sharedStore = shared.resolvingSymlinksInPath().appendingPathComponent("Saved Plug-ins").path + "/"
+precondition(fromInPlace.allSatisfy { $0.url.path.hasPrefix(sharedStore) }, "\(fromInPlace.map(\.url.path))")
+do { let ok = try files(legacyStore) == legacyBefore; precondition(ok, "The import changed the earlier library.") }
+do { let ok = try SavedCCXLibrary.current(inPlace).load(fromInPlace[1]).fingerprint == panel.fingerprint; precondition(ok) }
+// Removing an imported plug-in is not undone by the next launch of the separate app.
+try SavedCCXLibrary.current(separate).remove(fromSeparate[0])
+do { let ok = try SavedCCXLibrary.current(separate).entries().map(\.name) == ["Zeta"]; precondition(ok) }
+do { let ok = try SavedCCXLibrary.current(inPlace).entries().map(\.name) == ["Zeta"]; precondition(ok) }
+do { let ok = try files(legacyStore) == legacyBefore; precondition(ok) }
+// Concurrent first launches import once and leave complete packages.
+let raceRoot = root.appendingPathComponent("Race", isDirectory: true)
+let raceLegacy = raceRoot.appendingPathComponent("Profile", isDirectory: true)
+try SavedCCXLibrary(directory: raceLegacy.appendingPathComponent("PluginCraft/Saved Plug-ins")).save(second, panel: CCXPackage.loadPanel(second))
+let raceEnvironment = ["PLUGINCRAFT_SUPPORT_DIR": raceRoot.appendingPathComponent("Shared").path, "PHOTOCRAFT_CONFIG_DIR": raceLegacy.path]
+DispatchQueue.concurrentPerform(iterations: 6) { _ in
+    precondition(try! SavedCCXLibrary.current(raceEnvironment).entries().map(\.name) == ["Alpha"])
+}
+print("Saved CCX library verified persistence, original bytes, atomic replacement, managed removal, and one library for both launchers with a one-time, non-destructive import.")
 SWIFT
 
 xcrun swiftc -swift-version 6 -warnings-as-errors Sources/CCXPackage.swift Sources/SavedCCXLibrary.swift \

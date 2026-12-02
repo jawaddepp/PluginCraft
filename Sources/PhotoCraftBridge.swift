@@ -37,6 +37,7 @@ struct PhotoCraftBridge {
         if let maxPixels, maxPixels < 1 { throw BridgeFailure("The filter's pixel limit is invalid.") }
         let fitsWorkspace = original.size[1] <= NativeActionWorkspace.maxPixels / original.size[0]
         let source: (id: UInt64?, name: String)?
+        var compositeReason: String?
         do {
             let layer = try initial.validateSource(allowsEditable: allowsEditable)
             if allowsEditable, !fitsWorkspace, initial.layer(layer.id)?["kind"] as? String == "Smart Object" {
@@ -45,6 +46,7 @@ struct PhotoCraftBridge {
             source = layer
         } catch is BridgeFailure where initial.supportsGuards && allowsCompositePreview {
             source = nil
+            compositeReason = initial.compositeReason(allowsEditable: allowsEditable, fitsWorkspace: fitsWorkspace)
         }
         let usesComposite = source == nil
         let maxPixels = if usesComposite, allowsEditable {
@@ -87,7 +89,7 @@ struct PhotoCraftBridge {
                                    resolution: (initial.document["resolution"] as? Double).flatMap { $0.isFinite && $0 > 0 ? $0 : nil },
                                    sourceName: source?.name ?? "Visible composite", sourceZoom: initial.zoom,
                                    resultName: "\(source?.name ?? original.name) — \(filterName)\(reducedLabel)",
-                                   usesComposite: usesComposite,
+                                   compositeReason: compositeReason,
                                    supportsEditable: allowsEditable && initial.supportsGuards && exactSource)
 
         try exportLayer(sourceLayerID, from: original, format: format, size: processingSize, region: region,
@@ -124,15 +126,23 @@ struct PhotoCraftBridge {
         private let processingSize: [Int]
         private let region: FilterRegion?
         var sourceContext: (label: String, help: String)? {
-            if usesComposite {
-                return ("Visible composite", "Filters use a snapshot of the visible layers and open a separate RGB document.")
+            if let compositeReason {
+                return ("Visible composite", Self.compositeHelp(reason: compositeReason))
             }
             return region.map { ("Layer region", "Effects are limited to \($0.size[0]) × \($0.size[1]) px at X \($0.x), Y \($0.y).") }
+        }
+
+        /// The panel's help text for a visible-composite capture. Keep it in sync with the README.
+        static func compositeHelp(reason: String) -> String {
+            "PluginCraft is using the visible composite because \(reason). Apply opens the filtered snapshot as a separate RGB document " +
+                "and leaves the original layers unchanged. Applying again replaces that document unless you have edited or saved it. " +
+                "Downloaded assets are placed in the original document."
         }
         private let format: FilterDocumentFormat
         private let exactSource: Bool
         private let resultName: String
-        let usesComposite: Bool
+        private let compositeReason: String?
+        var usesComposite: Bool { compositeReason != nil }
         let supportsEditable: Bool
         private let applyLock = NSLock()
         // These values change only while applyLock is held.
@@ -140,12 +150,14 @@ struct PhotoCraftBridge {
         private var lastResult: UInt64?
         private var editableLayerID: UInt64?
         private var nativeSource: NativeActionWorkspace.Source?
+        // The separate RGB document from the latest composite Apply, as PluginCraft left it.
+        private var compositeResult: PhotoCraftTab?
         fileprivate var initialPSD: URL { folder.appendingPathComponent("initial.psd") }
 
         fileprivate init(bridge: PhotoCraftBridge, folder: URL, original: PhotoCraftTab, layerID: UInt64?,
                          processingSize: [Int], region: FilterRegion?, format: FilterDocumentFormat, exactSource: Bool,
                          resolution: Double?, sourceName: String, sourceZoom: Double?, resultName: String,
-                         usesComposite: Bool, supportsEditable: Bool) {
+                         compositeReason: String?, supportsEditable: Bool) {
             self.bridge = bridge
             self.folder = folder
             self.baseline = original
@@ -159,7 +171,7 @@ struct PhotoCraftBridge {
             documentName = original.name
             self.sourceZoom = sourceZoom
             self.resultName = resultName
-            self.usesComposite = usesComposite
+            self.compositeReason = compositeReason
             self.supportsEditable = supportsEditable
             input = folder.appendingPathComponent("source.png")
             output = folder.appendingPathComponent("result.png")
@@ -216,12 +228,19 @@ struct PhotoCraftBridge {
             try control.requireIdleActions()
             let current: PhotoCraftSnapshot
             if preservingSource {
-                current = try control.snapshot()
-                guard try current.requireActive().identifiesSameDocument(as: baseline) else {
+                let active = try control.snapshot()
+                let shown = try active.requireActive()
+                if shown.identifiesSameDocument(as: baseline) {
+                    current = active
+                } else if let compositeResult, shown.identifiesSameDocument(as: compositeResult) {
+                    // Apply showed PluginCraft's own separate result. Assets belong in the original.
+                    current = try control.activateOriginal(baseline, layerID: nil, lastResult: nil, requiresFilterSource: false)
+                } else {
                     throw BridgeFailure("Return to the document where you opened the panel before placing an asset.")
                 }
             } else if let existingEffect {
-                current = try control.activateOriginal(baseline, layerID: existingEffect, lastResult: nil, allowsEditable: true)
+                current = try control.activateOriginal(baseline, layerID: existingEffect, lastResult: nil, allowsEditable: true,
+                                                       requiresOriginalVersion: true)
                 guard try current.requireActive().identifiesOriginalVersion(as: baseline) else {
                     throw BridgeFailure("The Smart Object changed in PhotoCraft. Reopen the panel to edit the current version.")
                 }
@@ -239,7 +258,7 @@ struct PhotoCraftBridge {
             var retained = false
             defer { if !retained { try? FileManager.default.removeItem(at: staged) } }
 
-            let response = try control.guardedCall("app.open", ["path": staged.path], active: target, layer: current.activeLayer)
+            let response = try control.openScratch(staged, active: target, layer: current.activeLayer)
             let resultPath = response["path"] as? String ?? staged.resolvingSymlinksInPath().path
             let imported = try control.state(after: response)
             let scratch = imported.active?.path == resultPath ? imported.active : nil
@@ -296,16 +315,10 @@ struct PhotoCraftBridge {
             let control = try PhotoCraftControl(port: bridge.port, tokenFile: bridge.tokenFile,
                                                 allowsLegacyControl: bridge.allowsLegacyControl)
             try control.requireIdleActions()
-            let current = if usesComposite {
-                try control.activateOriginal(baseline, layerID: nil, lastResult: nil, requiresFilterSource: false)
-            } else {
-                try bridge.verifiedTarget(baseline, layerID: layerID, lastResult: lastResult,
-                                          input: input, exactSource: exactSource, region: region, using: control)
-            }
+            if usesComposite { return try applyComposite(using: control) }
+            let current = try bridge.verifiedTarget(baseline, layerID: layerID, lastResult: lastResult,
+                                                    input: input, exactSource: exactSource, region: region, using: control)
             let target = try current.requireActive()
-            if usesComposite, !target.identifiesOriginalVersion(as: baseline) {
-                throw BridgeFailure("The visible composite changed while the plug-in was open. Reopen it to capture the updated document.")
-            }
             guard try current.filterFormat() == format, (current.document["resolution"] as? Double) == resolution else {
                 throw BridgeFailure("The source document format changed. Open the filter again.")
             }
@@ -317,7 +330,7 @@ struct PhotoCraftBridge {
             var colorDraft: PhotoCraftTab?
             var colorLayer: UInt64?
             defer { control.closeScratch(colorDraft) }
-            let deliversSeparateDocument = usesComposite || !format.supportsLayers
+            let deliversSeparateDocument = !format.supportsLayers
             if !deliversSeparateDocument, format.needsLinearResult {
                 let (draft, id, _) = try bridge.duplicateLayer(layerID, from: target, selected: current.activeLayer,
                                                               named: colorDraftName, format: format, using: control)
@@ -328,7 +341,7 @@ struct PhotoCraftBridge {
                 colorDraft = try control.editScratch(working, layer: id, "image.mode.bits16").requireActive()
             }
 
-            let response = try control.guardedCall("app.open", ["path": output.path], documents: [target],
+            let response = try control.openScratch(output, documents: [target],
                                                    active: colorDraft ?? target, layer: colorLayer ?? current.activeLayer)
             let resultPath = response["path"] as? String ?? output.resolvingSymlinksInPath().path
             var scratchResult: PhotoCraftTab?
@@ -382,6 +395,49 @@ struct PhotoCraftBridge {
             }
             baseline = edited
             lastResult = copiedLayer
+        }
+
+        /// Opens the filtered composite as a separate RGB document. The original document only
+        /// needs to be unchanged, so a stale result is refused before any tab changes, and the
+        /// tab the user is viewing stays active until the new result opens.
+        private func applyComposite(using control: PhotoCraftControl) throws {
+            let current = try control.snapshot()
+            guard !current.hasDialog else {
+                throw BridgeFailure("Close the open PhotoCraft dialog before applying the filter.")
+            }
+            let candidates = current.tabs.filter { $0.identifiesSameDocument(as: baseline) }
+            guard candidates.count == 1, let target = candidates.first else {
+                throw BridgeFailure("The document where you opened the panel is no longer open. Reopen the plug-in on the current document.")
+            }
+            guard target.identifiesOriginalVersion(as: baseline) else {
+                throw BridgeFailure("The visible composite changed while the plug-in was open. Reopen it to capture the updated document.")
+            }
+            guard let shown = current.active else { throw BridgeFailure("Open the document where you opened the panel.") }
+            let response = try control.openScratch(output, documents: [target], active: shown, layer: current.activeLayer)
+            let resultPath = response["path"] as? String ?? output.resolvingSymlinksInPath().path
+            var scratchResult: PhotoCraftTab?
+            defer { control.closeScratch(scratchResult) }
+            let ready = try control.state(after: response)
+            if ready.active?.path == resultPath { scratchResult = ready.active }
+            guard let result = ready.active, result.path == resultPath, result.size == processingSize,
+                  let resultLayer = ready.activeLayer, ready.tabs.contains(target) else {
+                throw BridgeFailure("PhotoCraft could not open the filtered composite.")
+            }
+            let workingResult = processingSize == target.size ? result :
+                try control.resizeScratch(result, layer: resultLayer, to: target.size)
+            scratchResult = workingResult
+            let delivered = try control.guardedCommand("image.duplicate", ["name": resultName, "pluginCraftUnsaved": true],
+                                                       documents: [target], active: workingResult, layer: resultLayer,
+                                                       commitID: UUID())
+            let finished = try control.state(after: delivered)
+            guard let created = finished.active, created.name == resultName, created.dirty,
+                  created.openStamp != workingResult.openStamp, created.path == nil, created.size == target.size else {
+                throw BridgeFailure("PhotoCraft could not confirm the separate RGB result document.")
+            }
+            // Replace the previous result only while it is exactly as PluginCraft left it.
+            let previous = compositeResult
+            compositeResult = created
+            control.closeScratch(previous)
         }
     }
 
@@ -482,14 +538,22 @@ struct PhotoCraftBridge {
     private func duplicateLayer(_ layerID: UInt64?, from original: PhotoCraftTab, selected: UInt64?,
                                 named name: String, format: FilterDocumentFormat, using control: PhotoCraftControl,
                                 compositeSize: [Int]? = nil) throws -> (PhotoCraftTab, UInt64?, [String: Any]?) {
-        let duplicate = if format.supportsLayers, let layerID {
-            try control.guardedCommand("layer.duplicate", ["layer": layerID, "document": "new", "documentName": name],
-                                       active: original, layer: selected)
-        } else {
-            // Reduced previews resize the layer stack before rendering to bound compositing memory.
-            // Other modes keep their original colour data for the export conversion.
-            try control.guardedCommand("image.duplicate", ["name": name, "mergedOnly": compositeSize == original.size && format.mode == "Rgb"],
-                                       active: original, layer: selected)
+        let duplicate: [String: Any]
+        do {
+            duplicate = if format.supportsLayers, let layerID {
+                try control.guardedCommand("layer.duplicate", ["layer": layerID, "document": "new", "documentName": name],
+                                           active: original, layer: selected)
+            } else if compositeSize != nil, format.mergesNativeComposite {
+                // One merged layer in the document's own colour model, rendered in bands. The
+                // later resize and conversions then process one surface instead of every layer.
+                try control.guardedCommand("image.duplicate", ["name": name, "pluginCraftComposite": true],
+                                           active: original, layer: selected)
+            } else {
+                try control.guardedCommand("image.duplicate", ["name": name], active: original, layer: selected)
+            }
+        } catch {
+            control.closeUnconfirmedScratch(named: name)
+            throw error
         }
         let draft = try control.state(after: duplicate)
         let failure = BridgeFailure("The active document changed during the handoff. Run the filter again.")
@@ -603,6 +667,9 @@ private struct FilterDocumentFormat: Equatable {
     let depth: Int
 
     var supportsLayers: Bool { ["Rgb", "Grayscale", "Cmyk", "Lab"].contains(mode) }
+    /// Whether a merged composite in the document's own model keeps the colours of PhotoCraft's
+    /// RGB export. CMYK composites on its inks, which differs, so its layers convert one by one.
+    var mergesNativeComposite: Bool { ["Rgb", "Grayscale", "Lab"].contains(mode) }
     var needsLinearResult: Bool { depth == 32 && (mode == "Rgb" || mode == "Grayscale") }
 }
 
@@ -711,6 +778,41 @@ private struct PhotoCraftSnapshot {
         return format
     }
 
+    /// Why `validateSource` refused the selection, phrased to follow "because".
+    func compositeReason(allowsEditable: Bool, fitsWorkspace: Bool) -> String {
+        if document["quickMask"] as? Bool == true { return "Quick Mask is on" }
+        if document["hasSelection"] as? Bool == true { return "the canvas has an active selection" }
+        let channels = document["channels"] as? [String: Any]
+        if (channels?["target"] as? [String: Any])?["kind"] as? String != "composite" || !(channels?["selectedColors"] is NSNull) {
+            return "a single channel or mask is targeted instead of the colour composite"
+        }
+        guard let activeLayer else { return "no layer is selected" }
+        if (document["selectedLayers"] as? [UInt64])?.count ?? 0 > 1 { return "several layers are selected" }
+        let layers = topLevelLayers
+        guard let index = layers.firstIndex(where: { $0["id"] as? UInt64 == activeLayer }) else {
+            return layer(activeLayer, includingGroups: true) == nil ? "no layer is selected" : "the selected layer is inside a group"
+        }
+        let row = layers[index]
+        let kind = row["kind"] as? String ?? "Layer"
+        if kind == "Smart Object" {
+            guard allowsEditable else { return "the selected layer is a Smart Object" }
+            if (row["smartSource"] as? [String: Any])?["kind"] as? String != "embedded" {
+                return "the selected Smart Object is linked rather than embedded"
+            }
+            if document["mode"] as? String != "Rgb" || document["depth"] as? Int != 8 {
+                return "Smart Object editing needs an 8-bit RGB document"
+            }
+            if !fitsWorkspace {
+                return "the canvas is larger than \(NativeActionWorkspace.maxPixels.formatted()) pixels, the limit for Smart Object editing"
+            }
+            return "the selected Smart Object cannot be edited directly"
+        }
+        if kind == "Group" { return "a group is selected" }
+        if kind != "Pixel" { return "the selected layer is not a pixel layer" }
+        if row["visible"] as? Bool != true { return "the selected layer is hidden" }
+        return "the selected layer has a mask, clipping, layer effects, or non-Normal blending or opacity"
+    }
+
     func validateSource(layerID: UInt64? = nil, lastResult: UInt64? = nil,
                         allowsEditable: Bool = false) throws -> (id: UInt64?, name: String) {
         let format = try filterFormat()
@@ -761,6 +863,11 @@ private struct PhotoCraftSnapshot {
     }
 }
 
+extension PhotoCraftBridge {
+    /// Seconds to wait for each PhotoCraft control reply. Tests shorten it to simulate a lost reply.
+    nonisolated(unsafe) static var replyTimeout = 65
+}
+
 private final class PhotoCraftControl {
     private var fd: Int32
     private var nextID = 0
@@ -769,6 +876,10 @@ private final class PhotoCraftControl {
     private let tokenFile: URL
     private let allowsLegacyControl: Bool
     private var supportsGuards: Bool?
+    /// A reply was lost or arrived out of order, so later replies on this socket can't be matched.
+    private var desynchronized = false
+    /// A scratch edit whose reply was lost. PhotoCraft may still have completed it.
+    private var uncertainEdit: PhotoCraftTab?
 
     init(port: UInt16, tokenFile: URL, allowsLegacyControl: Bool) throws {
         self.port = port
@@ -789,7 +900,7 @@ private final class PhotoCraftControl {
         fd = socket
         do {
             var enabled: Int32 = 1
-            var timeout = timeval(tv_sec: 65, tv_usec: 0)
+            var timeout = timeval(tv_sec: max(1, PhotoCraftBridge.replyTimeout), tv_usec: 0)
             guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout.size(ofValue: enabled))) == 0,
                   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout))) == 0,
                   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout))) == 0 else {
@@ -847,10 +958,26 @@ private final class PhotoCraftControl {
     }
 
     func call(_ method: String, _ params: [String: Any] = [:]) throws -> [String: Any] {
+        guard !desynchronized else {
+            throw BridgeConnectionFailure("The local connection to PhotoCraft was interrupted.")
+        }
         nextID += 1
         var request = try JSONSerialization.data(withJSONObject: ["id": nextID, "method": method, "params": params])
         request.append(10)
-        try request.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+        let reply: [String: Any]
+        do {
+            reply = try exchange(request)
+        } catch {
+            desynchronized = true
+            throw error
+        }
+        guard reply["ok"] as? Bool == true else {
+            throw BridgeFailure(reply["error"] as? String ?? "PhotoCraft could not complete \(method).")
+        }
+        return reply["result"] as? [String: Any] ?? [:]
+    }
+
+    private func exchange(_ request: Data) throws -> [String: Any] {        try request.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
             guard let start = bytes.baseAddress else { return }
             var offset = 0
             while offset < bytes.count {
@@ -879,10 +1006,7 @@ private final class PhotoCraftControl {
               reply["id"] as? Int == nextID else {
             throw BridgeFailure("PhotoCraft returned an unexpected control reply.")
         }
-        guard reply["ok"] as? Bool == true else {
-            throw BridgeFailure(reply["error"] as? String ?? "PhotoCraft could not complete \(method).")
-        }
-        return reply["result"] as? [String: Any] ?? [:]
+        return reply
     }
 
     func command(_ command: String, _ params: [String: Any] = [:]) throws -> [String: Any] {
@@ -947,6 +1071,7 @@ private final class PhotoCraftControl {
             swap(&fd, &retry.fd)
             swap(&nextID, &retry.nextID)
             swap(&pending, &retry.pending)
+            swap(&desynchronized, &retry.desynchronized)
             return try call(name, guarded)
         }
     }
@@ -959,7 +1084,8 @@ private final class PhotoCraftControl {
     }
 
     func activateOriginal(_ original: PhotoCraftTab, layerID: UInt64?, lastResult: UInt64?,
-                          allowsEditable: Bool = false, requiresFilterSource: Bool = true) throws -> PhotoCraftSnapshot {
+                          allowsEditable: Bool = false, requiresFilterSource: Bool = true,
+                          requiresOriginalVersion: Bool = false) throws -> PhotoCraftSnapshot {
         let current = try snapshot()
         guard !current.hasDialog else {
             throw BridgeFailure("A PhotoCraft dialog interrupted Apply. Close it and run the filter again.")
@@ -967,6 +1093,10 @@ private final class PhotoCraftControl {
         let candidates = current.tabs.filter { $0.identifiesSameDocument(as: original) }
         guard candidates.count == 1, let target = candidates.first else {
             throw BridgeFailure("PhotoCraft could not verify the original document. Open the filter again to use the current layer.")
+        }
+        // Refuse a stale result before switching away from the tab the user is viewing.
+        guard !requiresOriginalVersion || target.identifiesOriginalVersion(as: original) else {
+            throw BridgeFailure("The document changed in PhotoCraft. Reopen the panel to use the current version.")
         }
         let confirmed = if current.active == target { current } else {
             try state(after: guardedCommand("document.activate", ["document": target.index],
@@ -982,13 +1112,54 @@ private final class PhotoCraftControl {
         return confirmed
     }
 
+    /// Opens a file from PluginCraft's private folder as a temporary document.
+    func openScratch(_ file: URL, documents: [PhotoCraftTab] = [], active: PhotoCraftTab, layer: UInt64?) throws -> [String: Any] {
+        do {
+            return try guardedCall("app.open", ["path": file.path], documents: documents, active: active, layer: layer)
+        } catch {
+            closeUnconfirmedScratch(path: file.path)
+            throw error
+        }
+    }
+
+    /// Closes a temporary document only while it is exactly as PluginCraft last left it. After a
+    /// lost reply, cleanup uses a new connection and also accepts the one edit that was in flight.
     func closeScratch(_ scratch: PhotoCraftTab?) {
-        guard let scratch, let current = try? snapshot(), !current.hasDialog,
-              let owned = current.tabs.first(where: {
-                  $0.identifiesOriginalVersion(as: scratch) && $0.revision == scratch.revision && $0.dirty == scratch.dirty
-              }) else { return }
-        _ = try? guardedCommand("file.close", ["document": owned.index, "save": owned.dirty ? "discard" : "ask"],
-                                documents: [owned])
+        guard let scratch, let control = cleanupConnection() else { return }
+        let edited = uncertainEdit.flatMap { $0.openStamp == scratch.openStamp && desynchronized ? $0 : nil }
+        control.closeOwned { tab in
+            if tab.identifiesOriginalVersion(as: scratch) && tab.revision == scratch.revision && tab.dirty == scratch.dirty {
+                return true
+            }
+            guard let edited, let stamp = edited.openStamp else { return false }
+            return tab.openStamp == stamp && tab.name == edited.name && tab.path == edited.path && tab.revision == edited.revision + 1
+        }
+    }
+
+    /// Closes a temporary document whose creating command's reply was lost. Only PluginCraft's
+    /// own command can create a tab with this unique name or a path in its private folder, and
+    /// PhotoCraft's first revision means nothing has edited it since it opened.
+    func closeUnconfirmedScratch(named name: String? = nil, path: String? = nil) {
+        guard desynchronized, name != nil || path != nil, let control = cleanupConnection() else { return }
+        let resolved = path.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
+        control.closeOwned { tab in
+            guard tab.revision == 1 else { return false }
+            if let name, tab.name == name, tab.path == nil { return true }
+            return resolved != nil && tab.path.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path } == resolved
+        }
+    }
+
+    private func cleanupConnection() -> PhotoCraftControl? {
+        guard desynchronized else { return self }
+        return try? PhotoCraftControl(port: port, tokenFile: tokenFile, allowsLegacyControl: allowsLegacyControl)
+    }
+
+    private func closeOwned(where owned: (PhotoCraftTab) -> Bool) {
+        guard let current = try? snapshot(), !current.hasDialog else { return }
+        let matches = current.tabs.filter(owned)
+        guard matches.count == 1, let tab = matches.first else { return }
+        _ = try? guardedCommand("file.close", ["document": tab.index, "save": tab.dirty ? "discard" : "ask"],
+                                documents: [tab])
     }
 
     func cropScratch(_ scratch: PhotoCraftTab, layer: UInt64?, to region: FilterRegion) throws -> PhotoCraftTab {
@@ -1005,7 +1176,10 @@ private final class PhotoCraftControl {
     func editScratch(_ scratch: PhotoCraftTab, layer: UInt64?, _ method: String,
                      _ args: [String: Any] = [:], newSize: [Int]? = nil,
                      replacesLayer: Bool = false) throws -> PhotoCraftSnapshot {
-        let response = try state(after: guardedCommand(method, args, active: scratch, layer: layer))
+        uncertainEdit = scratch
+        let reply = try guardedCommand(method, args, active: scratch, layer: layer)
+        uncertainEdit = nil
+        let response = try state(after: reply)
         guard let updated = response.active, updated.index == scratch.index, updated.name == scratch.name,
               updated.path == scratch.path, updated.openStamp == scratch.openStamp,
               updated.size == (newSize ?? scratch.size), updated.revision == scratch.revision + 1,

@@ -94,12 +94,10 @@ import contextlib
 import errno
 import os
 from pathlib import Path
-import shutil
 import socket
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 
 launcher, work = map(Path, sys.argv[1:])
@@ -114,9 +112,13 @@ with contextlib.ExitStack() as stack:
             if error.errno != errno.EADDRINUSE:
                 raise
     log = work / "launcher.log"
+    temporary = work / "LauncherTemp"
+    temporary.mkdir(mode=0o700)
+    # Isolate the support folder and temporary folder as well as PhotoCraft's settings.
+    environment = {**os.environ, "PHOTOCRAFT_CONFIG_DIR": str(work / "LauncherSettings"),
+                   "PLUGINCRAFT_SUPPORT_DIR": str(work / "LauncherSupport"), "TMPDIR": str(temporary)}
     with log.open("w") as output:
-        editor = subprocess.Popen([launcher, "--new-instance"], stdout=output, stderr=output,
-                                  env={**os.environ, "PHOTOCRAFT_CONFIG_DIR": str(work / "LauncherSettings")})
+        editor = subprocess.Popen([launcher, "--new-instance"], stdout=output, stderr=output, env=environment)
         try:
             deadline = time.monotonic() + 35
             while time.monotonic() < deadline and editor.poll() is None:
@@ -130,13 +132,14 @@ with contextlib.ExitStack() as stack:
                 time.sleep(0.1)
             assert editor.poll() is None and token_file is not None and address is not None, log.read_text()
             exchange = token_file.parent.resolve()
-            assert exchange.parent == Path(tempfile.gettempdir()).resolve() and exchange.name.startswith("plugincraft-host."), exchange
+            assert exchange.parent == temporary.resolve() and exchange.name.startswith("plugincraft-host."), exchange
             port_file = exchange / "control-port"
             port = int(port_file.read_text())
             assert port == int(address) and 0 < port < 65536 and port not in (48281, 48282), port
             assert all(not (stat.S_IMODE(path.stat().st_mode) & 0o077) for path in (exchange, port_file, token_file))
             with socket.create_connection(("127.0.0.1", port), timeout=3):
                 pass
+            assert exchange.is_dir() and editor.poll() is None
         finally:
             if editor.poll() is None:
                 editor.terminate()
@@ -145,11 +148,13 @@ with contextlib.ExitStack() as stack:
                 except subprocess.TimeoutExpired:
                     editor.kill()
                     editor.wait()
-            if token_file is not None:
-                exchange = token_file.parent.resolve()
-                if exchange.parent == Path(tempfile.gettempdir()).resolve() and exchange.name.startswith("plugincraft-host."):
-                    shutil.rmtree(exchange)
-print("PhotoCraft launched with a private dynamic control port while both former ports were occupied.")
+        # The launcher removes its own exchange folder once the editor has exited.
+        deadline = time.monotonic() + 10
+        while exchange.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not exchange.exists(), "The launcher left its exchange folder after the editor quit."
+        assert list(temporary.iterdir()) == [], list(temporary.iterdir())
+print("PhotoCraft launched with a private dynamic control port while both former ports were occupied, and its exchange folder was removed after it quit.")
 PY
 "$source_root/Tests/PhotoCraftBridgeSmoke.sh" "$target/Contents/MacOS/PhotoCraft"
 

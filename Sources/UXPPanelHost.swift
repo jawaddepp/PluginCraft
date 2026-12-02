@@ -634,6 +634,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private func finishCommit(_ replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
         guard let rgba = commitBuffer, rgba.count == pixels.count else {
             commitBuffer = nil
+            showActionFailure("Apply returned an incomplete image.")
             replyHandler(nil, "Apply returned an incomplete image.")
             return
         }
@@ -653,7 +654,9 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         }, replyHandler: replyHandler)
     }
 
-    private func deliverToEditor(_ delivery: @escaping @Sendable () throws -> JSONValue,
+    /// Every failure to update the editor shows its reason in the panel, because a plug-in may
+    /// ignore the rejected promise. The panel keeps its settings, so Apply can be retried.
+    private func deliverToEditor(_ delivery: @escaping @Sendable () throws -> JSONValue, failureTitle: String? = nil,
                                  replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
         applyInFlight = true
         DispatchQueue.global(qos: .userInitiated).async {
@@ -663,6 +666,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                 switch outcome {
                 case .success(let value):
                     do {
+                        self.clearActionFailure()
                         replyHandler(try Self.bridgeValue(value), nil)
                         if case .object(let result) = value, case .boolean(true) = result["releasedLayers"] {
                             // The capture belongs to the former Smart Object. A new panel
@@ -671,7 +675,9 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                         }
                     }
                     catch { replyHandler(nil, error.localizedDescription) }
-                case .failure(let error): replyHandler(nil, error.localizedDescription)
+                case .failure(let error):
+                    if !self.finished { self.showActionFailure(error.localizedDescription, title: failureTitle) }
+                    replyHandler(nil, error.localizedDescription)
                 }
                 if let finish = self.pendingFinish {
                     self.pendingFinish = nil
@@ -744,10 +750,18 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             case "begin", "finish":
                 guard pixelUpload == nil else { throw PanelError("There is an incomplete Photoshop pixel write.") }
                 if command == "finish" {
-                    fields["preferLayeredResult"] = .boolean(supportsEditable && (!usesComposite || placingAsset))
-                    if !usesComposite, !placingAsset, parameters["releaseLayers"] as? Bool == true {
-                        fields["releaseLayers"] = .boolean(true)
+                    if usesComposite, !placingAsset {
+                        // A composite Apply opens a separate RGB document from the rendered pixels.
+                        fields["renderOnly"] = .boolean(true)
+                    } else {
+                        fields["preferLayeredResult"] = .boolean(supportsEditable)
+                        if !placingAsset, parameters["releaseLayers"] as? Bool == true {
+                            fields["releaseLayers"] = .boolean(true)
+                        }
                     }
+                } else {
+                    // A new operation replaces the notice from an earlier failure.
+                    clearActionFailure()
                 }
             case "step":
                 guard pixelUpload == nil else { throw PanelError("There is an incomplete Photoshop pixel write.") }
@@ -831,7 +845,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                                 }
                                 self.deliverToEditor({
                                     try withExtendedLifetime(workspace) { try applyActionResult(answer, placingAsset) }
-                                }, replyHandler: replyHandler)
+                                }, failureTitle: placingAsset ? "\(self.panel.name) could not place the asset" : nil,
+                                   replyHandler: replyHandler)
                             case "readPixels":
                                 self.actionPixels = answer.pixels
                                 replyHandler(answer.result?.value ?? NSNull(), nil)
@@ -844,12 +859,14 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                             }
                         } catch {
                             self.clearActionWorkspace()
+                            self.showActionFailure(error.localizedDescription)
                             replyHandler(nil, error.localizedDescription)
                         }
                     }
                 }
             }
         } catch {
+            showActionFailure(error.localizedDescription)
             replyHandler(nil, error.localizedDescription)
         }
     }
@@ -858,10 +875,15 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         try JSONSerialization.jsonObject(with: JSONEncoder().encode(value), options: [.fragmentsAllowed])
     }
 
-    private func showActionFailure(_ message: String) {
+    private func showActionFailure(_ message: String, title: String? = nil) {
         webView?.callAsyncJavaScript("globalThis.pluginCraftShowActionError(title, message)",
-            arguments: ["title": "\(panel.name) could not finish Apply", "message": String(message.prefix(480))],
+            arguments: ["title": title ?? "\(panel.name) could not finish Apply", "message": String(message.prefix(480))],
             in: nil, in: .page, completionHandler: nil)
+    }
+
+    private func clearActionFailure() {
+        webView?.callAsyncJavaScript("globalThis.pluginCraftClearActionError?.()", arguments: [:],
+                                     in: nil, in: .page, completionHandler: nil)
     }
 
     private func workspacePixels(_ p: [String: Any]) throws -> Any {
@@ -919,6 +941,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             guard !applyInFlight, !actionInFlight, actionWorkspace == nil, commitBuffer == nil else {
                 throw PanelError("An Apply operation is already in progress.")
             }
+            clearActionFailure()
             commitBuffer = Data(capacity: pixels.count)
         case "commitChunk":
             guard let offset = p["offset"] as? Int, offset == commitBuffer?.count,
@@ -1353,8 +1376,9 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     }
 
     private func pluginSupportDirectory() throws -> URL {
-        try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-            .appendingPathComponent("PluginCraft", isDirectory: true)
+        let directory = PluginCraftSupport.directory()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return directory
     }
 
     private func chunk(_ data: Data, _ parameters: [String: Any]) throws -> [String: Any] {
