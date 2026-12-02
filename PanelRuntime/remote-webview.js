@@ -61,37 +61,74 @@
         if (node.style.getPropertyValue(property) !== css) node.style.setProperty(property, css);
     }
 
+    function boxScale(node, rect) {
+        return {x: rect.width / (node.offsetWidth || rect.width || 1),
+            y: rect.height / (node.offsetHeight || rect.height || 1)};
+    }
+
+    function innerCorners(style, rect, scale, inset) {
+        const corners = ['TopLeft', 'TopRight', 'BottomRight', 'BottomLeft'].map(name => {
+            const [x, y = x] = style[`border${name}Radius`].split(/\s+/);
+            const radius = (value, extent, axis) => {
+                const number = parseFloat(value) || 0;
+                return value.endsWith('%') ? extent * number / 100 : number * axis;
+            };
+            return [radius(x, rect.width, scale.x), radius(y, rect.height, scale.y)];
+        });
+        const [[tlX, tlY], [trX, trY], [brX, brY], [blX, blY]] = corners;
+        const fit = Math.min(1, rect.width / (tlX + trX), rect.width / (blX + brX),
+            rect.height / (tlY + blY), rect.height / (trY + brY));
+        const insets = [[inset.left, inset.top], [inset.right, inset.top],
+            [inset.right, inset.bottom], [inset.left, inset.bottom]];
+        return corners.flatMap(([x, y], index) => {
+            const rx = Math.max(0, x * fit - insets[index][0]);
+            const ry = Math.max(0, y * fit - insets[index][1]);
+            return rx && ry ? [rx, ry] : [0, 0];
+        });
+    }
+
     function geometry(node) {
         const computed = getComputedStyle(node);
         if (computed.visibility !== 'visible' || !node.getClientRects().length) return;
         const rect = node.getBoundingClientRect();
-        const border = name => parseFloat(computed[`border${name}Width`]) || 0;
-        const left = rect.left + border('Left');
-        const top = rect.top + border('Top');
-        const right = rect.right - border('Right');
-        const bottom = rect.bottom - border('Bottom');
-        let clipX = Math.max(0, left), clipY = Math.max(0, top);
-        let clipRight = Math.min(innerWidth, right), clipBottom = Math.min(innerHeight, bottom);
+        if (!rect.width || !rect.height) return;
+        const scale = boxScale(node, rect);
+        const spacing = (name, axis) => axis * ((parseFloat(computed[`border${name}Width`]) || 0) +
+            (parseFloat(computed[`padding${name}`]) || 0));
+        const inset = {left: spacing('Left', scale.x), right: spacing('Right', scale.x),
+            top: spacing('Top', scale.y), bottom: spacing('Bottom', scale.y)};
+        const left = rect.left + inset.left;
+        const top = rect.top + inset.top;
+        const right = rect.right - inset.right;
+        const bottom = rect.bottom - inset.bottom;
+        const viewport = visualViewport;
+        const originX = viewport?.offsetLeft ?? 0, originY = viewport?.offsetTop ?? 0;
+        const viewportWidth = viewport?.width ?? innerWidth, viewportHeight = viewport?.height ?? innerHeight;
+        let clipX = Math.max(originX, left), clipY = Math.max(originY, top);
+        let clipRight = Math.min(originX + viewportWidth, right), clipBottom = Math.min(originY + viewportHeight, bottom);
         for (let ancestor = node.parentElement; ancestor && ancestor !== document.documentElement; ancestor = ancestor.parentElement) {
             const {overflowX, overflowY} = getComputedStyle(ancestor);
             if (overflowX === 'visible' && overflowY === 'visible') continue;
             const bounds = ancestor.getBoundingClientRect();
+            const zoom = boxScale(ancestor, bounds);
             if (overflowX !== 'visible') {
-                const start = bounds.left + ancestor.clientLeft;
+                const start = bounds.left + ancestor.clientLeft * zoom.x;
                 clipX = Math.max(clipX, start);
-                clipRight = Math.min(clipRight, start + ancestor.clientWidth);
+                clipRight = Math.min(clipRight, start + ancestor.clientWidth * zoom.x);
             }
             if (overflowY !== 'visible') {
-                const start = bounds.top + ancestor.clientTop;
+                const start = bounds.top + ancestor.clientTop * zoom.y;
                 clipY = Math.max(clipY, start);
-                clipBottom = Math.min(clipBottom, start + ancestor.clientHeight);
+                clipBottom = Math.min(clipBottom, start + ancestor.clientHeight * zoom.y);
             }
         }
         if (clipRight - clipX < 1 || clipBottom - clipY < 1) return;
         const hit = document.elementFromPoint((clipX + clipRight) / 2, (clipY + clipBottom) / 2);
         if (!node.contains(hit)) return;
-        return {x: left, y: top, width: right - left, height: bottom - top, clipX, clipY,
-            clipWidth: clipRight - clipX, clipHeight: clipBottom - clipY, viewportWidth: innerWidth};
+        return {x: left - originX, y: top - originY, width: right - left, height: bottom - top,
+            clipX: clipX - originX, clipY: clipY - originY, clipWidth: clipRight - clipX,
+            clipHeight: clipBottom - clipY, viewportWidth, viewportHeight, contentScale: scale.x,
+            corners: innerCorners(computed, rect, scale, inset)};
     }
 
     function send(entry, parameters) {
@@ -167,6 +204,9 @@
     new MutationObserver(schedule).observe(document, {childList: true, subtree: true, attributes: true,
         attributeFilter: ['src', 'width', 'height', 'hidden', 'class', 'style']});
     window.addEventListener('resize', schedule);
+    visualViewport?.addEventListener('resize', schedule);
+    visualViewport?.addEventListener('scroll', schedule);
     document.addEventListener('scroll', schedule, {capture: true, passive: true});
+    document.addEventListener('load', schedule, true);
     schedule();
 })();

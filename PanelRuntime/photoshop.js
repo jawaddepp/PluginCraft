@@ -490,10 +490,9 @@
                 results.push(result);
                 if (result._obj !== 'error') continue;
                 if (descriptor?._obj !== 'get') {
-                    const name = safeActionName(descriptor?._obj);
                     const error = new Error(result.message || 'The native Photoshop action failed.');
                     modal.workspaceFailure ??= error;
-                    modal.unsupportedAction ??= { name, message: error.message };
+                    // The host already reports native failures, including asset and decoder errors.
                 }
                 if (options.continueOnError !== true) break;
             }

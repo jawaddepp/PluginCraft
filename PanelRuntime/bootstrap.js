@@ -163,6 +163,14 @@
     }
 
     const {webStorage, ...config} = globalThis.pluginCraftConfig;
+    const downloadBuffers = new WeakMap();
+    if (config.assetDownloadURL) {
+        Object.defineProperty(globalThis, 'pluginCraftAssetProgress', {
+            value(id, phase, received, total) {
+                document.dispatchEvent(new CustomEvent('plugincraft-asset-progress', {detail: {id, phase, received, total}}));
+            }
+        });
+    }
     const finishStorageWrites = installLocalStorage(webStorage);
     const job = Object.freeze({
         ...config,
@@ -174,7 +182,7 @@
         async readStorageBytes(params) {
             return readTransfer(await request('storageBeginReadBytes', params));
         },
-        async writeStorageBytes(bytes, params) {
+        async writeStorageBytes(bytes, params, sourceBuffer) {
             if (bytes.byteLength > binaryLimit) throw new Error('This panel file is larger than 64 MiB.');
             const id = await request('storageBeginWriteBytes', {...params, size: bytes.byteLength});
             try {
@@ -182,6 +190,13 @@
                     await request('storageWriteBytesChunk', {id, offset, base64: encode(bytes.subarray(offset, offset + chunkSize))});
                 }
                 await request('storageFinishWriteBytes', {id});
+                const downloadID = downloadBuffers.get(sourceBuffer);
+                if (downloadID) {
+                    downloadBuffers.delete(sourceBuffer);
+                    document.dispatchEvent(new CustomEvent('plugincraft-asset-saved', {
+                        detail: {id: downloadID, bytes: bytes.byteLength}
+                    }));
+                }
             } catch (error) {
                 await request('storageAbortWriteBytes', {id}).catch(() => {});
                 throw error;
@@ -218,6 +233,7 @@
 
     const requests = networkQueue(4);
     const downloads = networkQueue(2);
+    let nextNetworkID = 0;
     window.fetch = async (resource, init) => {
         const url = new URL(resource instanceof Request ? resource.url : String(resource), location.href);
         if (url.protocol === location.protocol && url.host === location.host) {
@@ -229,18 +245,31 @@
         const endpoint = new URL(outgoing.url);
         const download = outgoing.method === 'GET' && config.assetDownloadURL === endpoint.origin + endpoint.pathname &&
             !endpoint.searchParams.getAll('thumbnail').includes('true');
+        if (download && globalThis.pluginCraftAllowOptionalPreviewProbe?.(endpoint.searchParams.get('url')) === false) {
+            throw new DOMException('The optional thumbnail lookup reached its limit.', 'AbortError');
+        }
         const queue = download ? downloads : requests;
         return queue(async () => {
             const body = outgoing.body ? await outgoing.text() : null;
             outgoing.signal.throwIfAborted();
             const result = await request('network', {
                 url: outgoing.url, method: outgoing.method,
-                headers: Object.fromEntries(outgoing.headers), body, redirect: outgoing.redirect,
+                headers: Object.fromEntries(outgoing.headers), body, redirect: outgoing.redirect, cache: outgoing.cache,
+                progressID: download ? String(++nextNetworkID) : null,
             });
             const data = result.transfer ? await readTransfer(result.transfer, outgoing.signal) :
                 result.base64 ? decode(result.base64) : null;
             outgoing.signal.throwIfAborted();
-            return new Response(data, { status: result.status, headers: result.headers });
+            const response = new Response(data, { status: result.status, headers: result.headers });
+            if (typeof result.progressID === 'string' && response.ok) {
+                const read = response.arrayBuffer.bind(response);
+                Object.defineProperty(response, 'arrayBuffer', {async value() {
+                    const buffer = await read();
+                    downloadBuffers.set(buffer, result.progressID);
+                    return buffer;
+                }});
+            }
+            return response;
         }, outgoing.signal);
     };
 })();

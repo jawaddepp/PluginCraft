@@ -21,7 +21,7 @@ if let output { try FileManager.default.createDirectory(at: output, withIntermed
 
 @MainActor
 func run() async throws {
-    for width in [240, 350, 540] {
+    for width in [240, 350, 460, 490, 540] {
         let frame = CGRect(x: 0, y: 0, width: width, height: 360)
         let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
         let web = WKWebView(frame: frame, configuration: config)

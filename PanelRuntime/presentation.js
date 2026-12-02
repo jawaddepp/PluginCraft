@@ -91,10 +91,14 @@
     // This release authors sub-3px tabs for a different renderer. Lay the
     // toolbar out in normal flow so the actions also fit at its docked width.
     const everythingPackControls = `
+        .header:has(> .nav-tabs) { padding-inline: 20px; }
+        .header-left > .logo { margin-inline-start: 0; }
+        #content.content-area { margin-inline-end: 0; }
         .header > .nav-tabs {
             position: static;
             transform: none;
             flex-wrap: wrap;
+            justify-content: center;
         }
         .nav-tabs > .nav-tab {
             font-size: 11px;
@@ -104,10 +108,19 @@
         .header > .header-right { margin-right: 0; }
         .header-right .control-btn { width: 32px; height: 32px; }
         .header-right .control-btn > div { scale: .62; }
-        @media (max-width: 450px) {
+        @media (min-width: 480px) {
+            .header:has(> .nav-tabs) {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+            }
+            .header > .header-right { justify-self: end; }
+        }
+        @media (max-width: 479px) {
             .header:has(> .nav-tabs) { flex-wrap: wrap; row-gap: 6px; }
             .header > .nav-tabs { flex-basis: 100%; order: 1; }
         }
+        #content.content-area:has(> .inspo-wrapper) { overflow: hidden; }
+        .inspo-wrapper > .inspo-frame { min-height: 0; }
         /* Inline bottom/auto-height on text actions coexists with a top inset
            from the square icon button class. Release just the opposite edge. */
         .thumb-container > button.download-btn[style*="bottom"] {

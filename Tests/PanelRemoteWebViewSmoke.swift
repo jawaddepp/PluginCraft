@@ -71,7 +71,7 @@ struct RemoteWebViewSmoke {
             <style>
                 body { margin: 0 }
                 main { margin: 60px 20px 0; width: 260px; height: 160px; overflow: auto; }
-                webview { height: 500px; }
+                webview { height: 500px; border-radius: 14px 24px 8px 0; }
             </style>
             <main></main>
             <script>
@@ -101,10 +101,12 @@ struct RemoteWebViewSmoke {
               first["url"] as? String == address,
               first["x"] as? Double == 20, first["y"] as? Double == 60,
               first["width"] as? Double == contentWidth, first["height"] as? Double == 500,
-              first["clipHeight"] as? Double == 160 else {
+              first["clipHeight"] as? Double == 160,
+              first["corners"] as? [Double] == [14, 14, 24, 24, 8, 8, 0, 0] else {
             throw TestFailure("The webview did not respect its authored dimensions and scroll clipping: \(recorder.last("show") ?? [:])")
         }
 
+        var retainedChild: WKWebView?
         if live {
             try await wait("The public Inspo page did not finish loading.", retries: 400) {
                 window.contentView?.subviews.contains {
@@ -113,7 +115,8 @@ struct RemoteWebViewSmoke {
             }
             guard let container = window.contentView?.subviews.first(where: { $0 !== host && !$0.isHidden }),
                   let nested = container.subviews.first as? WKWebView,
-                  container.frame.width == contentWidth, container.frame.height == 160 else {
+                  container.frame.width == contentWidth, container.frame.height == 160,
+                  container.layer?.mask is CAShapeLayer else {
                 throw TestFailure("The public page did not render in the clipped dock surface.")
             }
             let result = try await nested.evaluateJavaScript("""
@@ -140,6 +143,7 @@ struct RemoteWebViewSmoke {
             guard container.isHidden else { throw TestFailure("Collapsing the dock did not hide the embedded page.") }
             remote.setVisible(true)
             guard !container.isHidden else { throw TestFailure("Expanding the dock did not restore the embedded page.") }
+            retainedChild = nested
             print("The public SesoHQ Inspo page rendered artwork and scrolled inside the isolated view.")
         } else {
             _ = try await host.evaluateJavaScript("""
@@ -160,6 +164,31 @@ struct RemoteWebViewSmoke {
         try await wait("Hiding authored content did not hide the embedded page.") { recorder.last("hide")?["id"] as? String == id }
         _ = try await host.evaluateJavaScript("pane.remove(); null")
         try await wait("Removing the element did not clear the embedded page.") { recorder.last("remove")?["id"] as? String == id }
+        _ = try await host.evaluateJavaScript("""
+            document.querySelector('main').hidden = false;
+            document.querySelector('main').append(pane);
+            null
+            """)
+        try await wait("Reopening the tab did not reattach the embedded viewport.") {
+            recorder.last("show")?["id"] as? String != id
+        }
+        if let retainedChild {
+            guard retainedChild.superview?.isHidden == false,
+                  let scrolled = try await retainedChild.evaluateJavaScript("window.scrollY") as? Double, scrolled > 0 else {
+                throw TestFailure("Reopening the same tab lost its loaded page or scroll position.")
+            }
+        }
+        window.setContentSize(CGSize(width: 503, height: 310))
+        host.frame = CGRect(x: 0, y: 0, width: 503, height: 310)
+        host.pageZoom = 0.83
+        try await wait("The resized viewport did not report its fractional zoom and height.") {
+            guard let state = recorder.last("show"), let width = state["viewportWidth"] as? Double,
+                  let height = state["viewportHeight"] as? Double else { return false }
+            return abs(503 / width - 0.83) < 0.0001 && abs(310 / height - 0.83) < 0.0001
+        }
+        if let retainedChild, abs(retainedChild.pageZoom - 0.83) > 0.005 {
+            throw TestFailure("The remote view rendered at a different zoom than its HTML slot.")
+        }
         remote.reset()
         print("Embedded webview permission, layout, scrolling, hiding, and teardown passed.")
     }

@@ -25,19 +25,39 @@ enum PanelNetworkPolicy {
         return httpsHost(parts) == everythingPackVerifier && parts.percentEncodedPath == "/api/download"
     }
 
+    static func isPreviewDownload(_ url: URL, permissions: [String: JSONValue]) -> Bool {
+        guard let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+              let requested = requestedAsset(query, permissions: permissions) else { return false }
+        if query.contains(where: { $0.name == "thumbnail" && $0.value == "true" }) { return true }
+        let path = requested.path.split(separator: "/")
+        guard let file = path.last, ["jpg", "jpeg", "png", "webp", "gif"]
+            .contains((String(file) as NSString).pathExtension.lowercased()) else { return false }
+        return path.dropLast().last == "header" || path.dropLast().contains("thumbnails")
+    }
+
+    static func previewExpiry(cacheControl: String?, age: String?, now: Date = .now) -> Date? {
+        let directives = (cacheControl ?? "").lowercased().split(separator: ",").map {
+            $0.trimmingCharacters(in: .whitespaces)
+        }
+        if directives.contains(where: { $0 == "no-store" || $0 == "no-cache" || $0.hasPrefix("no-cache=") }) {
+            return nil
+        }
+        let maximum = directives.first(where: { $0.hasPrefix("max-age=") }).flatMap {
+            Int($0.dropFirst(8).trimmingCharacters(in: CharacterSet(charactersIn: "\" ")))
+        }
+        let time = max(0, min(86_400, maximum ?? 3_600)) - max(0, min(86_400, Int(age ?? "") ?? 0))
+        return time > 0 ? now.addingTimeInterval(Double(time)) : nil
+    }
+
     // Only the purchase verifier can supply this handoff. The requested asset
     // and the redirected object must be the same, and the URL stays signed.
     static func assetRedirectURL(_ location: String, from origin: URL, permissions: [String: JSONValue]) -> URL? {
         guard location.utf8.count <= 8_192,
               isAssetDownload(origin, method: "GET", packageID: "com.sesohq.everythingpack"),
               let query = URLComponents(url: origin, resolvingAgainstBaseURL: false)?.queryItems,
-              case let requestedItems = query.filter({ $0.name == "url" }), requestedItems.count == 1,
-              let requestedURL = requestedItems.first?.value,
-              let requested = URLComponents(string: requestedURL), let requestedHost = httpsHost(requested),
+              let requested = requestedAsset(query, permissions: permissions), let requestedHost = requested.host?.lowercased(),
               let destination = URLComponents(string: location), let destinationHost = httpsHost(destination),
-              requested.fragment == nil, destination.fragment == nil,
-              !requested.path.isEmpty, requested.path == destination.path,
-              permitsOrigin(requestedHost, permissions: permissions) else { return nil }
+              destination.fragment == nil, requested.path == destination.path else { return nil }
         if requestedHost == everythingPackBlob, destinationHost == everythingPackBlob {
             guard requested.percentEncodedQuery == destination.percentEncodedQuery else { return nil }
         } else {
@@ -49,6 +69,15 @@ enum PanelNetworkPolicy {
                       $0.value?.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil }) else { return nil }
         }
         return destination.url
+    }
+
+    private static func requestedAsset(_ query: [URLQueryItem], permissions: [String: JSONValue]) -> URLComponents? {
+        let items = query.filter { $0.name == "url" }
+        guard items.count == 1, let url = items.first?.value,
+              let parts = URLComponents(string: url), let host = httpsHost(parts),
+              [everythingPackBlob, everythingPackPublicR2].contains(host),
+              parts.fragment == nil, !parts.path.isEmpty, permitsOrigin(host, permissions: permissions) else { return nil }
+        return parts
     }
 
     static func requestURL(_ address: String, packageID: String, permissions: [String: JSONValue]) -> URL? {

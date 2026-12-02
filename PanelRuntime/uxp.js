@@ -112,7 +112,7 @@
                     const bytes = binaryView(value);
                     const size = bytes.byteLength;
                     if (size > binaryFileLimit) throw new Error('Plugin binary files are limited to 64 MiB.');
-                    await job.writeStorageBytes(bytes.slice(), params);
+                    await job.writeStorageBytes(bytes.slice(), params, bytes.buffer);
                     return size;
                 }
                 const contents = textValue(value, options);

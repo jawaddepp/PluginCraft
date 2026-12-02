@@ -6,10 +6,12 @@ import WebKit
 /// CCX page remains the only view with PluginCraft's native message handler.
 @MainActor
 final class PanelRemoteWebViews {
+    private static let publicSiteData = WKWebsiteDataStore.nonPersistent()
     private let policy: PanelRemoteWebPolicy
     private weak var parent: WKWebView?
     private var visible = false
     private var entries: [String: Entry] = [:]
+    private var parkedPage: Entry?
     private var rulesTask: Task<WKContentRuleList, Error>?
 
     init(parent: WKWebView, packageID: String, permissions: [String: JSONValue]) {
@@ -36,7 +38,15 @@ final class PanelRemoteWebViews {
             entries[id]?.geometry = nil
             entries[id]?.container?.isHidden = true
         case "remove":
-            entries.removeValue(forKey: id)?.close()
+            if let entry = entries.removeValue(forKey: id) {
+                if entry.hasPage {
+                    parkedPage?.close()
+                    entry.container?.isHidden = true
+                    parkedPage = entry
+                } else {
+                    entry.close()
+                }
+            }
         default:
             throw RemoteWebError("Invalid embedded web page operation.")
         }
@@ -51,6 +61,8 @@ final class PanelRemoteWebViews {
     func reset() {
         for entry in entries.values { entry.close() }
         entries.removeAll()
+        parkedPage?.close()
+        parkedPage = nil
     }
 
     private func show(id: String, address: String, url: URL, geometry: Geometry) throws {
@@ -63,7 +75,16 @@ final class PanelRemoteWebViews {
         guard entries.count < 2 else {
             throw RemoteWebError("Close another embedded web page before opening this one.")
         }
-        let entry = Entry(address: address, url: url, geometry: geometry)
+        if let parkedPage, parkedPage.address == address, parkedPage.hasPage {
+            self.parkedPage = nil
+            parkedPage.id = id
+            parkedPage.geometry = geometry
+            entries[id] = parkedPage
+            layout(parkedPage)
+            post(id, address: address, event: "loadstop", code: 0, message: "")
+            return
+        }
+        let entry = Entry(id: id, address: address, url: url, geometry: geometry)
         entries[id] = entry
         let rules = rulesTask ?? Task { try await policy.compileRules() }
         rulesTask = rules
@@ -85,47 +106,50 @@ final class PanelRemoteWebViews {
     private func install(_ entry: Entry, id: String, rules: WKContentRuleList) {
         guard let parent, let host = parent.superview else { return }
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
+        configuration.websiteDataStore = Self.publicSiteData
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.userContentController.add(rules)
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.setAccessibilityLabel("Embedded web page")
-        let container = NSView(frame: .zero)
+        let container = RemoteViewport(frame: .zero)
         container.wantsLayer = true
         container.layer?.masksToBounds = true
         container.isHidden = true
         container.addSubview(view)
         host.addSubview(container, positioned: .above, relativeTo: parent)
         let delegate = RemoteNavigation(policy: policy) { [weak self, weak entry] event, code, message in
-            guard let self, let entry, entries[id] === entry else { return }
+            guard let self, let entry else { return }
             entry.hasPage = event == "loadstop"
+            guard entries[entry.id] === entry else { return }
             layout(entry)
-            post(id, address: entry.address, event: event, code: code, message: message)
+            post(entry.id, address: entry.address, event: event, code: code, message: message)
         }
         entry.container = container
         entry.view = view
         entry.delegate = delegate
         view.navigationDelegate = delegate
         view.uiDelegate = delegate
+        layout(entry)
         view.load(URLRequest(url: entry.url))
     }
 
     private func layout(_ entry: Entry) {
         guard let parent, let host = parent.superview, let container = entry.container,
-              let view = entry.view, let geometry = entry.geometry, visible, entry.hasPage else {
+              let view = entry.view, let geometry = entry.geometry, visible else {
             entry.container?.isHidden = true
             return
         }
-        let scale = parent.bounds.width / geometry.viewportWidth
-        guard (0.125...8).contains(scale) else {
+        let scaleX = parent.bounds.width / geometry.viewport.width
+        let scaleY = parent.bounds.height / geometry.viewport.height
+        guard (0.125...8).contains(scaleX), (0.125...8).contains(scaleY) else {
             container.isHidden = true
             return
         }
         func frame(_ rect: CGRect) -> CGRect {
             let bounds = parent.bounds
-            let x = bounds.minX + rect.minX * scale
-            let y = parent.isFlipped ? bounds.minY + rect.minY * scale : bounds.maxY - rect.maxY * scale
-            return CGRect(x: x, y: y, width: rect.width * scale, height: rect.height * scale)
+            let x = bounds.minX + rect.minX * scaleX
+            let y = parent.isFlipped ? bounds.minY + rect.minY * scaleY : bounds.maxY - rect.maxY * scaleY
+            return CGRect(x: x, y: y, width: rect.width * scaleX, height: rect.height * scaleY)
         }
         let full = frame(geometry.bounds)
         let clipped = frame(geometry.clip).intersection(parent.bounds).intersection(full)
@@ -135,7 +159,10 @@ final class PanelRemoteWebViews {
         }
         container.frame = parent.convert(clipped, to: host)
         view.frame = container.convert(parent.convert(full, to: host), from: host)
-        container.isHidden = false
+        let zoom = min(8, max(0.125, scaleX * geometry.contentScale))
+        if abs(view.pageZoom - zoom) > 0.001 { view.pageZoom = zoom }
+        container.clip(view.frame, corners: geometry.corners.map { CGSize(width: $0.width * scaleX, height: $0.height * scaleY) })
+        container.isHidden = !entry.hasPage
     }
 
     private func post(_ id: String, address: String, event: String, code: Int, message: String) {
@@ -149,11 +176,16 @@ final class PanelRemoteWebViews {
     private struct Geometry {
         let bounds: CGRect
         let clip: CGRect
-        let viewportWidth: CGFloat
+        let viewport: CGSize
+        let contentScale: CGFloat
+        let corners: [CGSize]
 
         init?(_ values: [String: Any]) {
             func dimension(_ name: String, lower: Double, upper: Double) -> Double? {
-                guard let raw = values[name] as? NSNumber, CFGetTypeID(raw) != CFBooleanGetTypeID(),
+                bounded(values[name], lower: lower, upper: upper)
+            }
+            func bounded(_ value: Any?, lower: Double, upper: Double) -> Double? {
+                guard let raw = value as? NSNumber, CFGetTypeID(raw) != CFBooleanGetTypeID(),
                       (lower...upper).contains(raw.doubleValue) else { return nil }
                 return raw.doubleValue
             }
@@ -165,24 +197,33 @@ final class PanelRemoteWebViews {
                   let clipY = dimension("clipY", lower: 0, upper: 8_192),
                   let clipWidth = dimension("clipWidth", lower: 1, upper: 8_192),
                   let clipHeight = dimension("clipHeight", lower: 1, upper: 8_192),
-                  let viewportWidth = dimension("viewportWidth", lower: 1, upper: 8_192) else { return nil }
+                  let viewportWidth = dimension("viewportWidth", lower: 1, upper: 8_192),
+                  let viewportHeight = dimension("viewportHeight", lower: 1, upper: 8_192),
+                  let contentScale = dimension("contentScale", lower: 0.125, upper: 8),
+                  let rawCorners = values["corners"] as? [Any], rawCorners.count == 8 else { return nil }
+            let radii = rawCorners.compactMap { bounded($0, lower: 0, upper: 8_192) }
+            guard radii.count == rawCorners.count else { return nil }
             bounds = CGRect(x: x, y: y, width: width, height: height)
             clip = CGRect(x: clipX, y: clipY, width: clipWidth, height: clipHeight)
-            self.viewportWidth = viewportWidth
+            viewport = CGSize(width: viewportWidth, height: viewportHeight)
+            self.contentScale = contentScale
+            corners = stride(from: 0, to: radii.count, by: 2).map { CGSize(width: radii[$0], height: radii[$0 + 1]) }
         }
     }
 
     @MainActor
     private final class Entry {
+        var id: String
         let address: String
         let url: URL
         var geometry: Geometry?
-        var container: NSView?
+        var container: RemoteViewport?
         var view: WKWebView?
         var delegate: RemoteNavigation?
         var hasPage = false
 
-        init(address: String, url: URL, geometry: Geometry) {
+        init(id: String, address: String, url: URL, geometry: Geometry) {
+            self.id = id
             self.address = address
             self.url = url
             self.geometry = geometry
@@ -194,6 +235,69 @@ final class PanelRemoteWebViews {
             view?.stopLoading()
             container?.removeFromSuperview()
         }
+    }
+}
+
+@MainActor
+private final class RemoteViewport: NSView {
+    override var isFlipped: Bool { true }
+    private let shape = CAShapeLayer()
+    private var hitRegion: CGPath?
+
+    func clip(_ rect: CGRect, corners: [CGSize]) {
+        guard let layer, corners.count == 4,
+              corners.contains(where: { $0.width > 0 && $0.height > 0 }) else {
+            layer?.mask = nil
+            hitRegion = nil
+            return
+        }
+        let limits = Self.fittedCorners(corners, to: rect)
+        let path = Self.roundedPath(rect, limits)
+        hitRegion = path
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shape.frame = layer.bounds
+        shape.path = layer.isGeometryFlipped ? path : Self.roundedPath(
+            CGRect(x: rect.minX, y: bounds.height - rect.maxY, width: rect.width, height: rect.height),
+            [limits[3], limits[2], limits[1], limits[0]]
+        )
+        layer.mask = shape
+        CATransaction.commit()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if let hitRegion, !hitRegion.contains(convert(point, from: superview)) { return nil }
+        return super.hitTest(point)
+    }
+
+    private static func fittedCorners(_ corners: [CGSize], to rect: CGRect) -> [CGSize] {
+        let factor = min(1,
+                         rect.width / (corners[0].width + corners[1].width),
+                         rect.width / (corners[2].width + corners[3].width),
+                         rect.height / (corners[0].height + corners[3].height),
+                         rect.height / (corners[1].height + corners[2].height))
+        return corners.map { CGSize(width: $0.width * factor, height: $0.height * factor) }
+    }
+
+    private static func roundedPath(_ rect: CGRect, _ corners: [CGSize]) -> CGPath {
+        let topLeft = corners[0], topRight = corners[1], bottomRight = corners[2], bottomLeft = corners[3]
+        let path = CGMutablePath()
+        func around(_ x: CGFloat, _ y: CGFloat, dx: CGFloat, dy: CGFloat, horizontal: Bool) {
+            let start = CGPoint(x: x + (horizontal ? dx : 0), y: y + (horizontal ? 0 : dy))
+            let end = CGPoint(x: x + (horizontal ? 0 : dx), y: y + (horizontal ? dy : 0))
+            let k = 0.5522847498
+            path.addLine(to: start)
+            path.addCurve(to: end,
+                          control1: CGPoint(x: start.x + (x - start.x) * k, y: start.y + (y - start.y) * k),
+                          control2: CGPoint(x: end.x + (x - end.x) * k, y: end.y + (y - end.y) * k))
+        }
+        path.move(to: CGPoint(x: rect.minX + topLeft.width, y: rect.minY))
+        around(rect.maxX, rect.minY, dx: -topRight.width, dy: topRight.height, horizontal: true)
+        around(rect.maxX, rect.maxY, dx: -bottomRight.width, dy: -bottomRight.height, horizontal: false)
+        around(rect.minX, rect.maxY, dx: bottomLeft.width, dy: -bottomLeft.height, horizontal: true)
+        around(rect.minX, rect.minY, dx: topLeft.width, dy: topLeft.height, horizontal: false)
+        path.closeSubpath()
+        return path
     }
 }
 

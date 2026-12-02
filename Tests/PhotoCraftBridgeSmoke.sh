@@ -43,10 +43,11 @@ do {
               case .integer(Int64.max) = values[1], case .boolean(true) = values[2] else {
             preconditionFailure("Parsed worker replies changed the type or sign of a number.")
         }
-    } else if args[1] == "--read-result" {
+    } else if args[1] == "--read-result" || args[1] == "--sample-center" {
         let pixels = try UXPPixels(input: URL(fileURLWithPath: args[2]))
-        precondition(pixels.width == 1 && pixels.height == 1)
-        print(pixels.rgba.map(String.init).joined(separator: ","))
+        if args[1] == "--read-result" { precondition(pixels.width == 1 && pixels.height == 1) }
+        let start = ((pixels.height / 2) * pixels.width + pixels.width / 2) * 4
+        print(pixels.rgba[start..<start + 4].map(String.init).joined(separator: ","))
     } else {
         let bridge = PhotoCraftBridge(port: UInt16(args[1])!, tokenFile: URL(fileURLWithPath: args[2]),
                                       workspace: URL(fileURLWithPath: args[3]))
@@ -219,12 +220,12 @@ def png_chunk(kind, data):
     return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
 
-def fixture(path, pixels=((40, 100, 200, 255),)):
+def fixture(path, pixels=((40, 100, 200, 255),), height=1):
     row = bytes([0] + [channel for pixel in pixels for channel in pixel])
     path.write_bytes(b"\x89PNG\r\n\x1a\n"
-                     + png_chunk(b"IHDR", struct.pack(">IIBBBBB", len(pixels), 1, 8, 6, 0, 0, 0))
+                     + png_chunk(b"IHDR", struct.pack(">IIBBBBB", len(pixels), height, 8, 6, 0, 0, 0))
                      + png_chunk(b"sRGB", b"\0")
-                     + png_chunk(b"IDAT", zlib.compress(row))
+                     + png_chunk(b"IDAT", zlib.compress(row * height))
                      + png_chunk(b"IEND", b""))
 
 
@@ -283,9 +284,10 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
     editable = "Editable.png"
     placement = "Placement Canvas.png"
     asset = "Amber Shape.png"
-    for name in (*cases, persistent, editable, placement):
+    for name in (*cases, persistent, editable):
         fixture(exchange / name)
-    fixture(exchange / asset, pixels=((237,147,18,255),))
+    fixture(exchange / placement, pixels=((40,100,200,255),) * 64, height=64)
+    fixture(exchange / asset, pixels=((237,147,18,255),) * 4097, height=4096)
     harness = root / "main.swift"
     harness.write_text(HARNESS)
     runner = root / "bridge-smoke"
@@ -487,9 +489,9 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
         assert [layer_content(layer) for layer in undone["layers"]] == [
             layer_content(layer) for layer in placed["layers"][1:]], undone
         control(port, token, "app.save", {"path": "Placed-pixels.png"})
-        actual = subprocess.check_output([runner, "--read-result", exchange / "Placed-pixels.png"], text=True)
+        actual = subprocess.check_output([runner, "--sample-center", exchange / "Placed-pixels.png"], text=True)
         assert actual.strip() == "237,147,18,255", actual
-        print("Two asset imports kept the original visible and produced separate embedded Smart Objects with Undo.")
+        print("Two 4097×4096 asset imports kept the original visible and produced separate embedded Smart Objects with Undo.")
 
         def run_format(name, mode, depth, makes_rgb_document=False):
             if makes_rgb_document:

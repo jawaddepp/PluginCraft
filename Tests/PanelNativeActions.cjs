@@ -27,13 +27,18 @@ async function main() {
     let editableLayer;
     let releaseLayers = false;
     let placedAsset = false;
+    let placementError;
+    const unsupportedNotices = [];
     let activePreviews = 0;
     let peakPreviews = 0;
     let previewRequests = 0;
 
     async function postMessage(message) {
         const {operation, params} = copy(message);
-        if (operation === 'unsupportedPhotoshopAction') return true;
+        if (operation === 'unsupportedPhotoshopAction') {
+            unsupportedNotices.push(params.name);
+            return true;
+        }
         if (operation === 'storageEntry') return null;
         if (operation === 'network') {
             const url = new URL(params.url);
@@ -99,6 +104,7 @@ async function main() {
                 assert.deepEqual(descriptor._target, [{_property: 'layerEffects'}, layerRef(7), documentRef(42)]);
                 return {result: {layerEffects: {patternFill: {pattern: {name: 'Test', ID: 'ABCD'}}}}};
             case 'placeEvent':
+                if (placementError) throw placementError;
                 assert.deepEqual(descriptor.null, {_kind: 'local', _path: ''});
                 if (assetFile) {
                     assert.deepEqual(assetFile, {path: 'download.jpg', temporary: true});
@@ -323,6 +329,13 @@ async function main() {
         assert.equal(requests.at(-1).command, 'finish');
         assert.equal(placementPS.app.activeDocument.activeLayers[0].kind, constants.LayerKind.PIXEL);
     }
+    placementError = new Error('staged png dimensions 9000×9000 are outside placement limits');
+    await assert.rejects(placementPS.core.executeAsModal(async () => {
+        const [result] = await placementPS.action.batchPlay([{_obj: 'placeEvent', null: {_kind: 'local', _path: downloaded}}]);
+        assert.equal(result.message, placementError.message);
+    }), {message: placementError.message});
+    assert.equal(requests.at(-1).command, 'abort');
+    assert.ok(!unsupportedNotices.includes('placeEvent'));
     assert.equal(commits, 6);
     console.log('Native Photoshop modal routing, stable IDs, scoped PSD tokens, pixel transfers, and rollback passed.');
 }

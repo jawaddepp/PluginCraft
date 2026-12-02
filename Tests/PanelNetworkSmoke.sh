@@ -62,9 +62,10 @@ let publicR2 = "pub-ec866cadb7a84dd99fd9db3b2006db42.r2.dev"
 let signedR2 = "everything-pack-assets.73d60ca88904f05a568d3bcfe5d0afd4.r2.cloudflarestorage.com"
 let blob = "sivzhdwmqkhj48lz.public.blob.vercel-storage.com"
 let mediaPermissions = manifest([verifierURL, "https://" + publicR2, "https://" + blob])
-func downloadFor(_ assetURL: String, route: String = "/api/download") -> URL {
+func downloadFor(_ assetURL: String, route: String = "/api/download", thumbnail: Bool = true) -> URL {
     var address = URLComponents(string: verifierURL + route)!
-    address.queryItems = [URLQueryItem(name: "url", value: assetURL), URLQueryItem(name: "thumbnail", value: "true")]
+    address.queryItems = [URLQueryItem(name: "url", value: assetURL)]
+    if thumbnail { address.queryItems?.append(URLQueryItem(name: "thumbnail", value: "true")) }
     return address.url!
 }
 let key = "/packs/preview%20image.webp"
@@ -72,6 +73,21 @@ let signature = String(repeating: "a", count: 64)
 let signing = "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-SignedHeaders=host&X-Amz-Signature=" + signature
 let source = downloadFor("https://" + publicR2 + key)
 let signed = "https://" + signedR2 + key + signing
+precondition(PanelNetworkPolicy.isPreviewDownload(source, permissions: mediaPermissions))
+for relative in ["/packs/Test/header/header.jpg", "/psd/Templates/thumbnails/01.webp"] {
+    precondition(PanelNetworkPolicy.isPreviewDownload(downloadFor("https://" + publicR2 + relative, thumbnail: false),
+                                                     permissions: mediaPermissions))
+}
+precondition(!PanelNetworkPolicy.isPreviewDownload(downloadFor("https://" + publicR2 + "/packs/Test/original.jpg", thumbnail: false),
+                                                  permissions: mediaPermissions))
+precondition(!PanelNetworkPolicy.isPreviewDownload(downloadFor("https://unapproved.example/clip.png"), permissions: mediaPermissions))
+let now = Date(timeIntervalSince1970: 1_000_000)
+precondition(PanelNetworkPolicy.previewExpiry(cacheControl: nil, age: nil, now: now) == now.addingTimeInterval(3_600))
+precondition(PanelNetworkPolicy.previewExpiry(cacheControl: "private, max-age=300", age: "25", now: now) == now.addingTimeInterval(275))
+precondition(PanelNetworkPolicy.previewExpiry(cacheControl: "max-age=2592000", age: nil, now: now) == now.addingTimeInterval(86_400))
+for uncached in ["no-store", "no-cache", "max-age=0", "max-age=-9223372036854775808"] {
+    precondition(PanelNetworkPolicy.previewExpiry(cacheControl: uncached, age: "10", now: now) == nil)
+}
 precondition(PanelNetworkPolicy.assetRedirectURL(signed, from: source, permissions: mediaPermissions)?.absoluteString == signed)
 let blobURL = "https://" + blob + key
 precondition(PanelNetworkPolicy.assetRedirectURL(blobURL, from: downloadFor(blobURL), permissions: mediaPermissions)?.absoluteString == blobURL)

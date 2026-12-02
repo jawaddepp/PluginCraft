@@ -748,10 +748,10 @@ index 0000000..9a6ab7b
 +}
 diff --git a/apps/photocraft/src/actionjson/assets.rs b/apps/photocraft/src/actionjson/assets.rs
 new file mode 100644
-index 0000000..b157fcd
+index 0000000..59ac90d
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/assets.rs
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,242 @@
 +use super::{Error, MAX_SOURCE_PIXELS, mapper, source_size};
 +use photocraft_codecs::{DecodeOptions, Format, Limits};
 +use photocraft_engine::{Session, file_cmds};
@@ -760,6 +760,10 @@ index 0000000..b157fcd
 +use std::{fs::File, io::Read, path::Path};
 +
 +const MAX_ASSET_BYTES: u64 = 64 << 20;
++// Flat Smart Object sources can exceed the editable workspace canvas. Bound their
++// decoded area separately: an 8192-square RGBA16 source alone occupies 512 MiB.
++const MAX_RASTER_PIXELS: u64 = 64 << 20;
++const MAX_RASTER_SIDE: u32 = 32_768;
 +
 +pub(super) fn place(dir: &Path, request: &Value, session: &mut Session) -> Result<Value, Error> {
 +    let desc = &request["descriptor"];
@@ -813,7 +817,10 @@ index 0000000..b157fcd
 +    // The host stages regular files. Open without following symlinks or blocking on a FIFO.
 +    let file = File::from(open(path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())?);
 +    let meta = file.metadata()?;
-+    if !meta.is_file() || meta.len() > MAX_ASSET_BYTES {
++    if meta.len() > MAX_ASSET_BYTES {
++        return Err(format!("staged asset is {} bytes; placement supports up to {MAX_ASSET_BYTES} bytes", meta.len()).into());
++    }
++    if !meta.is_file() {
 +        return Err("invalid staged asset".into());
 +    }
 +    let mut bytes = Vec::new();
@@ -833,7 +840,7 @@ index 0000000..b157fcd
 +        // JPEG has no public header-only probe. Validate with the same decoder and a
 +        // stricter pixel budget before the engine places the original encoded bytes.
 +        let options = DecodeOptions {
-+            limits: Limits { max_pixels: MAX_SOURCE_PIXELS, max_alloc: MAX_SOURCE_PIXELS * 8, ..Limits::default() },
++            limits: Limits { max_width: MAX_RASTER_SIDE, max_height: MAX_RASTER_SIDE, max_pixels: MAX_RASTER_PIXELS, max_alloc: MAX_RASTER_PIXELS * 8 },
 +            ..DecodeOptions::default()
 +        };
 +        photocraft_codecs::decode_as_with(Format::Jpeg, data, &options)?;
@@ -844,8 +851,11 @@ index 0000000..b157fcd
 +        return Err("expected PNG header".into());
 +    }
 +    let size = source_size(ext, data)?;
-+    if size.width == 0 || size.height == 0 || u64::from(size.width) * u64::from(size.height) > MAX_SOURCE_PIXELS {
-+        return Err("invalid staged asset dimensions".into());
++    let (w, h) = (size.width, size.height);
++    let pixels = if ext == "psd" { MAX_SOURCE_PIXELS } else { MAX_RASTER_PIXELS };
++    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > pixels || (ext == "png" && w.max(h) > MAX_RASTER_SIDE) {
++        let side = if ext == "png" { format!(", {MAX_RASTER_SIDE} pixels per side") } else { String::new() };
++        return Err(format!("staged {ext} dimensions {w}×{h} are outside placement limits ({pixels} pixels{side})").into());
 +    }
 +    Ok(())
 +}
@@ -903,6 +913,22 @@ index 0000000..b157fcd
 +    }
 +
 +    #[test]
++    fn places_large_png_with_original_source_intact() {
++        let dir = tempfile::tempdir().unwrap();
++        let leaf = staged_name("png");
++        let (w, h) = (4097, 4096);
++        let image = Image::from_u8(w, h, ChannelLayout::Gray, vec![139; (w * h) as usize]).unwrap();
++        let source = photocraft_codecs::encode(&image, Format::Png, &EncodeOptions::default()).unwrap();
++        std::fs::write(dir.path().join(&leaf), &source).unwrap();
++        let mut session = workspace();
++        let result = place(dir.path(), &request(&leaf), &mut session).unwrap();
++        let layer = session.active().unwrap().doc.layer(LayerId(result["layer"].as_u64().unwrap())).unwrap();
++        let LayerContent::Smart(smart) = &layer.content else { panic!("expected Smart Object") };
++        let SmartSource::Embedded { bytes, .. } = &smart.source else { panic!("expected embedded source") };
++        assert_eq!(bytes.as_ref(), &source);
++    }
++
++    #[test]
 +    fn places_linked_psd_as_before() {
 +        let dir = tempfile::tempdir().unwrap();
 +        let leaf = staged_name("psd");
@@ -933,9 +959,16 @@ index 0000000..b157fcd
 +        png[16..20].copy_from_slice(&16_777_216u32.to_be_bytes());
 +        assert!(check_asset("png", &png).unwrap_err().to_string().contains("dimensions"));
 +
++        png[16..20].copy_from_slice(&8192u32.to_be_bytes());
++        png[20..24].copy_from_slice(&8192u32.to_be_bytes());
++        check_asset("png", &png).unwrap();
++        png[20..24].copy_from_slice(&8193u32.to_be_bytes());
++        let error = check_asset("png", &png).unwrap_err().to_string();
++        assert!(error.contains("8192×8193") && error.contains("67108864"));
++
 +        let mut oversized = jpeg;
 +        let sof = oversized.windows(2).position(|marker| marker == [0xff, 0xc0]).unwrap();
-+        oversized[sof + 5..sof + 9].copy_from_slice(&[0x20, 0, 0x20, 0]);
++        oversized[sof + 5..sof + 9].copy_from_slice(&[0x20, 1, 0x20, 0]);
 +        assert!(check_asset("jpg", &oversized).unwrap_err().to_string().contains("exceed max"));
 +
 +        let original = dir.path().join("original.png");

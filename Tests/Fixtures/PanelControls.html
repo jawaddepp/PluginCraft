@@ -34,6 +34,10 @@
         const rect = element => element.getBoundingClientRect();
         const tab = document.querySelector('.nav-tab');
         check(parseFloat(getComputedStyle(tab).fontSize) >= 11, 'Unreadable tab');
+        const header = rect(document.querySelector('.header'));
+        const tabs = rect(document.querySelector('.nav-tabs'));
+        check(Math.abs(tabs.left + tabs.width / 2 - (header.left + header.width / 2)) < 1,
+            'The tab group was not centered between the catalog gutters');
         for (const target of document.querySelectorAll('button')) {
             const box = rect(target);
             const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);

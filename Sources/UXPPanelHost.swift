@@ -167,6 +167,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private var visibilityInFlight = false
     private var menuAvailabilityDuringShow: Bool?
     private var networkTasks: [UUID: Task<Void, Never>] = [:]
+    private var previewTasks: [PanelPreviewCache.Key: (id: UUID, task: Task<NetworkReply, Error>)] = [:]
     private var largeNetworkRequests = 0
     private var byteTransfers: [String: Data] = [:]
     private var storageUploads: [String: PanelStorageUpload] = [:]
@@ -261,7 +262,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                                    assetDownloadURL: PanelNetworkPolicy.assetDownloadURL(packageID: panel.id))
         let json = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
         controller.addUserScript(WKUserScript(source: "globalThis.pluginCraftConfig = \(json);", injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        var resources = ["presentation", "bootstrap", "photoshop", "uxp", "remote-webview"]
+        var resources = ["presentation", "bootstrap", "photoshop", "uxp", "remote-webview", "catalog-download"]
         // This package expects the UXP host to register these widgets. Other panels
         // may register their own Spectrum Web Components after navigation starts.
         if panel.id == "df770c28" {
@@ -1044,8 +1045,10 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_size <= limit else { throw PanelError("Invalid panel data.") }
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw PanelError("Invalid panel data.") }
+        guard info.st_size <= limit else {
+            throw PanelError("This panel file is \(info.st_size.formatted()) bytes. The limit is \(limit.formatted()) bytes.")
+        }
         let data = try handle.read(upToCount: limit + 1) ?? Data()
         guard data.count <= limit else { throw PanelError("Invalid panel data.") }
         return data
@@ -1398,6 +1401,13 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                 PanelNetworkPolicy.usesAssetTransfer($0, method: request.httpMethod ?? "", packageID: panel.id)
             } ?? false
             let redirectPermissions = route && parameters["redirect"] as? String == "follow" ? panel.permissions : nil
+            let cacheMode = parameters["cache"] as? String
+            let isPreview = route && request.url.map { PanelNetworkPolicy.isPreviewDownload($0, permissions: panel.permissions) } == true
+            let preview = isPreview ? previewKey(request, mode: cacheMode, followsRedirect: redirectPermissions != nil) : nil
+            let suppliedID = parameters["progressID"] as? String
+            let progressID = route && !isPreview ? suppliedID.flatMap {
+                $0.isEmpty || $0.utf8.count > 16 || !$0.utf8.allSatisfy { (48...57).contains($0) } ? nil : $0
+            } : nil
             if asset {
                 guard largeNetworkRequests < 2 else { throw PanelError("Too many pending asset downloads.") }
                 largeNetworkRequests += 1
@@ -1409,18 +1419,40 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                     if asset { self?.largeNetworkRequests -= 1 }
                 }
                 do {
-                    let response = try await Self.fetch(request, limit: asset ? Self.binaryLimit : Self.textLimit,
-                                                        assetRedirectPermissions: redirectPermissions)
-                    try Task.checkCancellation()
                     guard let self else { throw PanelError("The panel has closed.") }
+                    self.reportAssetProgress(progressID, phase: "loading", bytes: 0, total: nil)
+                    let limit = asset ? Self.binaryLimit : Self.textLimit
+                    let response: NetworkReply
+                    if let preview {
+                        response = try await self.fetchPreview(request, limit: limit, permissions: redirectPermissions,
+                                                               key: preview, reload: cacheMode == "reload" || cacheMode == "no-cache")
+                    } else {
+                        let report: (@Sendable (Int, Int?) -> Void)? = progressID.map { progressID in
+                            { @Sendable [weak self] bytes, total in
+                                Task { @MainActor in
+                                    guard let self, self.networkTasks[id]?.isCancelled == false else { return }
+                                    self.reportAssetProgress(progressID, phase: "receiving", bytes: bytes, total: total)
+                                }
+                            }
+                        }
+                        response = try await Self.fetch(request, limit: limit, assetRedirectPermissions: redirectPermissions,
+                                                        progress: report)
+                    }
+                    try Task.checkCancellation()
                     var reply: [String: Any] = ["status": response.status, "headers": response.headers]
+                    reply["progressID"] = progressID
                     if asset, !response.data.isEmpty {
                         reply["transfer"] = try self.retainBytes(response.data)
                     } else {
                         reply["base64"] = response.data.base64EncodedString()
                     }
+                    self.reportAssetProgress(progressID, phase: response.status == 200 ? "ready" : "error",
+                                             bytes: response.data.count, total: response.data.count)
                     replyHandler(reply, nil)
-                } catch { replyHandler(nil, error.localizedDescription) }
+                } catch {
+                    if !Task.isCancelled { self?.reportAssetProgress(progressID, phase: "error", bytes: 0, total: nil) }
+                    replyHandler(nil, error.localizedDescription)
+                }
             }
         } catch { replyHandler(nil, error.localizedDescription) }
     }
@@ -1428,8 +1460,49 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private func cancelNetworkTasks() {
         for task in networkTasks.values { task.cancel() }
         networkTasks.removeAll()
+        for preview in previewTasks.values { preview.task.cancel() }
+        previewTasks.removeAll()
         byteTransfers.removeAll()
         storageUploads.removeAll()
+    }
+
+    private func reportAssetProgress(_ id: String?, phase: String, bytes: Int, total: Int?) {
+        guard let id, let webView else { return }
+        webView.callAsyncJavaScript("globalThis.pluginCraftAssetProgress?.(id, phase, bytes, total)",
+                                   arguments: ["id": id, "phase": phase, "bytes": bytes, "total": total as Any? ?? NSNull()],
+                                   in: nil, in: .page, completionHandler: nil)
+    }
+
+    private func previewKey(_ request: URLRequest, mode: String?, followsRedirect: Bool) -> PanelPreviewCache.Key? {
+        guard mode != "no-store", followsRedirect, let url = request.url,
+              let authorization = request.value(forHTTPHeaderField: "Authorization"),
+              authorization.hasPrefix("Bearer "), authorization.utf8.count > 7 else { return nil }
+        return .init(panelFingerprint: panel.fingerprint, assetURL: url.absoluteString, authorization: authorization)
+    }
+
+    private func fetchPreview(_ request: URLRequest, limit: Int, permissions: [String: JSONValue]?,
+                              key: PanelPreviewCache.Key, reload: Bool) async throws -> NetworkReply {
+        if !reload, let cached = await PanelPreviewCache.shared.read(key), cached.data.count <= limit {
+            return NetworkReply(status: 200, headers: ["content-type": cached.contentType], data: cached.data)
+        }
+        try Task.checkCancellation()
+        if let existing = previewTasks[key] { return try await existing.task.value }
+
+        let id = UUID()
+        let task = Task {
+            let reply = try await Self.fetch(request, limit: limit, assetRedirectPermissions: permissions)
+            try Task.checkCancellation()
+            if reply.status == 200, let contentType = reply.headers["content-type"], let expiry = reply.previewExpiry {
+                let entry = PanelPreviewCache.Entry(data: reply.data, contentType: contentType)
+                await PanelPreviewCache.shared.store(entry, for: key, expiresAt: expiry)
+            }
+            return reply
+        }
+        previewTasks[key] = (id, task)
+        defer {
+            if previewTasks[key]?.id == id { previewTasks.removeValue(forKey: key) }
+        }
+        return try await task.value
     }
 
     private func retainBytes(_ data: Data) throws -> [String: Any] {
@@ -1447,19 +1520,14 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         let status: Int
         let headers: [String: String]
         let data: Data
+        var previewExpiry: Date? = nil
     }
 
     nonisolated private static func fetch(_ request: URLRequest, limit: Int,
-                                          assetRedirectPermissions: [String: JSONValue]?) async throws -> NetworkReply {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpShouldSetCookies = false
-        configuration.httpCookieStorage = nil
-        configuration.urlCredentialStorage = nil
-        configuration.urlCache = nil
-        let session = URLSession(configuration: configuration, delegate: RejectRedirects(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        var (bytes, received) = try await session.bytes(for: request)
-        if let response = received as? HTTPURLResponse, response.statusCode == 302,
+                                          assetRedirectPermissions: [String: JSONValue]?,
+                                          progress: (@Sendable (Int, Int?) -> Void)? = nil) async throws -> NetworkReply {
+        var (data, response) = try await PanelHTTPTransfer.load(request, limit: limit, progress: progress)
+        if response.statusCode == 302,
            let permissions = assetRedirectPermissions, let origin = request.url,
            let location = response.value(forHTTPHeaderField: "Location"),
            let destination = PanelNetworkPolicy.assetRedirectURL(location, from: origin, permissions: permissions) {
@@ -1467,20 +1535,16 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             // Start a new request so no credentials or caller headers cross to the CDN.
             let asset = URLRequest(url: destination, cachePolicy: .reloadIgnoringLocalCacheData,
                                    timeoutInterval: request.timeoutInterval)
-            (bytes, received) = try await session.bytes(for: asset)
+            (data, response) = try await PanelHTTPTransfer.load(asset, limit: limit, progress: progress)
         }
-        guard let response = received as? HTTPURLResponse, (200...599).contains(response.statusCode),
-              !(300...399).contains(response.statusCode), response.expectedContentLength <= Int64(limit) else {
+        guard (200...599).contains(response.statusCode), !(300...399).contains(response.statusCode) else {
             throw PanelError("The panel’s network service returned an unsupported response.")
         }
-        var data = Data()
-        if response.expectedContentLength > 0 { data.reserveCapacity(Int(response.expectedContentLength)) }
-        for try await byte in bytes {
-            guard data.count < limit else { throw PanelError("The network response is too large.") }
-            data.append(byte)
-        }
         let headers = response.value(forHTTPHeaderField: "Content-Type").map { ["content-type": $0] } ?? [:]
-        return NetworkReply(status: response.statusCode, headers: headers, data: data)
+        let expiry = response.url == request.url || response.value(forHTTPHeaderField: "Vary")?.contains("*") == true
+            ? nil : PanelNetworkPolicy.previewExpiry(cacheControl: response.value(forHTTPHeaderField: "Cache-Control"),
+                                                    age: response.value(forHTTPHeaderField: "Age"))
+        return NetworkReply(status: response.statusCode, headers: headers, data: data, previewExpiry: expiry)
     }
 }
 
@@ -1595,12 +1659,6 @@ private struct PanelMenuItem: Decodable {
         }
         return true
     }
-}
-
-private final class RejectRedirects: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) { completionHandler(nil) }
 }
 
 @MainActor

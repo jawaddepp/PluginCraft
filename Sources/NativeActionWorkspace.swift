@@ -264,7 +264,10 @@ final class NativeActionWorkspace: @unchecked Sendable {
         guard ["psd", "png", "jpg", "jpeg"].contains(ext) else {
             throw WorkspaceFailure("Photoshop placement supports PSD, PNG, and JPEG files.")
         }
-        guard asset.data.count <= 64 * 1_024 * 1_024, asset.data.count <= 256 * 1_024 * 1_024 - stagedBytes,
+        guard asset.data.count <= 64 * 1_024 * 1_024 else {
+            throw WorkspaceFailure("This asset is \(asset.data.count) bytes. Photoshop placement supports up to 64 MiB per file.")
+        }
+        guard asset.data.count <= 256 * 1_024 * 1_024 - stagedBytes,
               stagedAssetCount < 256 else {
             throw WorkspaceFailure("The panel exceeded the Photoshop template storage limit.")
         }
