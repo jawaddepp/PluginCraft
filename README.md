@@ -20,7 +20,7 @@ Terminal, Xcode, and Rust are unnecessary for the graphical patcher. The patcher
 2. Download and extract the PluginCraft source ZIP from [GitHub Releases](https://github.com/jawaddepp/PluginCraft/releases/latest), then open Terminal in the extracted folder. To get the source with Git, run:
 
    ```sh
-   git clone --branch v0.4.9 --depth 1 https://github.com/jawaddepp/PluginCraft.git
+   git clone --branch v0.4.10 --depth 1 https://github.com/jawaddepp/PluginCraft.git
    cd PluginCraft
    ```
 
@@ -33,10 +33,10 @@ Terminal, Xcode, and Rust are unnecessary for the graphical patcher. The patcher
 
 ### Use Filter Archive inside PhotoCraft
 
-1. Open an image in the patched **PhotoCraft**. Select one visible, top-level pixel layer. Use Normal blending and full opacity and fill, with no active canvas selection, layer masks, clipping, or styles. Multichannel documents use their full composite.
+1. Open an image in the patched **PhotoCraft**. For a result on a new layer in the same document, select one visible, top-level pixel layer with Normal blending and full opacity and fill. Clear any canvas selection and use a layer without masks, clipping, or styles. On other selections, PluginCraft can open the panel using the visible composite.
 2. Choose **Filter → Plug-ins → Open Photoshop CCX…** and select your original `Filter-Archive.ccx`. The panel opens on the right. Sign in to SesoHQ if prompted. PhotoCraft saves a copy of the CCX in its plug-in library. To open it again, choose its name from the same menu entry. Use **Add CCX…** for another plug-in or a newer version. **Remove…** clears the selected saved copy. The patched PhotoCraft and the separate source-built app share the library in `~/Library/Application Support/PluginCraft`. The first time the separate app opens the library, it copies plug-ins saved by earlier versions of that app from its own settings folder. Those earlier copies remain in place.
 3. The panel uses a compact layout on narrow windows. Click the chevron to collapse it and give the canvas more room. On wider windows, click the diagonal arrows to put the preview, filters, and settings side by side. The filter catalog’s grid button switches to two columns. In **Rim Light**, drag the light handle in the preview to change its direction.
-4. Click **Apply to new layer**. RGB, Grayscale, CMYK, and Lab documents receive a result layer in the document's colour mode and bit depth. Each Apply is one undo step. PluginCraft keeps the source and earlier results from the same session as hidden layers to preserve transparency. Bitmap, Indexed Color, Duotone, and Multichannel open the result in a separate unsaved RGB document. Save the document as a PhotoCraft project to keep the layers.
+4. Click **Apply to new layer**. With a supported pixel layer, RGB, Grayscale, CMYK, and Lab documents receive a result layer in the document's colour mode and bit depth. Each Apply is one undo step. PluginCraft keeps the source and earlier results from the same session as hidden layers to preserve transparency. Visible composite previews and Bitmap, Indexed Color, Duotone, and Multichannel documents open the result in a separate unsaved RGB document. Save the document as a PhotoCraft project to keep the layers.
 
 Plugins process a temporary 8-bit RGB copy. The filtered result has the input precision of that copy, even when the destination uses 16 or 32 bits per channel. The embedded panel processes up to 24 million pixels at full resolution. On a larger canvas, PluginCraft can use the selected pixel layer’s region with up to 128 pixels of padding on each side. The panel labels that view **Layer region**. Effects are clipped at the region’s edges, and the result returns to the same position on the original canvas.
 
