@@ -51,7 +51,27 @@ do {
     } else {
         let bridge = PhotoCraftBridge(port: UInt16(args[1])!, tokenFile: URL(fileURLWithPath: args[2]),
                                       workspace: URL(fileURLWithPath: args[3]))
-        if args.count > 4, args[4] == "--editable" {
+        if args.count > 4, args[4] == "--composite-open" {
+            let session = try bridge.prepareLayer(filterName: "Composite Test", maxPixels: 24_000_000,
+                                                  allowsEditable: true, allowsCompositePreview: true)
+            precondition(session.usesComposite && session.sourceContext?.label == "Visible composite")
+            precondition(session.actionSource().layerIndex == nil)
+            let pixels = try UXPPixels(input: session.input)
+            let center = ((pixels.height / 2) * pixels.width + pixels.width / 2) * 4
+            let sample = pixels.rgba[center..<center + 4].map(String.init).joined(separator: ",")
+            FileHandle.standardOutput.write(Data((sample + "\n").utf8))
+            if args.count > 5 {
+                guard readLine() == "apply" else { exit(3) }
+                let worker = try NativeActionWorkspace(executable: URL(fileURLWithPath: args[5]), source: session.actionSource())
+                _ = try worker.perform([:], command: "begin")
+                _ = try worker.perform(["descriptor": .object(["_obj": .string("newPlacedLayer")])], command: "step")
+                let result = try worker.perform(["preferLayeredResult": .boolean(false)], command: "finish")
+                precondition(result.renderedFile != nil && result.editableResult != nil)
+                guard case .boolean(true) = try session.applyNative(result) else {
+                    preconditionFailure("Expected a separate RGB result.")
+                }
+            }
+        } else if args.count > 4, args[4] == "--editable" {
             let executable = URL(fileURLWithPath: args[5])
             let revision = Int64(args[6])!
             let session = try bridge.prepareLayer(filterName: "Editable Test", allowsEditable: true)
@@ -94,7 +114,10 @@ do {
         } else if args.count > 4, args[4] == "--place-asset" {
             let executable = URL(fileURLWithPath: args[5])
             let file = URL(fileURLWithPath: args[6])
-            let session = try bridge.prepareLayer(filterName: "Placement Test", allowsEditable: true)
+            let composite = args.contains("--composite-selection")
+            let session = try bridge.prepareLayer(filterName: "Placement Test", allowsEditable: true,
+                                                  allowsCompositePreview: composite)
+            precondition(session.usesComposite == composite)
             let coordinated = args.contains("--selection")
             for _ in 0..<2 {
                 if coordinated {
@@ -155,7 +178,7 @@ do {
             precondition(geometry.count == 9)
             let session = try bridge.prepareLayer(filterName: "Region Test", maxPixels: geometry[0])
             let image = try UXPPixels(input: session.input)
-            precondition(session.regionDescription != nil && session.resolution == 300)
+            precondition(session.sourceContext?.label == "Layer region" && session.resolution == 300)
             precondition(image.width == geometry[1] && image.height == geometry[2])
             let left = geometry[3], top = geometry[4], width = geometry[5], height = geometry[6]
             func pixel(_ x: Int, _ y: Int) -> [UInt8] {
@@ -295,11 +318,13 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
     editable = "Editable.png"
     placement = "Placement Canvas.png"
     selection_canvas = "Placement Selection.png"
+    composite_canvas = "Composite Canvas.png"
     asset = "Amber Shape.png"
     for name in (*cases, persistent, editable):
         fixture(exchange / name)
     fixture(exchange / placement, pixels=((40,100,200,255),) * 64, height=64)
     fixture(exchange / selection_canvas, pixels=((40,100,200,255),) * 64, height=64)
+    fixture(exchange / composite_canvas, pixels=((40,100,200,255),) * 64, height=64)
     fixture(exchange / asset, pixels=((237,147,18,255),) * 4097, height=4096)
     harness = root / "main.swift"
     harness.write_text(HARNESS)
@@ -553,6 +578,88 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
                 if run.poll() is None:
                     run.kill()
         print("Placement accepted multi-selection and nested layers, and did not make a stale filter snapshot current.")
+
+        control(port, token, "app.open", {"path": composite_canvas})
+        initial = control(port, token, "ui.inspect")["session"]
+        original_index = initial["active"]
+        base_layer = document()["activeLayer"]
+        top = command("layer.duplicate", {"layer": base_layer, "name": "Masked Layer"})["layer"]
+        command("image.adjustments.invert")
+        command("layer.layerMask.revealAll")
+        control(port, token, "app.open", {"path": "Verified-Persistent.png"})
+        command("document.activate", {"document": original_index})
+        composite_args = [runner, str(port), token_file, exchange, "--composite-open"]
+
+        def check_preview(expected):
+            before = document()
+            original_tabs = control(port, token, "ui.inspect")["session"]
+            result = subprocess.run(composite_args, capture_output=True, text=True, timeout=45)
+            assert result.returncode == 0 and result.stdout.strip() == expected, (result.stderr, result.stdout, before)
+            assert document() == before, document()
+            assert control(port, token, "ui.inspect")["session"] == original_tabs
+
+        check_preview("215,155,55,255")
+        command("layer.setProps", {"layer": top, "visible": False})
+        check_preview("40,100,200,255")
+        command("layer.setProps", {"layer": top, "visible": True})
+        group = command("layer.groupLayers", {"layer": top, "name": "Masked Group"})["layer"]
+        check_preview("215,155,55,255")
+        command("layer.setExpanded", {"layer": group, "expanded": True})
+        command("layer.select", {"layer": top})
+        check_preview("215,155,55,255")
+        command("layer.select", {"layer": base_layer, "mode": "add"})
+        check_preview("215,155,55,255")
+        command("select.deselectLayers")
+        check_preview("215,155,55,255")
+        command("layer.newAdjustmentLayer.invert")
+        check_preview("40,100,200,255")
+        print("Composite panel capture preserved selection, history and the active tab for masked, hidden, grouped, multi-selected, deselected and adjustment layers.")
+
+        for stale in (False, True):
+            before = document()
+            with subprocess.Popen([*composite_args, sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as run:
+                try:
+                    assert select.select([run.stdout], [], [], 45)[0], "Waiting for composite preview"
+                    assert run.stdout.readline().strip() == ("215,155,55,255" if stale else "40,100,200,255")
+                    assert document() == before
+                    if stale:
+                        command("layer.setProps", {"layer": top, "visible": False})
+                        changed = document()
+                    _, error = run.communicate("apply\n", timeout=50)
+                finally:
+                    if run.poll() is None:
+                        run.kill()
+            if stale:
+                assert run.returncode == 2 and "composite changed" in error and document() == changed, error
+            else:
+                assert run.returncode == 0, error
+                separate = document()
+                assert separate["name"].endswith("— Composite Test") and separate["path"] is None, separate
+                assert (separate["mode"], separate["depth"], separate["width"], separate["height"]) == ("Rgb", 8, 64, 64), separate
+                control(port, token, "app.save", {"path": "Composite-result.png"})
+                actual = subprocess.check_output([runner, "--sample-center", exchange / "Composite-result.png"], text=True)
+                assert actual.strip() == "40,100,200,255", actual
+                command("document.activate", {"document": original_index})
+                assert document() == before
+                command("layer.setProps", {"layer": before["activeLayer"], "visible": False})
+        print("Native composite Apply produced a separate RGB document, preserved the layer stack, and refused a stale composite.")
+
+        command("layer.select", {"layer": group})
+        before = document()
+        subprocess.run([runner, str(port), token_file, exchange, "--place-asset", sys.argv[1],
+                        exchange / asset, "--composite-selection"], check=True, timeout=75)
+        placed = document()
+        group_index = next(index for index, layer in enumerate(placed["layers"]) if layer["id"] == group)
+        children = placed["layers"][group_index]["children"]
+        assert [layer["kind"] for layer in children[:2]] == ["Smart Object", "Smart Object"], placed
+        assert children[0]["id"] == placed["activeLayer"]
+        assert children[2:] == before["layers"][group_index]["children"], placed
+        assert [layer_content(layer) for layer in placed["layers"] if layer["id"] != group] == [
+            layer_content(layer) for layer in before["layers"] if layer["id"] != group], placed
+        command("edit.undo")
+        assert len(document()["layers"][group_index]["children"]) == len(children) - 1
+        print("Asset placement from a composite panel inserted separate Smart Objects without modifying existing layers.")
 
         def run_format(name, mode, depth, makes_rgb_document=False):
             if makes_rgb_document:

@@ -104,7 +104,7 @@ private final class EmbeddedPhotoCraft: NSObject {
     private func browseForCCX() -> Selection? {
         let picker = NSOpenPanel()
         picker.title = "Open Photoshop CCX"
-        picker.message = "Choose an HTML UXP panel for the selected PhotoCraft pixel layer."
+        picker.message = "Choose an HTML UXP panel for the active PhotoCraft document."
         picker.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         picker.allowedContentTypes = [UTType(filenameExtension: "ccx") ?? .data]
         guard picker.runModal() == .OK, let file = picker.url else { return nil }
@@ -117,7 +117,8 @@ private final class EmbeddedPhotoCraft: NSObject {
             do {
                 let host = UXPPanelHost(panel: panel)
                 let session = try bridge.prepareLayer(filterName: panel.name, maxPixels: UXPPanelHost.maxPixels,
-                                                      approvedReduction: approvedReduction, allowsEditable: true)
+                                                      approvedReduction: approvedReduction, allowsEditable: true,
+                                                      allowsCompositePreview: true)
                 try host.openEmbedded(session: session, editorWindowNumber: windowNumber) { [weak self] error in
                     self?.panelClosed(in: windowNumber, error: error)
                 }

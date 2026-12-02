@@ -44,8 +44,8 @@ struct UXPPanelHost {
         }
         DispatchQueue.main.async {
             PanelWindow(panel: panel, image: image, resolution: session.resolution, document: document,
-                        regionDescription: session.regionDescription, editorWindowNumber: editorWindowNumber,
-                        editableLayer: editableLayer, supportsEditable: session.supportsEditable,
+                        sourceContext: session.sourceContext, editorWindowNumber: editorWindowNumber,
+                        editableLayer: editableLayer, supportsEditable: session.supportsEditable, usesComposite: session.usesComposite,
                         actionSource: { session.actionSource() }, apply: { rgba in
                 defer { try? FileManager.default.removeItem(at: session.output) }
                 try image.save(rgba: rgba, output: session.output)
@@ -141,11 +141,12 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private let height: Int
     private let dpi: Double
     private let document: UXPPanelHost.DocumentInfo?
-    private let regionDescription: String?
+    private let sourceContext: (label: String, help: String)?
     private let pixels: Data
     private let editorWindowNumber: Int?
     private let editableLayer: NativeActionWorkspace.EditableLayer?
     private let supportsEditable: Bool
+    private let usesComposite: Bool
     private let actionSource: (@Sendable () -> NativeActionWorkspace.Source)?
     private let actionExecutable: URL?
     private let apply: (@Sendable (Data) throws -> Void)?
@@ -186,8 +187,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private var finished = false
 
     init(panel: CCXPackage.Panel, image: UXPPixels, resolution: Double? = nil, document: UXPPanelHost.DocumentInfo? = nil,
-         regionDescription: String? = nil, editorWindowNumber: Int? = nil,
-         editableLayer: NativeActionWorkspace.EditableLayer? = nil, supportsEditable: Bool = false,
+         sourceContext: (label: String, help: String)? = nil, editorWindowNumber: Int? = nil,
+         editableLayer: NativeActionWorkspace.EditableLayer? = nil, supportsEditable: Bool = false, usesComposite: Bool = false,
          actionSource: (@Sendable () -> NativeActionWorkspace.Source)? = nil,
          apply: (@Sendable (Data) throws -> Void)? = nil,
          applyActionResult: (@Sendable (NativeActionWorkspace.Answer, Bool) throws -> JSONValue)? = nil,
@@ -198,11 +199,12 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         self.height = image.height
         self.dpi = resolution ?? image.dpiWidth
         self.document = document
-        self.regionDescription = regionDescription
+        self.sourceContext = sourceContext
         self.pixels = image.rgba
         self.editorWindowNumber = editorWindowNumber
         self.editableLayer = editableLayer
         self.supportsEditable = supportsEditable
+        self.usesComposite = usesComposite
         self.actionSource = actionSource
         actionExecutable = actionSource.map { _ in Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/PhotoCraft") }
         self.apply = apply
@@ -299,9 +301,9 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             picker.controlSize = .small
             picker.lineBreakMode = .byTruncatingTail
             picker.setAccessibilityLabel("Panel entrypoint")
-            picker.toolTip = regionDescription
+            picker.toolTip = sourceContext?.help
             for entry in panel.entrypoints {
-                let title = regionDescription == nil ? entry.label : "\(entry.label) — Layer region"
+                let title = sourceContext.map { "\(entry.label) — \($0.label)" } ?? entry.label
                 let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
                 item.representedObject = entry.id
                 picker.menu?.addItem(item)
@@ -373,7 +375,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
 
     private func embed(_ webView: WKWebView, url: URL, in content: NSView, editor: NSWindow) throws {
         let dock = try EditorPanelDock(webView: webView, title: panel.name, panelPicker: panelPicker, panelMenuButton: panelMenuButton,
-                                       regionDescription: regionDescription,
+                                       sourceContext: sourceContext,
                                        onFirstLayout: { [weak editor, weak webView] in
             NSApp.activate(ignoringOtherApps: true)
             editor?.makeKeyAndOrderFront(nil)
@@ -742,8 +744,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             case "begin", "finish":
                 guard pixelUpload == nil else { throw PanelError("There is an incomplete Photoshop pixel write.") }
                 if command == "finish" {
-                    fields["preferLayeredResult"] = .boolean(supportsEditable)
-                    if !placingAsset, parameters["releaseLayers"] as? Bool == true {
+                    fields["preferLayeredResult"] = .boolean(supportsEditable && (!usesComposite || placingAsset))
+                    if !usesComposite, !placingAsset, parameters["releaseLayers"] as? Bool == true {
                         fields["releaseLayers"] = .boolean(true)
                     }
                 }

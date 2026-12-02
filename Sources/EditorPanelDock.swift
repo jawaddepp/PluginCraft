@@ -36,7 +36,7 @@ final class EditorPanelDock: NSVisualEffectView {
     private var widthButtonLabel: String { usesWideLayout ? "Use compact panel layout" : "Use wide panel layout" }
 
     init(webView: WKWebView, title: String, panelPicker: NSPopUpButton?, panelMenuButton: NSButton,
-         regionDescription: String? = nil, onFirstLayout: @escaping () -> Void,
+         sourceContext: (label: String, help: String)? = nil, onFirstLayout: @escaping () -> Void,
          onVisibilityChange: @escaping (Bool) -> Void, onClose: @escaping () -> Void) throws {
         let env = ProcessInfo.processInfo.environment
         guard let width = env["PLUGINCRAFT_HOST_DOCK_FILE"], let rect = env["PLUGINCRAFT_HOST_DOCK_RECT_FILE"] else {
@@ -50,15 +50,15 @@ final class EditorPanelDock: NSVisualEffectView {
         self.onClose = onClose
         self.onFirstLayout = onFirstLayout
         self.onVisibilityChange = onVisibilityChange
-        heading = NSTextField(labelWithString: regionDescription == nil ? title : "\(title) — Layer region")
+        heading = NSTextField(labelWithString: sourceContext.map { "\(title) — \($0.label)" } ?? title)
         super.init(frame: .zero)
         material = .sidebar
         blendingMode = .withinWindow
         setAccessibilityLabel("PluginCraft panel")
         heading.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold)
         heading.lineBreakMode = .byTruncatingTail
-        heading.toolTip = regionDescription
-        heading.setAccessibilityHelp(regionDescription)
+        heading.toolTip = sourceContext?.help
+        heading.setAccessibilityHelp(sourceContext?.help)
         heading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         close.target = self
         close.action = #selector(closeDock)

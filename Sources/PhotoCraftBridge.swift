@@ -20,24 +20,40 @@ struct PhotoCraftBridge {
     }
 
     func prepareLayer(filterName: String, maxPixels: Int? = nil,
-                      approvedReduction: ReducedFilterResolution? = nil, allowsEditable: Bool = false) throws -> LayerSession {
+                      approvedReduction: ReducedFilterResolution? = nil, allowsEditable: Bool = false,
+                      allowsCompositePreview: Bool = false) throws -> LayerSession {
         let control = try PhotoCraftControl(port: port, tokenFile: tokenFile, allowsLegacyControl: allowsLegacyControl)
         let initial = try control.snapshot()
+        if allowsCompositePreview, initial.active == nil {
+            throw BridgeFailure("Open a document in PhotoCraft before opening a plug-in.")
+        }
         let original = try initial.requireActive()
-        let (sourceLayerID, name) = try initial.validateSource(allowsEditable: allowsEditable)
-        let selectedSmartObject = allowsEditable && initial.layer(sourceLayerID)?["kind"] as? String == "Smart Object"
         let format = try initial.filterFormat()
         guard initial.supportsGuards || format.supportsLayers else {
             throw BridgeFailure("Open this document in the patched PhotoCraft app to deliver a separate RGB result.")
         }
         try control.requireIdleActions()
-        if let approvedReduction, !approvedReduction.matches(original, layer: sourceLayerID) {
-            throw BridgeFailure("The active document changed while choosing the filter resolution. Open the filter again.")
-        }
         guard original.size.allSatisfy({ $0 > 0 }) else { throw BridgeFailure("PhotoCraft did not report valid canvas dimensions.") }
         if let maxPixels, maxPixels < 1 { throw BridgeFailure("The filter's pixel limit is invalid.") }
-        if selectedSmartObject, original.size[1] > NativeActionWorkspace.maxPixels / original.size[0] {
-            throw BridgeFailure("Editing a Smart Object through Photoshop actions requires a canvas of at most \(NativeActionWorkspace.maxPixels.formatted()) pixels.")
+        let fitsWorkspace = original.size[1] <= NativeActionWorkspace.maxPixels / original.size[0]
+        let source: (id: UInt64?, name: String)?
+        do {
+            let layer = try initial.validateSource(allowsEditable: allowsEditable)
+            if allowsEditable, !fitsWorkspace, initial.layer(layer.id)?["kind"] as? String == "Smart Object" {
+                throw BridgeFailure("Editing a Smart Object through Photoshop actions requires a canvas of at most \(NativeActionWorkspace.maxPixels.formatted()) pixels.")
+            }
+            source = layer
+        } catch is BridgeFailure where initial.supportsGuards && allowsCompositePreview {
+            source = nil
+        }
+        let usesComposite = source == nil
+        let maxPixels = if usesComposite, allowsEditable {
+            maxPixels.map { min($0, NativeActionWorkspace.maxPixels) }
+        } else { maxPixels }
+        let sourceLayerID = source?.id
+        let selectedSmartObject = allowsEditable && initial.layer(sourceLayerID)?["kind"] as? String == "Smart Object"
+        if let approvedReduction, !approvedReduction.matches(original, layer: sourceLayerID) {
+            throw BridgeFailure("The active document changed while choosing the filter resolution. Open the filter again.")
         }
         let region = format.supportsLayers ? maxPixels.flatMap {
             FilterRegion(snapshot: initial, layer: sourceLayerID, canvas: original.size, limit: $0)
@@ -69,12 +85,19 @@ struct PhotoCraftBridge {
         let session = LayerSession(bridge: self, folder: folder, original: original, layerID: sourceLayerID,
                                    processingSize: processingSize, region: region, format: format, exactSource: exactSource,
                                    resolution: (initial.document["resolution"] as? Double).flatMap { $0.isFinite && $0 > 0 ? $0 : nil },
-                                   sourceName: name, sourceZoom: initial.zoom,
-                                   resultName: "\(name) — \(filterName)\(reducedLabel)",
+                                   sourceName: source?.name ?? "Visible composite", sourceZoom: initial.zoom,
+                                   resultName: "\(source?.name ?? original.name) — \(filterName)\(reducedLabel)",
+                                   usesComposite: usesComposite,
                                    supportsEditable: allowsEditable && initial.supportsGuards && exactSource)
 
-        try exportLayer(sourceLayerID, from: original, format: format, size: processingSize, region: region, to: session.input, using: control)
-        if selectedSmartObject, let sourceLayerID {
+        try exportLayer(sourceLayerID, from: original, format: format, size: processingSize, region: region,
+                        to: session.input, using: control, usesComposite: usesComposite)
+        if usesComposite {
+            let restored = try control.activateOriginal(original, layerID: nil, lastResult: nil, requiresFilterSource: false)
+            guard try restored.requireActive().identifiesOriginalVersion(as: original) else {
+                throw BridgeFailure("The document changed while capturing its visible layers. Open the plug-in again.")
+            }
+        } else if selectedSmartObject, let sourceLayerID {
             try exportSmartObject(sourceLayerID, from: original, format: format, to: session.initialPSD, using: control)
             let restored = try control.activateOriginal(original, layerID: sourceLayerID, lastResult: nil, allowsEditable: true)
             guard try restored.requireActive().identifiesOriginalVersion(as: original) else {
@@ -100,12 +123,16 @@ struct PhotoCraftBridge {
         private let layerID: UInt64?
         private let processingSize: [Int]
         private let region: FilterRegion?
-        var regionDescription: String? {
-            region.map { "Effects are limited to \($0.size[0]) × \($0.size[1]) px at X \($0.x), Y \($0.y)." }
+        var sourceContext: (label: String, help: String)? {
+            if usesComposite {
+                return ("Visible composite", "Filters use a snapshot of the visible layers and open a separate RGB document.")
+            }
+            return region.map { ("Layer region", "Effects are limited to \($0.size[0]) × \($0.size[1]) px at X \($0.x), Y \($0.y).") }
         }
         private let format: FilterDocumentFormat
         private let exactSource: Bool
         private let resultName: String
+        let usesComposite: Bool
         let supportsEditable: Bool
         private let applyLock = NSLock()
         // These values change only while applyLock is held.
@@ -118,7 +145,7 @@ struct PhotoCraftBridge {
         fileprivate init(bridge: PhotoCraftBridge, folder: URL, original: PhotoCraftTab, layerID: UInt64?,
                          processingSize: [Int], region: FilterRegion?, format: FilterDocumentFormat, exactSource: Bool,
                          resolution: Double?, sourceName: String, sourceZoom: Double?, resultName: String,
-                         supportsEditable: Bool) {
+                         usesComposite: Bool, supportsEditable: Bool) {
             self.bridge = bridge
             self.folder = folder
             self.baseline = original
@@ -132,6 +159,7 @@ struct PhotoCraftBridge {
             documentName = original.name
             self.sourceZoom = sourceZoom
             self.resultName = resultName
+            self.usesComposite = usesComposite
             self.supportsEditable = supportsEditable
             input = folder.appendingPathComponent("source.png")
             output = folder.appendingPathComponent("result.png")
@@ -158,14 +186,14 @@ struct PhotoCraftBridge {
                 try applyLayered(file: editable.source.file, indices: [index], editable: editable.layer, preservingSource: true)
                 return .object(["placedAsset": .boolean(true)])
             }
-            if let editable = answer.editableResult, let index = editable.source.layerIndex, supportsEditable {
+            if !usesComposite, let editable = answer.editableResult, let index = editable.source.layerIndex, supportsEditable {
                 try applyLayered(file: editable.source.file, indices: [index], editable: editable.layer)
                 let settings = editable.layer.generatorSettings
                 var layer: [String: JSONValue] = ["name": .string(editable.layer.name)]
                 layer["generatorSettings"] = settings
                 return .object(["editableLayer": .object(layer)])
             }
-            if let released = answer.releasedResult, supportsEditable {
+            if !usesComposite, let released = answer.releasedResult, supportsEditable {
                 try applyLayered(file: released.file, indices: released.layerIndices, editable: nil)
                 return .object(["releasedLayers": .boolean(true)])
             }
@@ -244,7 +272,7 @@ struct PhotoCraftBridge {
             if preservingSource {
                 // Keep an earlier filter snapshot stale if the document was already
                 // changed before this independent insertion.
-                if target.identifiesOriginalVersion(as: baseline) { baseline = edited }
+                if !usesComposite, target.identifiesOriginalVersion(as: baseline) { baseline = edited }
                 return
             }
             if let nativeSource { try? FileManager.default.removeItem(at: nativeSource.file) }
@@ -268,9 +296,16 @@ struct PhotoCraftBridge {
             let control = try PhotoCraftControl(port: bridge.port, tokenFile: bridge.tokenFile,
                                                 allowsLegacyControl: bridge.allowsLegacyControl)
             try control.requireIdleActions()
-            let current = try bridge.verifiedTarget(baseline, layerID: layerID, lastResult: lastResult,
-                                                    input: input, exactSource: exactSource, region: region, using: control)
+            let current = if usesComposite {
+                try control.activateOriginal(baseline, layerID: nil, lastResult: nil, requiresFilterSource: false)
+            } else {
+                try bridge.verifiedTarget(baseline, layerID: layerID, lastResult: lastResult,
+                                          input: input, exactSource: exactSource, region: region, using: control)
+            }
             let target = try current.requireActive()
+            if usesComposite, !target.identifiesOriginalVersion(as: baseline) {
+                throw BridgeFailure("The visible composite changed while the plug-in was open. Reopen it to capture the updated document.")
+            }
             guard try current.filterFormat() == format, (current.document["resolution"] as? Double) == resolution else {
                 throw BridgeFailure("The source document format changed. Open the filter again.")
             }
@@ -282,7 +317,8 @@ struct PhotoCraftBridge {
             var colorDraft: PhotoCraftTab?
             var colorLayer: UInt64?
             defer { control.closeScratch(colorDraft) }
-            if format.needsLinearResult {
+            let deliversSeparateDocument = usesComposite || !format.supportsLayers
+            if !deliversSeparateDocument, format.needsLinearResult {
                 let (draft, id, _) = try bridge.duplicateLayer(layerID, from: target, selected: current.activeLayer,
                                                               named: colorDraftName, format: format, using: control)
                 colorDraft = draft
@@ -308,7 +344,7 @@ struct PhotoCraftBridge {
                 try control.resizeScratch(result, layer: resultLayer, to: nativeSize)
             }
             scratchResult = workingResult
-            if !format.supportsLayers {
+            if deliversSeparateDocument {
                 let delivered = try control.guardedCommand("image.duplicate", ["name": resultName, "pluginCraftUnsaved": true],
                                                            documents: [target], active: workingResult, layer: resultLayer,
                                                            commitID: UUID())
@@ -403,13 +439,13 @@ struct PhotoCraftBridge {
 
     private func exportLayer(_ layerID: UInt64?, from original: PhotoCraftTab, selected: UInt64? = nil,
                              format: FilterDocumentFormat, size: [Int], region: FilterRegion?, to file: URL,
-                             using control: PhotoCraftControl) throws {
-        // Duplicating to New captures just this layer and keeps the original document's history.
+                             using control: PhotoCraftControl, usesComposite: Bool = false) throws {
         let draftName = "PluginCraft Input \(UUID().uuidString)"
         var disposableDraft: PhotoCraftTab?
         defer { control.closeScratch(disposableDraft) }
         let (scratch, originalLayer, duplicatedSource) = try duplicateLayer(layerID, from: original, selected: selected ?? layerID,
-                                                                           named: draftName, format: format, using: control)
+                                                                           named: draftName, format: format, using: control,
+                                                                           compositeSize: usesComposite ? size : nil)
         var working = scratch
         disposableDraft = working
         var duplicatedLayer = originalLayer
@@ -444,19 +480,22 @@ struct PhotoCraftBridge {
     }
 
     private func duplicateLayer(_ layerID: UInt64?, from original: PhotoCraftTab, selected: UInt64?,
-                                named name: String, format: FilterDocumentFormat,
-                                using control: PhotoCraftControl) throws -> (PhotoCraftTab, UInt64?, [String: Any]?) {
+                                named name: String, format: FilterDocumentFormat, using control: PhotoCraftControl,
+                                compositeSize: [Int]? = nil) throws -> (PhotoCraftTab, UInt64?, [String: Any]?) {
         let duplicate = if format.supportsLayers, let layerID {
             try control.guardedCommand("layer.duplicate", ["layer": layerID, "document": "new", "documentName": name],
                                        active: original, layer: selected)
         } else {
-            try control.guardedCommand("image.duplicate", ["name": name], active: original, layer: selected)
+            // Reduced previews resize the layer stack before rendering to bound compositing memory.
+            // Other modes keep their original colour data for the export conversion.
+            try control.guardedCommand("image.duplicate", ["name": name, "mergedOnly": compositeSize == original.size && format.mode == "Rgb"],
+                                       active: original, layer: selected)
         }
         let draft = try control.state(after: duplicate)
         let failure = BridgeFailure("The active document changed during the handoff. Run the filter again.")
         guard let scratch = draft.active, scratch.name == name,
               scratch.index == duplicate["document"] as? Int else { throw failure }
-        if format.mode == "Multichannel" { return (scratch, draft.activeLayer, nil) }
+        if compositeSize != nil || format.mode == "Multichannel" { return (scratch, draft.activeLayer, nil) }
         guard let layer = draft.activeLayer,
               !format.supportsLayers || layer == duplicate["layer"] as? UInt64,
               let source = draft.topLevelLayers.first(where: { $0["id"] as? UInt64 == layer }) else {
@@ -920,7 +959,7 @@ private final class PhotoCraftControl {
     }
 
     func activateOriginal(_ original: PhotoCraftTab, layerID: UInt64?, lastResult: UInt64?,
-                          allowsEditable: Bool = false) throws -> PhotoCraftSnapshot {
+                          allowsEditable: Bool = false, requiresFilterSource: Bool = true) throws -> PhotoCraftSnapshot {
         let current = try snapshot()
         guard !current.hasDialog else {
             throw BridgeFailure("A PhotoCraft dialog interrupted Apply. Close it and run the filter again.")
@@ -937,7 +976,9 @@ private final class PhotoCraftControl {
               active.identifiesSameDocument(as: original) else {
             throw BridgeFailure("The original PhotoCraft document is no longer available. Run the filter again.")
         }
-        _ = try confirmed.validateSource(layerID: layerID, lastResult: lastResult, allowsEditable: allowsEditable)
+        if requiresFilterSource {
+            _ = try confirmed.validateSource(layerID: layerID, lastResult: lastResult, allowsEditable: allowsEditable)
+        }
         return confirmed
     }
 
