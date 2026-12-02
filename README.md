@@ -20,7 +20,7 @@ Terminal, Xcode, and Rust are unnecessary for the graphical patcher. The patcher
 2. Download and extract the PluginCraft source ZIP from [GitHub Releases](https://github.com/jawaddepp/PluginCraft/releases/latest), then open Terminal in the extracted folder. To get the source with Git, run:
 
    ```sh
-   git clone --branch v0.4.10 --depth 1 https://github.com/jawaddepp/PluginCraft.git
+   git clone --branch v0.4.11 --depth 1 https://github.com/jawaddepp/PluginCraft.git
    cd PluginCraft
    ```
 
@@ -127,7 +127,9 @@ Texturelabs Retratone 1.0.6 activated through its official Verify form inside Ph
 
 The patched editor runs supported Photoshop Smart Object, layer style, and imaging actions in a disposable native engine session. Its RGB8 workspace supports up to 16,777,216 pixels and 384 MiB per layered result. The guarded handoff uses a private PhotoCraft bundle and updates only the selected effect after the workspace completes. Retratone settings persist in PhotoCraft's PSD metadata.
 
-The workspace sizes temporary layers by memory rather than by a fixed pixel count. Retratone's Scale setting below 31 scales each halftone layer to 200 % and back, which v0.4.10 refused with `transform exceeds workspace limit` on canvases of about 6 megapixels and more. A transform is now refused, before any memory is allocated, only when its result would take more than a quarter of what the workspace has left. The workspace uses at most three quarters of the Mac's memory, and the message names the result's size. If the workspace passes that limit after a step, Apply stops and names the step and the amount of memory used. It does not continue into swap until the step timeout. In the replayed Retratone steps on a 4096 × 4096 image, the workspace peaked at about 5.1 GB of memory with Scale below 31. The same image used 9.3 GB with v0.4.10 at Scale 31 or higher, and now uses about 5.0 GB. Results matched v0.4.10 exactly where v0.4.10 could apply them. Below Scale 31 on large images they matched a build without the pixel limit.
+Retratone's Scale setting below 31 temporarily doubles each halftone layer's width and height. On canvases of about 6 megapixels and larger, the temporary layer could exceed the transform pixel limit in v0.4.10. The workspace now checks the estimated output bytes before allocating a transform and reports the dimensions and memory required when it exceeds the transform budget. It checks resident memory after each action and ends Apply if the worker is over its limit. Loading a large source or running a single action can still cause memory pressure.
+
+Offline replays on a 4096 × 4096 image measured a peak worker memory footprint of about 5.1 GB with Scale below 31. At Scale 31 or higher, the peak fell from 9.3 GB in v0.4.10 to about 5.0 GB. Rendered pixels matched v0.4.10 in cases that already worked and matched a full-resolution reference in the low-Scale cases that previously failed.
 
 When an Apply fails, the notice and the plug-in see the first error, even if the plug-in sends more steps after it. A property PhotoCraft cannot report fails only that request, as in Photoshop. A second Apply started while one is running or delivering its result waits for it, so a quick series of setting changes applies the last settings last. Nested `executeAsModal` calls still run inside the operation that made them. PluginCraft's JavaScript engine cannot tell an independent call from a nested one, so it infers this from timing. A call made while that operation waits on PhotoCraft is treated as independent. If the operation then stays idle for 250 ms, as one awaiting the call does, the call joins it.
 
