@@ -4343,6 +4343,299 @@ index bc61ef4..25eb8be 100644
 +    let error = load(&damaged, &LoadOptions::default()).unwrap_err().to_string();
 +    assert!(error.contains(&path), "{error}");
 +}
+diff --git a/crates/io/src/pixels.rs b/crates/io/src/pixels.rs
+index 63c6742..eddde71 100644
+--- a/crates/io/src/pixels.rs
++++ b/crates/io/src/pixels.rs
+@@ -78 +78,2 @@ pub fn try_interleave(planes: &[Option<&[u8]>], fill: &[Vec<u8>], n: usize, s: S
+-fn interleave_into(planes: &[Option<&[u8]>], fill: &[Vec<u8>], n: usize, s: SampleType, invert: &[bool], out: &mut [u8]) {
++/// Writes into a caller-owned slice of `n * planes.len() * s.bytes()` bytes.
++pub(crate) fn interleave_into(planes: &[Option<&[u8]>], fill: &[Vec<u8>], n: usize, s: SampleType, invert: &[bool], out: &mut [u8]) {
+diff --git a/crates/io/src/psd_budget.rs b/crates/io/src/psd_budget.rs
+index 9a91469..3cae463 100644
+--- a/crates/io/src/psd_budget.rs
++++ b/crates/io/src/psd_budget.rs
+@@ -9,2 +9,2 @@ use photocraft_psd::{
+-    PsdFile,
+-    layer::{CHANNEL_REAL_USER_MASK, CHANNEL_USER_MASK, Rect},
++    Compression, PsdFile, Version,
++    layer::{CHANNEL_REAL_USER_MASK, CHANNEL_TRANSPARENCY, CHANNEL_USER_MASK, ChannelData, Rect},
+@@ -13,0 +14 @@ use crate::IoError;
++use crate::psd_import::layer_band_height;
+@@ -129,0 +131,44 @@ fn mul(a: u64, b: u64) -> Result<u64, IoError> {
++/// Workspace for the decoders of one layer or mask. The decoders open in parallel, then
++/// remain live through the band reads and native-sample writes into tiles.
++#[derive(Default)]
++struct RowWorkspace {
++    decoders: u64,
++    opening: u64,
++    decoded_band: u64,
++    encoded_band: u64,
++}
++
++impl RowWorkspace {
++    fn add_channel(&mut self, channel: &ChannelData, row_bytes: u64, height: u64, band_rows: u64, version: Version) -> Result<(), IoError> {
++        let band = mul(row_bytes, band_rows)?;
++        let source_bytes = if channel.stored.is_some() { channel.encoded_len() } else { 0 };
++        let (decoders, opening, encoded_band) = match channel.compression {
++            Some(Compression::Raw) => (0, 0, source_bytes.min(band)),
++            Some(Compression::Rle) => {
++                let (count_size, max_count) = if version.is_psb() { (4, u64::from(u32::MAX)) } else { (2, u64::from(u16::MAX)) };
++                let table = mul(height, count_size)?;
++                let offsets = mul(height + 1, 8)?;
++                (offsets, source_bytes.min(table), source_bytes.saturating_sub(table).min(mul(band_rows, max_count)?))
++            }
++            Some(Compression::Zip | Compression::ZipPrediction) => {
++                let plane = mul(row_bytes, height)?;
++                // Include zlib state. Prediction may need a full row of scratch after inflation.
++                let scratch = (inflate_scratch(plane, 1)? + (64 << 10)).max(row_bytes);
++                (plane, source_bytes.checked_add(scratch).ok_or_else(overflow)?, 0)
++            }
++            _ => return Ok(()), // The decoder rejects an absent or unsupported compression field.
++        };
++        self.decoders = self.decoders.checked_add(decoders).ok_or_else(overflow)?;
++        self.opening = self.opening.checked_add(opening).ok_or_else(overflow)?;
++        self.decoded_band = self.decoded_band.checked_add(band).ok_or_else(overflow)?;
++        self.encoded_band = self.encoded_band.checked_add(encoded_band).ok_or_else(overflow)?;
++        Ok(())
++    }
++
++    fn peak(&self, interleaved_band: u64) -> Result<u64, IoError> {
++        // The interleaved buffer is kept across reads but allocated after the decoders open.
++        let band = self.decoded_band.checked_add(self.encoded_band).and_then(|bytes| bytes.checked_add(interleaved_band)).ok_or_else(overflow)?;
++        self.decoders.checked_add(self.opening.max(band)).ok_or_else(overflow)
++    }
++}
++
+@@ -167,3 +212,2 @@ impl ImportBudget {
+-/// No decoding here: even a compact ZIP stream must be refused before inflation. The sum
+-/// deliberately counts full decoded planes for every compression method, plus their row
+-/// buffers, interleave output and float conversion workspace.
++/// No decoding here: even a compact ZIP stream must be refused before inflation. Layers and
++/// masks use the same band heights as the importer and reserve whole planes only for ZIP.
+@@ -184 +227,0 @@ pub fn estimate(file: &PsdFile) -> Result<PsdMemoryEstimate, IoError> {
+-                let pixels = mul(w as u64, hh as u64)?;
+@@ -186,5 +229,10 @@ pub fn estimate(file: &PsdFile) -> Result<PsdMemoryEstimate, IoError> {
+-                // Whole ZIP planes + band planes + interleave + temporary float pixels.
+-                // Counting a full layer for each band buffer also covers a single very wide row.
+-                let workspace = mul(pixels, mul(cc + 1, sample * 3 + 4)?)?.checked_add(inflate_scratch(mul(pixels, sample)?, cc + 1)?).ok_or_else(overflow)?;
+-                // RLE row indexes live beside decoded planes.
+-                budget.scratch(workspace.checked_add(mul(hh as u64 + 1, (cc + 1) * 8)?).ok_or_else(overflow)?);
++                let row_bytes = mul(w as u64, sample)?;
++                let packed_row = mul(row_bytes, cc + 1)?;
++                let rows = hh.min(layer_band_height(usize::try_from(packed_row).map_err(|_| overflow())?)) as u64;
++                let mut workspace = RowWorkspace::default();
++                for id in (0..cc as i16).chain([CHANNEL_TRANSPARENCY]) {
++                    if let Some(channel) = rec.channel(id) {
++                        workspace.add_channel(channel, row_bytes, hh as u64, rows, h.version)?;
++                    }
++                }
++                budget.scratch(workspace.peak(mul(packed_row, rows)?)?);
+@@ -194 +242,2 @@ pub fn estimate(file: &PsdFile) -> Result<PsdMemoryEstimate, IoError> {
+-                    if rec.channel(id).is_none() || rect.is_empty() {
++                    let Some(channel) = rec.channel(id) else { continue };
++                    if rect.is_empty() {
+@@ -200,2 +249,3 @@ pub fn estimate(file: &PsdFile) -> Result<PsdMemoryEstimate, IoError> {
+-                    let pixels = mul(w as u64, hh as u64)?;
+-                    budget.scratch(mul(pixels, sample * 3 + 4)?.checked_add(inflate_scratch(mul(pixels, sample)?, 1)?).ok_or_else(overflow)?);
++                    let mut workspace = RowWorkspace::default();
++                    workspace.add_channel(channel, mul(w as u64, sample)?, hh as u64, hh.min(TILE_SIZE as usize) as u64, h.version)?;
++                    budget.scratch(workspace.peak(0)?);
+diff --git a/crates/io/src/psd_budget/tests.rs b/crates/io/src/psd_budget/tests.rs
+index edf83b7..95ce224 100644
+--- a/crates/io/src/psd_budget/tests.rs
++++ b/crates/io/src/psd_budget/tests.rs
+@@ -82,0 +83,98 @@ fn user_mask_bounds_count_even_when_the_layer_is_small() {
++#[test]
++fn layer_workspace_counts_lazy_reads_and_only_zip_keeps_whole_planes() {
++    use photocraft_psd::Source;
++
++    for version in [Version::Psd, Version::Psb] {
++        for compression in Compression::ALL {
++            let file = testgen::small(version, compression);
++            let lazy = PsdFile::from_source(Source::new(file.to_bytes().unwrap())).unwrap();
++            let channel = lazy.layers()[0].channel(0).unwrap();
++            let mut workspace = RowWorkspace::default();
++            workspace.add_channel(channel, 4, 3, 1, version).unwrap();
++            assert_eq!(workspace.decoded_band, 4);
++            match compression {
++                Compression::Raw => {
++                    assert_eq!(workspace.decoders + workspace.opening, 0);
++                    assert_eq!(workspace.encoded_band, 4);
++                }
++                Compression::Rle => {
++                    let count_table = if version.is_psb() { 12 } else { 6 };
++                    assert_eq!(workspace.decoders, 4 * 8);
++                    assert_eq!(workspace.opening, count_table);
++                    assert_eq!(workspace.encoded_band, channel.encoded_len() - count_table);
++                }
++                _ => {
++                    assert_eq!(workspace.decoders, 12);
++                    assert!(workspace.opening > channel.encoded_len());
++                    assert_eq!(workspace.encoded_band, 0);
++                }
++            }
++        }
++    }
++}
++
++#[test]
++fn layered_psd_reopens_under_the_reported_memory_limit() {
++    if cfg!(any(target_arch = "wasm32", target_pointer_width = "32")) {
++        return;
++    }
++    use crate::memory::{MemorySnapshot, evaluate_psd_admission, with_mock_memory, with_mock_scratch};
++    use photocraft_psd::Source;
++    use photocraft_raster::Interrupt;
++
++    const OLD_REQUIRED: u64 = 10_229_247_044;
++    const HARD_LIMIT: u64 = 10_170_871_808;
++    const FREE_RAM: u64 = 10_522_000_000;
++    let ram = MemorySnapshot { available_ram: Some(FREE_RAM), ..MemorySnapshot::UNKNOWN };
++    let scratch_room = HARD_LIMIT - FREE_RAM * 3 / 4;
++
++    let mut file = testgen::small(Version::Psd, Compression::Raw);
++    file.global_blocks.clear();
++    let side = 3072;
++    let layer = &mut file.layers_mut()[0];
++    layer.rect = Rect::from_xywh(-1, -1, side, side);
++    let rgba = [17, 91, 203, 255];
++    for (id, value) in (0..3).chain([CHANNEL_TRANSPARENCY]).zip(rgba) {
++        *layer.channels.iter_mut().find(|c| c.id == id).unwrap() = ChannelData::new(id, Some(Compression::Raw), vec![value; side.pow(2) as usize]);
++    }
++    let source = Source::new(file.to_bytes().unwrap());
++    let tiles = super::estimate(&file).unwrap().tile_bytes;
++    drop(file);
++
++    // Simulate the rest of a large layer stack with test charges. The file still has
++    // real off-canvas pixels, a user mask, and a group, which are decoded on open.
++    let old_workspace = u64::from(side).pow(2) * 4 * 7 + (4 << 20) + (u64::from(side) + 1) * 4 * 8;
++    let other_layers = OLD_REQUIRED - old_workspace - scratch_room;
++    with_mock_memory(ram, || {
++        with_mock_scratch(Some(scratch_room), || {
++            assert!(matches!(
++                evaluate_psd_admission(OLD_REQUIRED, scratch_room, 0, true, None, ram),
++                Err(IoError::PsdImportBudget { required: OLD_REQUIRED, limit: HARD_LIMIT, .. })
++            ));
++            with_test_tile_charge(scratch_room - tiles, || {
++                with_test_estimate_charge(other_layers, || {
++                    let open = |opts: &crate::ImportOptions| crate::import_source_with_options("reopen.psd", source.clone(), &Interrupt::NONE, opts);
++                    let Err(IoError::PsdApprovalRequired { required, hard_limit: HARD_LIMIT, .. }) = open(&crate::ImportOptions::default()) else {
++                        panic!("the PSD should now be eligible for the normal high-memory confirmation");
++                    };
++                    let approved = crate::ImportOptions { psd_high_memory_approved: true, psd_approved_estimate: Some(required), ..Default::default() };
++                    let (result, damaged) = open(&approved).unwrap();
++                    assert!(!damaged);
++                    assert!(result.document.layers.iter().any(|layer| layer.children().is_some()));
++                    let layer = result.document.layers.iter().find(|layer| layer.name == "a").unwrap();
++                    assert!(layer.mask.is_some());
++                    let surface = layer.surface().unwrap();
++                    for (x, y) in [(-1, -1), (side as i32 - 2, side as i32 - 2)] {
++                        let mut pixel = [[0; 4]];
++                        surface.read_rgba8_into(photocraft_geom::Rect::new(x, y, x + 1, y + 1), &mut pixel);
++                        assert_eq!(pixel, [rgba]);
++                    }
++
++                    let capped = crate::ImportOptions { psd_max_pixel_bytes: required - 1, ..approved };
++                    assert!(matches!(open(&capped), Err(IoError::PsdImportBudget { .. })));
++                });
++            });
++        });
++    });
++}
++
+@@ -334,7 +432,9 @@ fn preflight_rejection_and_approval_files_release_gate() {
+-    let snap_mid = crate::memory::MemorySnapshot { available_ram: Some(est * 2), swap_free: None, commit_headroom: None };
+-    crate::memory::with_mock_memory(snap_mid, || {
+-        assert!(!crate::psd_gate::is_holding_admission());
+-        let res = crate::import_with_options("mid.psd", &bytes, &crate::ImportOptions::default());
+-        assert!(matches!(res, Err(IoError::PsdApprovalRequired { .. })));
+-        // Gate must not be held when requiring approval
+-        assert!(!crate::psd_gate::is_holding_admission());
++    let snap_mid = crate::memory::MemorySnapshot { available_ram: Some(est * 7 / 4), swap_free: None, commit_headroom: None };
++    crate::memory::with_mock_scratch(None, || {
++        crate::memory::with_mock_memory(snap_mid, || {
++            assert!(!crate::psd_gate::is_holding_admission());
++            let res = crate::import_with_options("mid.psd", &bytes, &crate::ImportOptions::default());
++            assert!(matches!(res, Err(IoError::PsdApprovalRequired { .. })));
++            // Gate must not be held when requiring approval
++            assert!(!crate::psd_gate::is_holding_admission());
++        });
+diff --git a/crates/io/src/psd_import.rs b/crates/io/src/psd_import.rs
+index 3306a3f..2dd9f67 100644
+--- a/crates/io/src/psd_import.rs
++++ b/crates/io/src/psd_import.rs
+@@ -19 +19 @@ use crate::blocks;
+-use crate::pixels::{max_sample, sample_for_depth, try_interleave, zero_sample};
++use crate::pixels::{interleave_into, max_sample, sample_for_depth, zero_sample};
+@@ -93,4 +93,2 @@ const BAND_BYTES: usize = 32 << 20;
+-/// Row ranges (`0..h`, relative to a layer whose first row is at document row `top`) to decode a
+-/// layer in: each ends on a tile row boundary, so no tile is written by two bands, and holds
+-/// about [`BAND_BYTES`] of `row_bytes`-byte rows.
+-fn band_rows(top: i32, h: usize, row_bytes: usize) -> Vec<(usize, usize)> {
++/// Maximum rows per layer band, rounded to a whole tile row.
++pub(crate) fn layer_band_height(row_bytes: usize) -> usize {
+@@ -98,2 +96 @@ fn band_rows(top: i32, h: usize, row_bytes: usize) -> Vec<(usize, usize)> {
+-    let rows = (BAND_BYTES / row_bytes.max(1)).max(tile) / tile * tile;
+-    row_bands(top, h, rows)
++    (BAND_BYTES / row_bytes.max(1)).max(tile) / tile * tile
+@@ -102,2 +99,2 @@ fn band_rows(top: i32, h: usize, row_bytes: usize) -> Vec<(usize, usize)> {
+-// `rows` is a positive multiple of TILE_SIZE. Mask decoding uses one tile row at a
+-// time so a narrow but tall mask never needs a whole-plane conversion buffer.
++/// Row ranges relative to the layer top. Interior bands end on a tile row boundary so no
++/// tile is written by two bands. `rows` is a positive multiple of `TILE_SIZE`.
+@@ -105 +102 @@ fn row_bands(top: i32, h: usize, rows: usize) -> Vec<(usize, usize)> {
+-    // The first band ends at the first tile boundary at least `rows` rows in.
++    // Shorten the first band to reach the tile boundary within `rows`.
+@@ -274,2 +271,2 @@ impl Ctx<'_> {
+-        // side); the rows are then decoded and interleaved a band at a time straight into the
+-        // tiles, so no buffer of the whole layer (planes or interleaved) is ever held.
++        // side); rows from those decoders are interleaved one band at a time straight into the
++        // tiles, without a second copy of the whole layer.
+@@ -303 +300,9 @@ impl Ctx<'_> {
+-        for (b0, b1) in band_rows(r.top, h, w * (self.cc + 1) * s.bytes()) {
++        let row_bytes = w * (self.cc + 1) * s.bytes();
++        let band_height = layer_band_height(row_bytes);
++        // Reuse one buffer for this layer. Pooling several band sizes would let them
++        // outlive the layer and overlap a later layer's decoding workspace.
++        let Some(mut interleaved) = photocraft_raster::scratch::try_take_exact(row_bytes * h.min(band_height), 0u8) else {
++            self.allocation_failed(format!("layer \"{name}\": not enough memory to interleave PSD pixels"));
++            return surf;
++        };
++        for (b0, b1) in row_bands(r.top, h, band_height) {
+@@ -317,7 +322,2 @@ impl Ctx<'_> {
+-            let mut bytes = match try_interleave(&refs, &fill, w * (b1 - b0), s, &invert) {
+-                Ok(bytes) => bytes,
+-                Err(error) => {
+-                    self.allocation_failed(format!("layer \"{name}\": {error}"));
+-                    return Surface::new(self.fmt);
+-                }
+-            };
++            let bytes = &mut interleaved[..row_bytes * (b1 - b0)];
++            interleave_into(&refs, &fill, w * (b1 - b0), s, &invert, bytes);
+@@ -325 +325 @@ impl Ctx<'_> {
+-                crate::pixels::lab16_chroma(&mut bytes, self.cc + 1, true);
++                crate::pixels::lab16_chroma(bytes, self.cc + 1, true);
+@@ -327 +327 @@ impl Ctx<'_> {
+-            if let Err(error) = surf.try_write_interleaved(Rect::new(r.left, r.top + b0 as i32, r.right, r.top + b1 as i32), &bytes) {
++            if let Err(error) = surf.try_write_interleaved(Rect::new(r.left, r.top + b0 as i32, r.right, r.top + b1 as i32), bytes) {
+@@ -331,6 +330,0 @@ impl Ctx<'_> {
+-            // The interleaved band goes back to the scratch pool for the next band (and the next
+-            // import): it is a fresh page-faulted mmap otherwise. The decoded planes don't: the
+-            // decoder allocates its own, so pooled ones would only sit there.
+-            drop(refs);
+-            photocraft_raster::scratch::give(bytes);
+-            drop(planes);
+diff --git a/crates/io/src/psd_import/tests.rs b/crates/io/src/psd_import/tests.rs
+index 3a0b751..f9e0939 100644
+--- a/crates/io/src/psd_import/tests.rs
++++ b/crates/io/src/psd_import/tests.rs
+@@ -375 +375 @@ fn layer_bands_end_on_tile_rows_and_cover_the_layer() {
+-        let bands = band_rows(top, h, row_bytes);
++        let bands = row_bands(top, h, layer_band_height(row_bytes));
+@@ -389 +389 @@ fn layer_bands_end_on_tile_rows_and_cover_the_layer() {
+-    assert_eq!(band_rows(0, 2000, 8000), vec![(0, 2000)]);
++    assert_eq!(row_bands(0, 2000, layer_band_height(8000)), vec![(0, 2000)]);
 diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
 index a8cf267..3543c8a 100644
 --- a/crates/ui-egui/src/app.rs
