@@ -15,22 +15,38 @@ from pathlib import Path
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     paths = []
+    reusable_connections = []
 
     def log_message(self, *args):
         pass
 
-    def respond(self, status, values):
+    def respond(self, status, values, keep_alive=False):
         self.send_response(status)
         for name, value in values.items():
             self.send_header(name, str(value))
-        self.send_header("Connection", "close")
+        if not keep_alive:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.flush()
 
     def do_GET(self):
         self.paths.append(self.path)
         try:
-            if self.path == "/sized":
+            if self.path.startswith("/reusable/"):
+                self.reusable_connections.append(self.client_address)
+                self.respond(200, {"Content-Length": 0, "Set-Cookie": "synthetic=1"}, keep_alive=True)
+                assert not self.headers.get("Cookie")
+            elif self.path == "/retry-once":
+                if self.paths.count(self.path) == 1:
+                    self.respond(503, {"Content-Length": 0, "Retry-After": "0"})
+                else:
+                    self.respond(200, {"Content-Length": 2})
+                    self.wfile.write(b"OK")
+            elif self.path == "/retry-forbidden":
+                self.respond(403, {"Content-Length": 0})
+            elif self.path == "/retry-later":
+                self.respond(429, {"Content-Length": 0, "Retry-After": "60"})
+            elif self.path == "/sized":
                 count = 4 * 1024 * 1024
                 chunk = b"\x5a" * (128 * 1024)
                 self.respond(200, {"Content-Length": count, "Set-Cookie": "synthetic=1"})
@@ -98,6 +114,17 @@ func request(_ path: String, timeout: TimeInterval = 3) -> URLRequest {
     URLRequest(url: base.appendingPathComponent(path), timeoutInterval: timeout)
 }
 
+for number in 1...2 {
+    let reply = try await PanelHTTPTransfer.load(request("reusable/\(number)"), limit: 0)
+    precondition(reply.response.statusCode == 200)
+}
+let retried = try await PanelHTTPTransfer.load(request("retry-once"), limit: 2, retriesAssetRequest: true)
+precondition(retried.response.statusCode == 200 && retried.body == Data("OK".utf8))
+for (path, status) in [("retry-forbidden", 403), ("retry-later", 429)] {
+    let reply = try await PanelHTTPTransfer.load(request(path), limit: 0, retriesAssetRequest: true)
+    precondition(reply.response.statusCode == status)
+}
+
 let sizedProgress = Recorder()
 let size = 4 * 1024 * 1024
 let sized = try await PanelHTTPTransfer.load(request("sized"), limit: size, progress: sizedProgress.record)
@@ -150,6 +177,7 @@ for _ in 0..<100 {
     try await Task.sleep(for: .milliseconds(10))
 }
 precondition(!stalledProgress.reports.isEmpty, "The server did not begin the cancellable response.")
+async let concurrent = PanelHTTPTransfer.load(request("short"), limit: 10)
 let cancelStart = clock.now
 stalled.cancel()
 do {
@@ -158,6 +186,8 @@ do {
 } catch is CancellationError {
     precondition(cancelStart.duration(to: clock.now) < .seconds(1))
 }
+let concurrentReply = try await concurrent
+precondition(concurrentReply.body == Data("HelloWorld".utf8), "Cancel interrupted a different transfer.")
 
 let alreadyCancelled = Task {
     withUnsafeCurrentTask { $0?.cancel() }
@@ -168,7 +198,7 @@ do {
     fatalError("An already-cancelled request started.")
 } catch is CancellationError {}
 
-print("Bulk panel HTTP verified bytes, throttled progress, limits, redirect handling, inactivity timeout, and cancellation.")
+print("Bulk panel HTTP verified connection reuse, scoped retries, bytes, progress, limits, redirects, timeouts, and task-specific cancellation.")
 '''
 
 with tempfile.TemporaryDirectory() as directory:
@@ -189,6 +219,9 @@ with tempfile.TemporaryDirectory() as directory:
         thread.start()
         try:
             subprocess.run([checker, str(server.server_port)], check=True, timeout=20)
+            assert len(Handler.reusable_connections) == 2 and len(set(Handler.reusable_connections)) == 1, Handler.reusable_connections
+            assert Handler.paths.count("/retry-once") == 2
+            assert Handler.paths.count("/retry-forbidden") == Handler.paths.count("/retry-later") == 1
             assert "/followed" not in Handler.paths, "The transfer followed a redirect."
             assert "/pre-cancelled" not in Handler.paths, "The transfer sent an already-cancelled request."
         finally:

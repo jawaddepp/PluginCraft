@@ -1,8 +1,53 @@
 import Foundation
 
 enum PanelHTTPTransfer {
+    // Keep the verifier and CDN connections reusable across files. Cookies, credentials
+    // and HTTP cache remain disabled, and each task has its own body limit.
+    private static let transport: (session: URLSession, delegate: Delegate) = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 20
+        configuration.timeoutIntervalForResource = 240
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        queue.qualityOfService = .utility
+        let delegate = Delegate()
+        return (URLSession(configuration: configuration, delegate: delegate, delegateQueue: queue), delegate)
+    }()
+
     static func load(_ request: URLRequest, limit: Int,
-                     progress: (@Sendable (Int, Int?) -> Void)? = nil) async throws -> (body: Data, response: HTTPURLResponse) {
+                     progress: (@Sendable (Int, Int?) -> Void)? = nil,
+                     retriesAssetRequest: Bool = false) async throws -> (body: Data, response: HTTPURLResponse) {
+        let delay: Duration
+        do {
+            let reply = try await loadOnce(request, limit: limit, progress: progress)
+            guard retriesAssetRequest, request.httpMethod == "GET",
+                  let retryDelay = retryDelay(for: reply.response) else { return reply }
+            delay = retryDelay
+        } catch let error as URLError where retriesAssetRequest && request.httpMethod == "GET" &&
+            [.timedOut, .networkConnectionLost, .cannotConnectToHost].contains(error.code) {
+            delay = .milliseconds(500)
+        }
+        try await Task.sleep(for: delay)
+        return try await loadOnce(request, limit: limit, progress: progress)
+    }
+
+    private static func retryDelay(for response: HTTPURLResponse) -> Duration? {
+        guard [429, 502, 503, 504].contains(response.statusCode) else { return nil }
+        if let retryAfter = response.value(forHTTPHeaderField: "Retry-After") {
+            // Leave longer server delays to the caller. Never retry earlier than requested.
+            guard let seconds = Int(retryAfter.trimmingCharacters(in: .whitespaces)), (0...5).contains(seconds) else { return nil }
+            return .milliseconds(max(500, seconds * 1_000))
+        }
+        return .milliseconds(500)
+    }
+
+    private static func loadOnce(_ request: URLRequest, limit: Int,
+                                 progress: (@Sendable (Int, Int?) -> Void)?) async throws -> Transfer.Reply {
         try Task.checkCancellation()
         guard limit >= 0 else { throw TransferError.responseTooLarge }
         let transfer = Transfer(limit: limit, progress: progress)
@@ -27,14 +72,52 @@ enum PanelHTTPTransfer {
         }
     }
 
-    private final class Transfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private final class Delegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var transfers: [Int: Transfer] = [:]
+
+        func register(_ transfer: Transfer, for task: URLSessionTask) {
+            lock.withLock { transfers[task.taskIdentifier] = transfer }
+        }
+
+        func remove(_ task: URLSessionTask) {
+            lock.withLock { transfers[task.taskIdentifier] = nil }
+        }
+
+        private func transfer(for task: URLSessionTask) -> Transfer? {
+            lock.withLock { transfers[task.taskIdentifier] }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                        completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
+            transfer(for: task)?.redirected(response)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+            guard let transfer = transfer(for: dataTask) else { completionHandler(.cancel); return }
+            transfer.receive(response, completion: completionHandler)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            transfer(for: dataTask)?.receive(data)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+            transfer(for: task)?.complete(error)
+        }
+    }
+
+    private final class Transfer: @unchecked Sendable {
         typealias Reply = (body: Data, response: HTTPURLResponse)
 
         private let limit: Int
         private let progress: (@Sendable (Int, Int?) -> Void)?
         private let completionLock = NSLock()
         private var completed = false
-        private var pending: (CheckedContinuation<Reply, any Error>, URLSession)?
+        private var pending: (CheckedContinuation<Reply, any Error>, URLSessionDataTask)?
 
         // URLSession delivers these fields' callbacks on the same serial delegate queue.
         private var response: HTTPURLResponse?
@@ -48,30 +131,19 @@ enum PanelHTTPTransfer {
         }
 
         func start(_ request: URLRequest, continuation: CheckedContinuation<Reply, any Error>) {
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.timeoutIntervalForRequest = request.timeoutInterval
-            configuration.timeoutIntervalForResource = 90
-            configuration.httpCookieStorage = nil
-            configuration.httpShouldSetCookies = false
-            configuration.urlCredentialStorage = nil
-            configuration.urlCache = nil
-            configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-            let queue = OperationQueue()
-            queue.maxConcurrentOperationCount = 1
-            queue.qualityOfService = .utility
-            let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
             var request = request
             request.httpShouldHandleCookies = false
-            let task = session.dataTask(with: request)
+            let task = transport.session.dataTask(with: request)
             let shouldStart = completionLock.withLock {
                 guard !completed else { return false }
-                pending = (continuation, session)
+                pending = (continuation, task)
+                transport.delegate.register(self, for: task)
                 return true
             }
             if shouldStart {
                 task.resume()
             } else {
-                session.invalidateAndCancel()
+                task.cancel()
                 continuation.resume(throwing: CancellationError())
             }
         }
@@ -84,30 +156,27 @@ enum PanelHTTPTransfer {
             completionLock.withLock { !completed }
         }
 
-        private func finish(_ result: Result<Reply, any Error>, reportFinal: Bool = false) {
-            let saved: (CheckedContinuation<Reply, any Error>, URLSession)? = completionLock.withLock {
+        private func finish(_ result: Result<Reply, any Error>, taskCompleted: Bool = false) {
+            let saved: (CheckedContinuation<Reply, any Error>, URLSessionDataTask)? = completionLock.withLock {
                 guard !completed else { return nil }
                 completed = true
                 defer { pending = nil }
                 return pending
             }
-            guard let (continuation, session) = saved else { return }
-            session.invalidateAndCancel()
-            if reportFinal, case .success(let reply) = result {
+            guard let (continuation, task) = saved else { return }
+            transport.delegate.remove(task)
+            if !taskCompleted { task.cancel() }
+            if taskCompleted, case .success(let reply) = result {
                 progress?(reply.body.count, reply.body.count)
             }
             continuation.resume(with: result)
         }
 
-        func urlSession(_ session: URLSession, task: URLSessionTask,
-                        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-                        completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-            completionHandler(nil)
+        func redirected(_ response: HTTPURLResponse) {
             finish(.success((Data(), response)))
         }
 
-        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
-                        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        func receive(_ response: URLResponse, completion completionHandler: (URLSession.ResponseDisposition) -> Void) {
             guard isActive else {
                 completionHandler(.cancel)
                 return
@@ -137,7 +206,7 @@ enum PanelHTTPTransfer {
             completionHandler(.allow)
         }
 
-        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        func receive(_ data: Data) {
             guard isActive else { return }
             guard data.count <= limit - body.count else {
                 finish(.failure(TransferError.responseTooLarge))
@@ -152,13 +221,13 @@ enum PanelHTTPTransfer {
             }
         }
 
-        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        func complete(_ error: (any Error)?) {
             if let error {
-                finish(.failure(error))
+                finish(.failure(error), taskCompleted: true)
             } else if let response {
-                finish(.success((body, response)), reportFinal: true)
+                finish(.success((body, response)), taskCompleted: true)
             } else {
-                finish(.failure(TransferError.unsupportedResponse))
+                finish(.failure(TransferError.unsupportedResponse), taskCompleted: true)
             }
         }
     }

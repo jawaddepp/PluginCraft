@@ -50,8 +50,10 @@ struct UXPPanelHost {
                 defer { try? FileManager.default.removeItem(at: session.output) }
                 try image.save(rgba: rgba, output: session.output)
                 try session.apply()
-            }, applyActionResult: { answer, placingAsset in
-                try session.applyNative(answer, placingAsset: placingAsset)
+            }, applyActionResult: { answer in
+                try session.applyNative(answer)
+            }, placeAsset: { asset in
+                try session.placeAsset(asset)
             }) { outcome in
                 switch outcome {
                 case .success: onClose(nil)
@@ -132,6 +134,7 @@ private final class PanelResult: @unchecked Sendable {
 private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHandlerWithReply {
     private static let scheme = "plugincraft"
     private static let chunkLimit = 256 * 1_024
+    private static let fileChunkLimit = 1_024 * 1_024
     private static let webStorageLimit = 256 * 1_024
     private static let webStorageFile = ".browser-local-storage.json"
     nonisolated private static let textLimit = 2 * 1_024 * 1_024
@@ -150,7 +153,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private let actionSource: (@Sendable () -> NativeActionWorkspace.Source)?
     private let actionExecutable: URL?
     private let apply: (@Sendable (Data) throws -> Void)?
-    private let applyActionResult: (@Sendable (NativeActionWorkspace.Answer, Bool) throws -> JSONValue)?
+    private let applyActionResult: (@Sendable (NativeActionWorkspace.Answer) throws -> JSONValue)?
+    private let placeAsset: (@Sendable (NativeActionWorkspace.Asset) throws -> JSONValue)?
     private let onFinish: @MainActor (Result<Data?, Error>) -> Void
     private var window: NSWindow?
     private var embeddedView: EditorPanelDock?
@@ -169,6 +173,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private var menuAvailabilityDuringShow: Bool?
     private var networkTasks: [UUID: Task<Void, Never>] = [:]
     private var previewTasks: [PanelPreviewCache.Key: (id: UUID, task: Task<NetworkReply, Error>)] = [:]
+    private var localPreviewTasks: [UUID: Task<Void, Never>] = [:]
     private var largeNetworkRequests = 0
     private var byteTransfers: [String: Data] = [:]
     private var storageUploads: [String: PanelStorageUpload] = [:]
@@ -185,7 +190,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private var actionFailure: String?
     private var actionInFlight = false
     private var actionHasMutation = false
-    private var actionPlacedAsset = false
+    private var pendingPlacement: NativeActionWorkspace.Asset?
     private var actionPixels: Data?
     private var pixelUpload: PixelUpload?
     private var applyInFlight = false
@@ -197,7 +202,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
          editableLayer: NativeActionWorkspace.EditableLayer? = nil, supportsEditable: Bool = false, usesComposite: Bool = false,
          actionSource: (@Sendable () -> NativeActionWorkspace.Source)? = nil,
          apply: (@Sendable (Data) throws -> Void)? = nil,
-         applyActionResult: (@Sendable (NativeActionWorkspace.Answer, Bool) throws -> JSONValue)? = nil,
+         applyActionResult: (@Sendable (NativeActionWorkspace.Answer) throws -> JSONValue)? = nil,
+         placeAsset: (@Sendable (NativeActionWorkspace.Asset) throws -> JSONValue)? = nil,
          onFinish: @escaping @MainActor (Result<Data?, Error>) -> Void) {
         self.panel = panel
         self.selectedPanelID = panel.entrypoints[0].id
@@ -215,6 +221,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         actionExecutable = actionSource.map { _ in Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/PhotoCraft") }
         self.apply = apply
         self.applyActionResult = applyActionResult
+        self.placeAsset = placeAsset
         self.onFinish = onFinish
         desiredVisibility = editorWindowNumber == nil
     }
@@ -256,6 +263,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             let permissions: [String: JSONValue]
             let persistentApply: Bool
             let nativeActions: Bool
+            let directPlacement: Bool
             let editableLayer: NativeActionWorkspace.EditableLayer?
             let assetDownloadURL: String?
         }
@@ -266,7 +274,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                                    manifestVersion: panel.manifestVersion, panels: panel.entrypoints,
                                    assets: paths, modules: localModules(paths), webStorage: (try? readWebStorage()) ?? [],
                                    permissions: panel.permissions, persistentApply: apply != nil,
-                                   nativeActions: actionExecutable != nil, editableLayer: editableLayer,
+                                   nativeActions: actionExecutable != nil, directPlacement: placeAsset != nil, editableLayer: editableLayer,
                                    assetDownloadURL: PanelNetworkPolicy.assetDownloadURL(packageID: panel.id))
         let json = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
         controller.addUserScript(WKUserScript(source: "globalThis.pluginCraftConfig = \(json);", injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -592,6 +600,10 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             requestNetwork(parameters, replyHandler: replyHandler)
             return
         }
+        if operation == "storagePreview" {
+            readStoragePreview(parameters, replyHandler: replyHandler)
+            return
+        }
         if operation == "finishCommit" {
             finishCommit(replyHandler)
             return
@@ -702,7 +714,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private func clearActionWorkspace() {
         actionWorkspace = nil
         actionHasMutation = false
-        actionPlacedAsset = false
+        pendingPlacement = nil
         actionPixels = nil
         pixelUpload = nil
     }
@@ -719,7 +731,10 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private func handleActionWorkspace(_ parameters: [String: Any],
                                        replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
         let owner = (parameters["transaction"] as? NSNumber).map { $0.int64Value }
-        if let owner, let actionOwner, owner != actionOwner, parameters["command"] as? String != "begin" {
+        let placementTitle = "\(panel.name) could not place the asset"
+        let isPlacement = parameters["assetFile"] != nil || parameters["command"] as? String == "finish" && pendingPlacement != nil
+        let startsOperation = ["begin", "stagePlacement"].contains(parameters["command"] as? String ?? "")
+        if let owner, let actionOwner, owner != actionOwner, !startsOperation {
             // A late request or abort of an operation that already ended: the current one stays.
             if parameters["command"] as? String == "abort" {
                 replyHandler(true, nil)
@@ -739,14 +754,36 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                 replyHandler(true, nil)
                 return
             }
+            if command == "stagePlacement" {
+                guard placeAsset != nil, owner != nil, actionWorkspace == nil, pendingPlacement == nil else {
+                    throw PanelError("Place a downloaded asset in its own Photoshop operation.")
+                }
+                clearActionFailure()
+                let descriptor = try actionFields(parameters["descriptor"])
+                try validateDownloadedPlacement(descriptor)
+                let asset = try placementAsset(parameters)
+                guard !asset.immutable else { throw PanelError("Use a saved or temporary file for direct placement.") }
+                pendingPlacement = asset
+                actionOwner = owner
+                actionFailure = nil
+                replyHandler(true, nil)
+                return
+            }
+            if command == "finish", let staged = pendingPlacement, let placeAsset {
+                guard parameters["releaseLayers"] as? Bool != true, pixelUpload == nil else {
+                    throw PanelError("Place a downloaded asset in its own Photoshop operation.")
+                }
+                clearActionWorkspace()
+                deliverToEditor({ try placeAsset(staged) }, failureTitle: placementTitle, replyHandler: replyHandler)
+                return
+            }
             let workspace: NativeActionWorkspace
             var fields: [String: JSONValue] = [:]
             var asset: NativeActionWorkspace.Asset?
             var upload: Data?
             var workerCommand = command
-            let placingAsset = command == "finish" && actionPlacedAsset
             if command == "begin" {
-                guard actionWorkspace == nil, height <= NativeActionWorkspace.maxPixels / width else {
+                guard actionWorkspace == nil, pendingPlacement == nil, height <= NativeActionWorkspace.maxPixels / width else {
                     throw PanelError("The Photoshop action workspace needs a canvas of at most \(NativeActionWorkspace.maxPixels.formatted()) pixels.")
                 }
                 let source = actionSource()
@@ -776,12 +813,12 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             case "begin", "finish":
                 guard pixelUpload == nil else { throw PanelError("There is an incomplete Photoshop pixel write.") }
                 if command == "finish" {
-                    if usesComposite, !placingAsset {
+                    if usesComposite {
                         // A composite Apply opens a separate RGB document from the rendered pixels.
                         fields["renderOnly"] = .boolean(true)
                     } else {
                         fields["preferLayeredResult"] = .boolean(supportsEditable)
-                        if !placingAsset, parameters["releaseLayers"] as? Bool == true {
+                        if parameters["releaseLayers"] as? Bool == true {
                             fields["releaseLayers"] = .boolean(true)
                         }
                     }
@@ -796,30 +833,30 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                 guard case .string(let action) = descriptor["_obj"] else {
                     throw PanelError("The Photoshop action name is missing.")
                 }
-                if actionPlacedAsset, action != "get" {
+                if pendingPlacement != nil, action != "get" {
                     throw PanelError("Place a downloaded asset in its own Photoshop operation.")
                 }
                 if action == "placeEvent" {
                     asset = try placementAsset(parameters)
                     if let asset, !asset.immutable {
-                        guard supportsEditable else {
-                            throw PanelError("Place needs a full-resolution 8-bit RGB document.")
-                        }
-                        guard !actionHasMutation else {
+                        guard placeAsset != nil, !actionHasMutation else {
                             throw PanelError("Place a downloaded asset in its own Photoshop operation.")
                         }
-                        fields["assetName"] = .string((asset.path as NSString).lastPathComponent)
+                        try validateDownloadedPlacement(descriptor)
+                        pendingPlacement = asset
+                        actionHasMutation = true
+                        replyHandler(["result": [:] as [String: Any]], nil)
+                        return
                     }
                 }
                 if action != "get" {
                     actionHasMutation = true
-                    actionPlacedAsset = asset?.immutable == false
                 }
             case "readPixels":
                 guard pixelUpload == nil else { throw PanelError("There is an incomplete Photoshop pixel write.") }
                 fields["options"] = .object(try actionFields(parameters["options"]))
             case "beginPutPixels":
-                guard !actionPlacedAsset else {
+                guard pendingPlacement == nil else {
                     throw PanelError("Place a downloaded asset in its own Photoshop operation.")
                 }
                 let options = try actionFields(parameters["options"])
@@ -874,9 +911,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                                     throw PanelError("The Photoshop action returned no image.")
                                 }
                                 self.deliverToEditor({
-                                    try withExtendedLifetime(workspace) { try applyActionResult(answer, placingAsset) }
-                                }, failureTitle: placingAsset ? "\(self.panel.name) could not place the asset" : nil,
-                                   replyHandler: replyHandler)
+                                    try withExtendedLifetime(workspace) { try applyActionResult(answer) }
+                                }, replyHandler: replyHandler)
                             case "readPixels":
                                 self.actionPixels = answer.pixels
                                 replyHandler(answer.result?.value ?? NSNull(), nil)
@@ -897,7 +933,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                 }
             }
         } catch {
-            showActionFailure(error.localizedDescription)
+            showActionFailure(error.localizedDescription, title: isPlacement ? placementTitle : nil)
             replyHandler(nil, error.localizedDescription)
         }
     }
@@ -1011,7 +1047,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             guard let id = p["id"] as? String, let data = byteTransfers[id] else {
                 throw PanelError("The panel transfer has closed.")
             }
-            return try chunk(data, p)
+            return try chunk(data, p, limit: Self.fileChunkLimit)
         case "releaseByteTransfer":
             if let id = p["id"] as? String { byteTransfers[id] = nil }
         case "storageBeginWriteBytes":
@@ -1028,8 +1064,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             }
             do {
                 guard let offset = p["offset"] as? Int, let base64 = p["base64"] as? String,
-                      base64.utf8.count <= 4 * ((Self.chunkLimit + 2) / 3),
-                      let data = Data(base64Encoded: base64), data.count <= Self.chunkLimit else {
+                      base64.utf8.count <= 4 * ((Self.fileChunkLimit + 2) / 3),
+                      let data = Data(base64Encoded: base64), data.count <= Self.fileChunkLimit else {
                     throw PanelError("Invalid panel file chunk.")
                 }
                 try upload.append(data, at: offset)
@@ -1119,6 +1155,46 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         return data
     }
 
+    private func readStoragePreview(_ parameters: [String: Any],
+                                    replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
+        do {
+            guard panel.id == "com.sesohq.everythingpack", panel.version == "1.1.1",
+                  parameters["grant"] != nil, localPreviewTasks.count < 2 else {
+                throw PanelError("The saved image preview is unavailable.")
+            }
+            guard let (file, length) = try withPanelDataParent(parameters, { directory, name -> (FileHandle, Int) in
+                let fd = openat(directory, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+                guard fd >= 0 else { throw PanelError("The saved image could not be opened.") }
+                let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                var info = stat()
+                guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                      (1...Self.binaryLimit).contains(Int(info.st_size)) else {
+                    throw PanelError("The saved image is unavailable or exceeds the preview limit.")
+                }
+                return (handle, Int(info.st_size))
+            }) else { throw PanelError("The saved image could not be found.") }
+
+            let id = UUID()
+            let decode = Task.detached(priority: .utility) {
+                defer { try? file.close() }
+                try Task.checkCancellation()
+                return try PanelLocalPreview.make(file: file, length: length).base64EncodedString()
+            }
+            localPreviewTasks[id] = Task { @MainActor [weak self] in
+                defer { self?.localPreviewTasks.removeValue(forKey: id) }
+                do {
+                    let result = try await withTaskCancellationHandler { try await decode.value } onCancel: { decode.cancel() }
+                    try Task.checkCancellation()
+                    replyHandler(["base64": result], nil)
+                } catch {
+                    replyHandler(nil, error.localizedDescription)
+                }
+            }
+        } catch {
+            replyHandler(nil, error.localizedDescription)
+        }
+    }
+
     private func placementAsset(_ parameters: [String: Any]) throws -> NativeActionWorkspace.Asset {
         if let local = parameters["assetFile"] as? [String: Any],
            local["grant"] != nil || local["temporary"] as? Bool == true,
@@ -1132,6 +1208,23 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             throw PanelError("Use a panel file token for a PSD, PNG, or JPEG image.")
         }
         return .init(path: path, data: data)
+    }
+
+    private func validateDownloadedPlacement(_ descriptor: [String: JSONValue]) throws {
+        let fields: Set<String> = ["_obj", "_isCommand", "_options", "null", "linked", "freeTransformCenterState", "offset"]
+        let center: JSONValue = .object(["_enum": .string("quadCenterState"), "_value": .string("QCSAverage")])
+        let zero: JSONValue = .object(["_unit": .string("pixelsUnit"), "_value": .integer(0)])
+        let offset: JSONValue = .object(["_obj": .string("offset"), "horizontal": zero, "vertical": zero])
+        guard descriptor["_obj"] == .string("placeEvent"), Set(descriptor.keys).isSubset(of: fields),
+              descriptor["linked"] == nil || descriptor["linked"] == .boolean(false),
+              descriptor["_options"] == nil || descriptor["_options"] == .object(["dialogOptions": .string("dontDisplay")]),
+              case .object(let reference) = descriptor["null"], reference["_kind"] == .string("local"),
+              case .string = reference["_path"],
+              descriptor["freeTransformCenterState"] == center, descriptor["offset"] == offset else {
+            throw PanelError("Downloaded assets need centered, embedded placement with no offset.")
+        }
+        if let isCommand = descriptor["_isCommand"], case .boolean = isCommand { return }
+        guard descriptor["_isCommand"] == nil else { throw PanelError("The place action is invalid.") }
     }
 
     private func writePanelData(_ data: Data, in directory: Int32, name: String) throws {
@@ -1256,7 +1349,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         defer { closedir(directory) } // closedir also closes the descriptor.
 
         let prefix = path.isEmpty ? "" : path + "/"
-        var entries: [(name: String, kind: String)] = []
+        var entries: [(name: String, kind: String, size: Int64?)] = []
         var visited = 0
         while true {
             errno = 0
@@ -1278,13 +1371,16 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                 throw PanelError("The panel data entry could not be inspected.")
             }
             switch info.st_mode & S_IFMT {
-            case S_IFREG: entries.append((name, "file"))
-            case S_IFDIR: entries.append((name, "folder"))
+            case S_IFREG: entries.append((name, "file", info.st_size))
+            case S_IFDIR: entries.append((name, "folder", nil))
             default: break
             }
         }
-        return entries.sorted { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) }
-            .map { ["name": $0.name, "kind": $0.kind] }
+        return entries.sorted { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) }.map { row in
+            var entry = ["name": row.name, "kind": row.kind]
+            if let size = row.size { entry["size"] = String(size) }
+            return entry
+        }
     }
 
     private func withPanelDataParent<T>(_ parameters: [String: Any], _ perform: (Int32, String) throws -> T) throws -> T? {
@@ -1412,14 +1508,14 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         return directory
     }
 
-    private func chunk(_ data: Data, _ parameters: [String: Any]) throws -> [String: Any] {
-        let range = try chunkRange(data.count, parameters)
+    private func chunk(_ data: Data, _ parameters: [String: Any], limit: Int = chunkLimit) throws -> [String: Any] {
+        let range = try chunkRange(data.count, parameters, limit: limit)
         return ["size": data.count, "base64": data[range].base64EncodedString()]
     }
 
-    private func chunkRange(_ count: Int, _ parameters: [String: Any]) throws -> Range<Int> {
+    private func chunkRange(_ count: Int, _ parameters: [String: Any], limit: Int = chunkLimit) throws -> Range<Int> {
         guard let offset = parameters["offset"] as? Int, (0...count).contains(offset),
-              let length = parameters["length"] as? Int, (1...Self.chunkLimit).contains(length) else {
+              let length = parameters["length"] as? Int, (1...limit).contains(length) else {
             throw PanelError("Invalid panel buffer range.")
         }
         return offset..<(offset + min(length, count - offset))
@@ -1493,7 +1589,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                             }
                         }
                         response = try await Self.fetch(request, limit: limit, assetRedirectPermissions: redirectPermissions,
-                                                        progress: report)
+                                                        progress: report, retriesAssetRequest: route)
                     }
                     try Task.checkCancellation()
                     var reply: [String: Any] = ["status": response.status, "headers": response.headers]
@@ -1519,6 +1615,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         networkTasks.removeAll()
         for preview in previewTasks.values { preview.task.cancel() }
         previewTasks.removeAll()
+        for preview in localPreviewTasks.values { preview.cancel() }
+        localPreviewTasks.removeAll()
         byteTransfers.removeAll()
         storageUploads.removeAll()
     }
@@ -1547,7 +1645,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
 
         let id = UUID()
         let task = Task {
-            let reply = try await Self.fetch(request, limit: limit, assetRedirectPermissions: permissions)
+            let reply = try await Self.fetch(request, limit: limit, assetRedirectPermissions: permissions, retriesAssetRequest: true)
             try Task.checkCancellation()
             if reply.status == 200, let contentType = reply.headers["content-type"], let expiry = reply.previewExpiry {
                 let entry = PanelPreviewCache.Entry(data: reply.data, contentType: contentType)
@@ -1582,17 +1680,21 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
 
     nonisolated private static func fetch(_ request: URLRequest, limit: Int,
                                           assetRedirectPermissions: [String: JSONValue]?,
-                                          progress: (@Sendable (Int, Int?) -> Void)? = nil) async throws -> NetworkReply {
-        var (data, response) = try await PanelHTTPTransfer.load(request, limit: limit, progress: progress)
+                                          progress: (@Sendable (Int, Int?) -> Void)? = nil,
+                                          retriesAssetRequest: Bool = false) async throws -> NetworkReply {
+        var (data, response) = try await PanelHTTPTransfer.load(request, limit: limit, progress: progress,
+                                                               retriesAssetRequest: retriesAssetRequest)
         if response.statusCode == 302,
            let permissions = assetRedirectPermissions, let origin = request.url,
            let location = response.value(forHTTPHeaderField: "Location"),
            let destination = PanelNetworkPolicy.assetRedirectURL(location, from: origin, permissions: permissions) {
             try Task.checkCancellation()
             // Start a new request so no credentials or caller headers cross to the CDN.
-            let asset = URLRequest(url: destination, cachePolicy: .reloadIgnoringLocalCacheData,
+            var asset = URLRequest(url: destination, cachePolicy: .reloadIgnoringLocalCacheData,
                                    timeoutInterval: request.timeoutInterval)
-            (data, response) = try await PanelHTTPTransfer.load(asset, limit: limit, progress: progress)
+            asset.httpMethod = "GET"
+            (data, response) = try await PanelHTTPTransfer.load(asset, limit: limit, progress: progress,
+                                                                retriesAssetRequest: retriesAssetRequest)
         }
         guard (200...599).contains(response.statusCode), !(300...399).contains(response.statusCode) else {
             throw PanelError("The panel’s network service returned an unsupported response.")

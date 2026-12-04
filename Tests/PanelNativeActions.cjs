@@ -79,6 +79,15 @@ async function main() {
         assert.equal(operation, 'actionWorkspace');
         requests.push(params);
         switch (params.command) {
+        case 'stagePlacement':
+            assert.equal(open, false);
+            assert.equal(params.descriptor._obj, 'placeEvent');
+            assert.deepEqual(params.descriptor.null, {_kind: 'local', _path: ''});
+            assert.deepEqual(params.assetFile, {path: 'download.jpg', temporary: true});
+            open = true;
+            if (placementError) throw placementError;
+            placedAsset = true;
+            return true;
         case 'begin':
             assert.equal(open, false);
             placedAsset = false;
@@ -298,7 +307,9 @@ async function main() {
     await assert.rejects(reopenedPS.core.executeAsModal(() => {}), /finished applying/);
     releaseLayers = false;
     editableLayer = undefined;
-    const placement = vm.createContext({...context, window: {...context.window}, pluginCraftConfig: {...context.pluginCraftConfig}});
+    const placement = vm.createContext({...context, window: {...context.window}, pluginCraftConfig: {
+        ...context.pluginCraftConfig, width: 6000, height: 4000, directPlacement: true
+    }});
     for (const file of ['bootstrap.js', 'photoshop.js', 'uxp.js']) {
         const path = require.resolve('../PanelRuntime/' + file);
         vm.runInContext(fs.readFileSync(path, 'utf8'), placement, {filename: path});
@@ -322,13 +333,20 @@ async function main() {
     const tmp = await placementFS.getTemporaryFolder();
     const downloaded = placementFS.createSessionToken(await tmp.createFile('download.jpg'));
     for (let iteration = 0; iteration < 2; iteration++) {
+        const before = requests.length;
         await placementPS.core.executeAsModal(async () => {
             const [outcome] = await placementPS.action.batchPlay([{_obj: 'placeEvent', null: {_kind:'local', _path: downloaded}}]);
             assert.notEqual(outcome._obj, 'error');
         });
-        assert.equal(requests.at(-1).command, 'finish');
+        assert.deepEqual(requests.slice(before).map(request => request.command), ['stagePlacement', 'finish']);
         assert.equal(placementPS.app.activeDocument.activeLayers[0].kind, constants.LayerKind.PIXEL);
     }
+    await assert.rejects(placementPS.core.executeAsModal(async () => {
+        const [outcome] = await placementPS.action.batchPlay([{_obj: 'placeEvent', null: {_kind:'local', _path: downloaded}}]);
+        assert.notEqual(outcome._obj, 'error');
+        throw new Error('Cancel before finish.');
+    }), /Cancel before finish/);
+    assert.deepEqual(requests.slice(-2).map(request => request.command), ['stagePlacement', 'abort']);
     placementError = new Error('staged png dimensions 9000×9000 are outside placement limits');
     await assert.rejects(placementPS.core.executeAsModal(async () => {
         const [result] = await placementPS.action.batchPlay([{_obj: 'placeEvent', null: {_kind: 'local', _path: downloaded}}]);

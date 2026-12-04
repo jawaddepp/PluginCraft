@@ -3084,6 +3084,47 @@ index 0018d22..69d4118 100644
 +    assert!(whole.iter().any(|a| *a > 0.0 && *a < 1.0), "the fixture has partial coverage");
 +    assert!(banded.iter().zip(&whole).all(|(a, b)| a.to_bits() == b.to_bits()), "banded alpha differs from the whole region's");
 +}
+diff --git a/crates/engine/src/cmd/file_cmds.rs b/crates/engine/src/cmd/file_cmds.rs
+index d619190..fb14ba5 100644
+--- a/crates/engine/src/cmd/file_cmds.rs
++++ b/crates/engine/src/cmd/file_cmds.rs
+@@ -52 +52 @@ pub(crate) use open::{BatchOpen, batch_open_notice, batch_open_params, remember_
+-pub use open::{PLACE_EMBEDDED, open_bytes_as, open_bytes_as_with_options, place_bytes, raw_defaults};
++pub use open::{PLACE_EMBEDDED, open_bytes_as, open_bytes_as_with_options, place_bytes, place_plugincraft_asset, raw_defaults};
+diff --git a/crates/engine/src/cmd/file_cmds/open.rs b/crates/engine/src/cmd/file_cmds/open.rs
+index 282eae0..30c333e 100644
+--- a/crates/engine/src/cmd/file_cmds/open.rs
++++ b/crates/engine/src/cmd/file_cmds/open.rs
+@@ -327,0 +328,29 @@ pub fn place_bytes(s: &mut Session, name: &str, bytes: Vec<u8>, linked: Option<S
++/// Place a downloaded plug-in asset as a new embedded Smart Object on the active canvas.
++/// The caller provides bytes through its read capability and verifies the document/selection.
++pub fn place_plugincraft_asset(s: &mut Session, name: &str, bytes: Vec<u8>) -> Result<Value> {
++    use photocraft_codecs::{Format, detect};
++    use photocraft_color::ColorMode;
++
++    let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
++    if !matches!(doc.mode, ColorMode::Rgb | ColorMode::Grayscale | ColorMode::Cmyk | ColorMode::Lab) {
++        return Err(EngineError::Other("Place an asset in an RGB, Grayscale, CMYK, or Lab document.".into()));
++    }
++    if bytes.is_empty() || bytes.len() > 64 * 1024 * 1024 {
++        return Err(EngineError::Other("Place supports files up to 64 MiB.".into()));
++    }
++    let extension = name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase());
++    let pixel_limit = match extension.as_deref() {
++        Some("psd") if bytes.len() >= 26 && bytes.starts_with(b"8BPS\0\x01") => 16_777_216,
++        Some("png") if detect(&bytes) == Some(Format::Png) && bytes.get(8..16) == Some(b"\0\0\0\x0dIHDR") => 67_108_864,
++        Some("jpg" | "jpeg") if detect(&bytes) == Some(Format::Jpeg) => 67_108_864,
++        _ => return Err(EngineError::Other("Use a valid PSD, PNG, or JPEG asset.".into())),
++    };
++    let (width, height) = crate::memory_gate::header_dimensions(&bytes).ok_or_else(|| EngineError::Other("The asset has invalid dimensions.".into()))?;
++    if width == 0 || height == 0 || width.max(height) > 32_768 || u64::from(width) * u64::from(height) > pixel_limit {
++        return Err(EngineError::Other(format!(
++            "The asset is {width} × {height} pixels. Place supports up to {pixel_limit} pixels and 32,768 pixels per side for this format."
++        )));
++    }
++    place_bytes(s, name, bytes, None, &json!({"smartObject": true, "frame": false, "fit": true}))
++}
++
 diff --git a/crates/engine/src/cmd/image_cmds.rs b/crates/engine/src/cmd/image_cmds.rs
 index 9eff784..11ce4b6 100644
 --- a/crates/engine/src/cmd/image_cmds.rs
@@ -3656,6 +3697,33 @@ index 722e8b5..cb20196 100644
 +        }
 +    }
 +
+diff --git a/crates/engine/src/memory_gate.rs b/crates/engine/src/memory_gate.rs
+index 67fc681..9db9713 100644
+--- a/crates/engine/src/memory_gate.rs
++++ b/crates/engine/src/memory_gate.rs
+@@ -78 +78 @@ pub(crate) fn source_pixels(bytes: &[u8]) -> u64 {
+-    header_pixels(bytes).unwrap_or_else(|| (bytes.len() as u64).saturating_mul(FALLBACK_PX_PER_FILE_BYTE))
++    header_dimensions(bytes).map_or_else(|| (bytes.len() as u64).saturating_mul(FALLBACK_PX_PER_FILE_BYTE), |(w, h)| u64::from(w) * u64::from(h))
+@@ -81 +81 @@ pub(crate) fn source_pixels(bytes: &[u8]) -> u64 {
+-fn header_pixels(bytes: &[u8]) -> Option<u64> {
++pub(crate) fn header_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+@@ -83 +83 @@ fn header_pixels(bytes: &[u8]) -> Option<u64> {
+-        return Some(u64::from(w) * u64::from(h));
++        return Some((w, h));
+@@ -85,2 +85,2 @@ fn header_pixels(bytes: &[u8]) -> Option<u64> {
+-    let be32 = |at: usize| -> Option<u64> { Some(u64::from(u32::from_be_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))) };
+-    let be16 = |at: usize| -> Option<u64> { Some(u64::from(u16::from_be_bytes(bytes.get(at..at.checked_add(2)?)?.try_into().ok()?))) };
++    let be32 = |at: usize| -> Option<u32> { Some(u32::from_be_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?)) };
++    let be16 = |at: usize| -> Option<u32> { Some(u32::from(u16::from_be_bytes(bytes.get(at..at.checked_add(2)?)?.try_into().ok()?))) };
+@@ -89 +89 @@ fn header_pixels(bytes: &[u8]) -> Option<u64> {
+-        return Some(be32(16)?.saturating_mul(be32(20)?));
++        return Some((be32(16)?, be32(20)?));
+@@ -93 +93 @@ fn header_pixels(bytes: &[u8]) -> Option<u64> {
+-        return Some(be32(14)?.saturating_mul(be32(18)?));
++        return Some((be32(18)?, be32(14)?));
+@@ -106 +106 @@ fn header_pixels(bytes: &[u8]) -> Option<u64> {
+-                0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => return Some(be16(at + 5)?.saturating_mul(be16(at + 7)?)),
++                0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => return Some((be16(at + 7)?, be16(at + 5)?)),
 diff --git a/crates/engine/tests/it/smart_duplicates.rs b/crates/engine/tests/it/smart_duplicates.rs
 index 554fd23..f0145ff 100644
 --- a/crates/engine/tests/it/smart_duplicates.rs
@@ -4623,10 +4691,10 @@ index 5d73b00..a370e76 100644
 +            .collect()
 diff --git a/crates/ui-egui/src/control/plugincraft.rs b/crates/ui-egui/src/control/plugincraft.rs
 new file mode 100644
-index 0000000..073132b
+index 0000000..600f33f
 --- /dev/null
 +++ b/crates/ui-egui/src/control/plugincraft.rs
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,374 @@
 +//! Atomic compare-and-edit handoff for the embedded PluginCraft host.
 +
 +use super::inspect::plugincraft_content_stamps;
@@ -4688,6 +4756,7 @@ index 0000000..073132b
 +    let hide = params.as_object_mut().and_then(|fields| fields.remove("pluginCraftHideLayers"));
 +    let unsaved = params.as_object_mut().and_then(|fields| fields.remove("pluginCraftUnsaved"));
 +    let composite = params.as_object_mut().and_then(|fields| fields.remove("pluginCraftComposite"));
++    let place = params.as_object_mut().and_then(|fields| fields.remove("pluginCraftPlaceAsset"));
 +    let guard = match Guard::read(ctx, &req.params) {
 +        Ok(Some(guard)) if req.method == "engine.execute" => guard,
 +        Ok(Some(_)) => return Some(err("PluginCraft command guards require engine.execute.")),
@@ -4697,6 +4766,7 @@ index 0000000..073132b
 +                && hide.is_none()
 +                && unsaved.is_none()
 +                && composite.is_none()
++                && place.is_none()
 +                && req.params.get("pluginCraftCommitID").is_none() =>
 +        {
 +            return None;
@@ -4723,13 +4793,21 @@ index 0000000..073132b
 +    if composite.as_ref().is_some_and(|v| id != "image.duplicate" || v.as_bool() != Some(true) || unsaved.is_some()) {
 +        return Some(err("A PluginCraft composite capture requires a guarded image duplicate."));
 +    }
++    if place.as_ref().is_some_and(|v| {
++        id != "file.placeEmbedded"
++            || v.as_bool() != Some(true)
++            || guard.layer.is_none()
++            || params.as_object().is_none_or(|fields| fields.len() != 1 || params["path"].as_str().is_none())
++    }) {
++        return Some(err("PluginCraft asset placement requires a guarded path and active layer selection."));
++    }
 +    let commit_id = match commit_id(&req.params) {
 +        Ok(commit_id) => commit_id,
 +        Err(error) => return Some(err(error)),
 +    };
 +    if let Some(commit_id) = commit_id {
-+        if replace.is_none() && release.is_none() && hide.is_none() && unsaved.is_none() {
-+            return Some(err("A PluginCraft commit ID requires a final result copy or duplicate."));
++        if replace.is_none() && release.is_none() && hide.is_none() && unsaved.is_none() && place.is_none() {
++            return Some(err("A PluginCraft commit ID requires a final result copy, duplicate, or placement."));
 +        }
 +        match replay(ctx, commit_id, &req.params) {
 +            Ok(Some(reply)) => return Some(reply),
@@ -4741,13 +4819,21 @@ index 0000000..073132b
 +        Ok(ids) => ids.map(|ids| ids.into_iter().map(LayerId).collect::<Vec<_>>()),
 +        Err(_) => return Some(err("Invalid PluginCraft layers to hide.")),
 +    };
-+    if let Some(authorize) = app.services.automation_command.as_ref()
++    if place.is_none()
++        && let Some(authorize) = app.services.automation_command.as_ref()
 +        && let Err(error) = authorize(id, params)
 +    {
 +        return Some(err(error));
 +    }
 +    let outcome = run_waiting(app, wait, |app| {
 +        guard.verify(app, ctx)?;
++        if place.is_some() {
++            guard.covers_active(app)?;
++            let path = params["path"].as_str().ok_or("Missing PluginCraft asset path.")?;
++            let result = place_asset(app, path)?;
++            app.sync_views();
++            return Ok(result_state(app, ctx, result));
++        }
 +        guard.covers_command(app, id, params)?;
 +        if let Some(target) = replace {
 +            let result = app.session.replace_plugincraft_result(params, target).map_err(|e| e.to_string())?;
@@ -4789,6 +4875,27 @@ index 0000000..073132b
 +        remember(ctx, id, &req.params, &outcome);
 +    }
 +    Some(outcome)
++}
++
++fn place_asset(app: &mut PhotocraftApp, path: &str) -> Result<Value, String> {
++    let name = std::path::Path::new(path)
++        .file_name()
++        .and_then(|name| name.to_str())
++        .filter(|name| {
++            name.len() <= 255
++                && !name.contains('\\')
++                && !name.chars().any(char::is_control)
++                && std::path::Path::new(name)
++                    .extension()
++                    .and_then(|ext| ext.to_str())
++                    .is_some_and(|ext| ["psd", "png", "jpg", "jpeg"].iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)))
++        })
++        .ok_or_else(|| "Invalid PluginCraft asset filename.".to_owned())?;
++    // The command policy denies ambient file.placeEmbedded paths. Read through the same scoped
++    // capability as app.open, then pass bytes and fixed embedded-placement options to the engine.
++    let reader = app.services.automation_read.as_mut().ok_or_else(|| "No PhotoCraft workspace read authority.".to_owned())?;
++    let asset = reader(path)?;
++    photocraft_engine::file_cmds::place_plugincraft_asset(&mut app.session, name, asset.bytes).map_err(|error| error.to_string())
 +}
 +
 +pub(super) fn enabled(ctx: &egui::Context) -> bool {
@@ -4963,10 +5070,10 @@ index 0000000..073132b
 +    outcome
 +}
 diff --git a/crates/ui-egui/src/control/tests.rs b/crates/ui-egui/src/control/tests.rs
-index e6191dc..8bc7a0d 100644
+index e6191dc..cf39b2f 100644
 --- a/crates/ui-egui/src/control/tests.rs
 +++ b/crates/ui-egui/src/control/tests.rs
-@@ -10,0 +11,267 @@ fn call(app: &mut PhotocraftApp, ctx: &egui::Context, method: &str, params: Valu
+@@ -10,0 +11,324 @@ fn call(app: &mut PhotocraftApp, ctx: &egui::Context, method: &str, params: Valu
 +fn plugincraft_guard(app: &mut PhotocraftApp, ctx: &egui::Context) -> Value {
 +    let inspected = call(app, ctx, "ui.inspect", json!({}));
 +    let state = &inspected["result"];
@@ -5059,6 +5166,63 @@ index e6191dc..8bc7a0d 100644
 +    let state = &reply["result"]["pluginCraftState"];
 +    assert_eq!(state["document"]["width"], 8);
 +    assert_eq!(state["pluginCraftOpenStamps"][0], plugincraft_guard(&mut app, &ctx)["documents"][0]["openStamp"]);
++}
++
++#[test]
++fn plugincraft_places_asset_on_the_real_canvas_and_replays_the_commit() {
++    use photocraft_codecs::{ChannelLayout, EncodeOptions, Format, Image};
++    use photocraft_doc::{LayerContent, SmartSource};
++    use std::sync::Arc;
++
++    let ctx = egui::Context::default();
++    super::plugincraft::enable_for_test(&ctx);
++    let image = Image::from_u8(10, 8, ChannelLayout::Rgb, [30, 100, 200].repeat(80)).unwrap();
++    let png = photocraft_codecs::encode(&image, Format::Png, &EncodeOptions::default()).unwrap();
++    let asset = png.clone();
++    let services = crate::Services {
++        automation_command: Some(Box::new(|id, _| if id == "file.placeEmbedded" { Err("ambient placement denied".into()) } else { Ok(()) })),
++        automation_read: Some(Box::new(move |path| {
++            if path != "placement/Blue.png" {
++                return Err("outside approved workspace".into());
++            }
++            Ok(crate::AutomationReadResult { name: "Blue.png".into(), bytes: asset.clone(), save_path: None })
++        })),
++        ..Default::default()
++    };
++    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), services);
++    app.run("file.new", json!({"width": 6000, "height": 4000, "mode": "cmyk", "depth": 16, "background": "transparent"})).unwrap();
++    let before = Arc::clone(&app.session.active().unwrap().doc);
++    let begin = app.session.active().unwrap().revision;
++    let params = json!({"path": "placement/Blue.png", "pluginCraftPlaceAsset": true});
++    let request = |params, guard| {
++        json!({"command": "file.placeEmbedded", "params": params, "pluginCraftGuard": guard,
++               "pluginCraftCommitID": "33017B49-13C1-4DE1-B34F-E53D6A3942B1"})
++    };
++    let missing_guard = call(&mut app, &ctx, "engine.execute", json!({"command": "file.placeEmbedded", "params": params.clone()}));
++    assert_eq!(missing_guard["ok"], false, "{missing_guard}");
++    let guard = plugincraft_guard(&mut app, &ctx);
++    let denied = request(json!({"path": "unapproved.png", "pluginCraftPlaceAsset": true}), guard.clone());
++    let denied = call(&mut app, &ctx, "engine.execute", denied);
++    assert_eq!(denied["error"], "outside approved workspace", "{denied}");
++    assert!(Arc::ptr_eq(&before, &app.session.active().unwrap().doc));
++    let request = request(params, guard);
++    let placed = call(&mut app, &ctx, "engine.execute", request.clone());
++    assert_eq!(placed["ok"], true, "{placed}");
++    assert_eq!(placed["result"]["bounds"], json!([2995.0, 1996.0, 3005.0, 2004.0]));
++    let after = app.session.active().unwrap();
++    assert_eq!(after.revision, begin + 1);
++    assert_eq!(after.doc.pixel_format(), before.pixel_format());
++    let LayerContent::Smart(smart) = &after.doc.layer(after.active_layer.unwrap()).unwrap().content else {
++        panic!("expected an embedded Smart Object");
++    };
++    let SmartSource::Embedded { bytes, file_name } = &smart.source else { panic!("expected embedded bytes") };
++    assert_eq!(bytes.as_slice(), png);
++    assert_eq!(file_name, "Blue.png");
++    let replay = call(&mut app, &ctx, "engine.execute", request);
++    assert_eq!(replay, placed, "retry returns the committed placement");
++    assert_eq!(app.session.active().unwrap().revision, begin + 1);
++    assert!(app.session.undo());
++    assert!(Arc::ptr_eq(&before, &app.session.active().unwrap().doc));
 +}
 +
 +#[test]

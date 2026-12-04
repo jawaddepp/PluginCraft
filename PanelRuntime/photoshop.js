@@ -369,13 +369,17 @@
         return doc;
     }
 
-    async function startWorkspace(modal) {
-        if (modal.workspace) return modal.workspace;
+    function verifyCapturedSource(modal) {
         const source = records.get(sourceID);
         if (modal.wrote || records.size !== 1 || !source || source.name !== (editableLayer?.name || job.layerName || 'Active layer') ||
             !source.visible || source.opacity !== 100 || source.blendMode !== 'normal' || pixelSelection) {
             throw new Error('Start native Photoshop actions before editing the captured image in this modal operation.');
         }
+    }
+
+    async function startWorkspace(modal) {
+        if (modal.workspace) return modal.workspace;
+        verifyCapturedSource(modal);
         modal.workspaceAttempted = true;
         const { state: snapshot } = await workspaceRequest(modal, { command: 'begin' });
         const workspace = { documents: new Map(), documentAliases: new Map(), activeID: null,
@@ -494,7 +498,26 @@
 
     function runNativeBatch(descriptors, options) {
         return workspaceTask(async modal => {
-            const workspace = await startWorkspace(modal);
+            if (job.directPlacement && !modal.workspaceAttempted && descriptors.length === 1 &&
+                descriptors[0]?._obj === 'placeEvent') {
+                const descriptor = descriptors[0];
+                const token = resolvePackageFileToken?.(descriptor.null?._path);
+                if (token && typeof token === 'object') {
+                    try {
+                        verifyCapturedSource(modal);
+                        const params = descriptorForWorkspace(descriptor, {id: documentID, rawLayerIDs: new Map()});
+                        modal.workspaceAttempted = true;
+                        await workspaceRequest(modal, {command: 'stagePlacement', ...params});
+                        modal.placementStaged = true;
+                        modal.nativeChanged = true;
+                        return [{}];
+                    } catch (error) {
+                        modal.workspaceFailure ??= error;
+                        return [actionError(error, descriptor)];
+                    }
+                }
+            }
+            const workspace = modal.placementStaged ? null : await startWorkspace(modal);
             const results = [];
             for (const descriptor of descriptors) {
                 let result;
@@ -508,8 +531,12 @@
                 try {
                     if (descriptor._obj === 'get') {
                         try { result = actionGet(descriptor); }
-                        catch { result = await stepWorkspace(descriptor, workspace); }
+                        catch (error) {
+                            if (!workspace) throw error;
+                            result = await stepWorkspace(descriptor, workspace);
+                        }
                     } else {
+                        if (!workspace) throw new Error('Place a downloaded asset in its own Photoshop operation.');
                         result = await stepWorkspace(descriptor, workspace);
                     }
                 } catch (error) { result = actionError(error, descriptor); }
@@ -719,6 +746,7 @@
     }
 
     function nativeImageOptions(workspace, options) {
+        if (!workspace) throw new Error('Place a downloaded asset in its own Photoshop operation.');
         const doc = options.documentID == null
             ? workspace.documents.get(workspace.activeID) : nativeDocument(options.documentID);
         if (!doc) throw new Error('The requested native document is unavailable.');
@@ -963,7 +991,7 @@
             if (transaction.workspaceFailure) throw transaction.workspaceFailure;
             if (transaction.unsupportedAction) throw new Error(transaction.unsupportedAction.message);
             if (transaction.suspensions.length) throw new Error('The operation did not finish its history transaction.');
-            if (transaction.workspace && transaction.nativeChanged && !transaction.preview) {
+            if ((transaction.workspace || transaction.placementStaged) && transaction.nativeChanged && !transaction.preview) {
                 const outcome = await workspaceRequest(transaction, {
                     command: 'finish', ...(transaction.releaseLayers ? { releaseLayers: true } : {})
                 });

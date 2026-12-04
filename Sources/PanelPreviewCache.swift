@@ -3,6 +3,68 @@ import Darwin
 import Foundation
 import ImageIO
 
+// Generate a display-sized preview directly from a file that the panel already
+// has permission to read. The caller owns the open, pinned file descriptor.
+enum PanelLocalPreview {
+    private static let inputLimit = 64 * 1_024 * 1_024
+    private static let outputLimit = 1 * 1_024 * 1_024
+    private static let maximumEdge = 384
+    private static let rasterTypes: Set<String> = [
+        "public.png", "public.jpeg", "public.tiff", "org.webmproject.webp",
+        "com.compuserve.gif", "com.adobe.photoshop-image"
+    ]
+
+    private enum PreviewError: LocalizedError {
+        case file, dimensions, rendering
+
+        var errorDescription: String? {
+            switch self {
+            case .file: "The preview source is not a supported image or could not be read."
+            case .dimensions: "The image is too large to preview."
+            case .rendering: "The image preview could not be created."
+            }
+        }
+    }
+
+    static func make(file: FileHandle, length: Int) throws -> Data {
+        guard (1...inputLimit).contains(length) else { throw PreviewError.dimensions }
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let bytes = try file.read(upToCount: length + 1), bytes.count == length,
+              let source = CGImageSourceCreateWithData(bytes as CFData, options),
+              let type = CGImageSourceGetType(source) as String?, rasterTypes.contains(type),
+              CGImageSourceGetStatus(source) == .statusComplete,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int else { throw PreviewError.file }
+        guard (1...32_768).contains(width), (1...32_768).contains(height),
+              width <= 67_108_864 / height else { throw PreviewError.dimensions }
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maximumEdge
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary),
+              (1...maximumEdge).contains(image.width), (1...maximumEdge).contains(image.height),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: image.width, height: image.height,
+                                      bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw PreviewError.rendering
+        }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let result = NSMutableData()
+        guard let thumbnail = context.makeImage(),
+              let destination = CGImageDestinationCreateWithData(result, "public.png" as CFString, 1, nil) else {
+            throw PreviewError.rendering
+        }
+        CGImageDestinationAddImage(destination, thumbnail, nil)
+        guard CGImageDestinationFinalize(destination),
+              (1...outputLimit).contains(result.length) else { throw PreviewError.rendering }
+        return result as Data
+    }
+}
+
 actor PanelPreviewCache {
     static let shared = PanelPreviewCache()
 

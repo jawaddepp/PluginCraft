@@ -4,6 +4,7 @@
     if (config?.pluginID !== 'com.sesohq.everythingpack' || config.pluginVersion !== '1.1.1') return;
 
     const active = new Map();
+    const packDownloads = new Map();
     const observer = new MutationObserver(reconcile);
     const numbers = new Intl.NumberFormat(undefined, {maximumFractionDigits: 1});
     let style;
@@ -87,9 +88,12 @@
             ready: 'Saving file…',
             previews: 'Finishing previews…',
             error: 'Could not download the current file.',
+            incomplete: 'Download incomplete. Retry to get the remaining files.',
             saved: ''
         }[state.phase];
-        const saved = state.savedCount ? `${state.savedCount} ${state.savedCount === 1 ? 'file' : 'files'} saved` : '';
+        const saved = state.totalCount
+            ? `${state.savedCount} of ${state.totalCount} files saved`
+            : state.savedCount ? `${state.savedCount} ${state.savedCount === 1 ? 'file' : 'files'} saved` : '';
         const message = [saved, label].filter(Boolean).join(' · ');
         if (state.status.textContent !== message) state.status.textContent = message;
 
@@ -112,10 +116,11 @@
 
     function reconcile() {
         for (const [button, state] of active) {
-            if (button.isConnected && button.disabled) {
+            const visible = button.isConnected && (button.disabled || state.phase === 'incomplete');
+            if (visible) {
                 if (!state.anchor?.isConnected) state.anchor = anchorFor(button);
             }
-            if (button.isConnected && button.disabled && state.anchor?.isConnected) {
+            if (visible && state.anchor?.isConnected) {
                 if (!state.node.isConnected) {
                     panelStyle();
                     state.anchor.after(state.node);
@@ -135,11 +140,13 @@
         const anchor = anchorFor(button);
         if (!anchor) return;
         reconcile();
+        active.get(button)?.node.remove();
         const state = {...feedback(), anchor, catalog: packAssets(button)};
         active.set(button, state);
-        if (active.size > 1) {
+        const running = runningFeedback();
+        if (running.length > 1) {
             // The vendor can start two jobs without exposing which button owns a GET.
-            for (const entry of active.values()) {
+            for (const entry of running) {
                 entry.sharesMetrics = false;
                 entry.phase = 'receiving';
                 render(entry);
@@ -150,15 +157,24 @@
         queueMicrotask(reconcile);
     }, true);
 
+    function runningFeedback() {
+        return [...active.values()].filter(state => state.phase !== 'incomplete');
+    }
+
     function currentWithMetrics() {
-        const state = active.values().next().value;
-        return active.size === 1 && state.sharesMetrics ? state : null;
+        const states = runningFeedback();
+        return states.length === 1 && states[0].sharesMetrics ? states[0] : null;
+    }
+
+    function packData(name) {
+        if (typeof allImageGroups === 'undefined' || !allImageGroups || !Object.hasOwn(allImageGroups, name)) return;
+        return allImageGroups[name];
     }
 
     function packAssets(button) {
-        if (!button.matches('.download-pack-btn') || typeof allImageGroups === 'undefined') return null;
+        if (!button.matches('.download-pack-btn')) return null;
         const name = button.closest('[data-group-name]')?.dataset.groupName;
-        const assets = allImageGroups?.[name]?.images;
+        const assets = packData(name)?.images;
         if (!Array.isArray(assets)) return null;
         const urls = new Set();
         const numbers = new Set();
@@ -171,11 +187,203 @@
         return {urls, numbers, speculativeRequests: 0, started: null};
     }
 
+    const fileName = name => name.replace(/[<>:"/\\|?*]/g, '_').normalize('NFC');
+    const headerFile = /^header(?:-thumbnail)?\./i;
+
+    function catalogFiles(assets) {
+        if (!Array.isArray(assets) || !assets.length) throw new Error('No files are listed for this pack.');
+        const files = new Map();
+        for (const asset of assets) {
+            if (typeof asset?.name !== 'string' || !asset.name) throw new Error('The pack lists a file without a name.');
+            const name = fileName(asset.name);
+            if (headerFile.test(name)) continue;
+            if (files.has(name)) {
+                if (files.get(name).url !== asset.url) throw new Error('The pack lists different assets with the same filename.');
+                continue;
+            }
+            files.set(name, {...asset, name});
+        }
+        if (!files.size) throw new Error('No files are listed for this pack.');
+        return files;
+    }
+
+    async function folderNames(folder) {
+        return new Set((await folder.getEntries())
+            .filter(entry => entry.isFile && globalThis.pluginCraftListedFileSize?.(entry) !== 0)
+            .map(entry => entry.name.normalize('NFC')));
+    }
+
+    async function subfolder(parent, name) {
+        let found;
+        try { found = await parent.getEntry(name); } catch { /* The folder still needs to be created. */ }
+        if (!found) return parent.createFolder(name);
+        if (!found.isFolder) throw new Error(`A file named "${name}" is in the way of the pack folder.`);
+        return found;
+    }
+
+    async function forEachTransfer(files, signal, transfer) {
+        const pending = files.values();
+        async function run() {
+            for (const file of pending) {
+                signal.throwIfAborted();
+                await transfer(file);
+            }
+        }
+        await Promise.all([run(), run()]);
+    }
+
+    async function saveAsset(folder, asset, token, signal) {
+        const original = new URL(asset.url);
+        if (original.protocol !== 'https:') throw new Error('The pack lists an invalid download URL.');
+        const endpoint = new URL(config.assetDownloadURL);
+        endpoint.searchParams.set('url', original.href);
+        const response = await fetch(endpoint, {headers: {Authorization: `Bearer ${token}`}, signal});
+        if (response.status !== 200) throw new Error(`The download server returned HTTP ${response.status}.`);
+        if (/^(?:text\/html|application\/(?:problem\+)?json)\b/i.test(response.headers.get('content-type') ?? '')) {
+            throw new Error('The download server returned a message instead of a file.');
+        }
+        const bytes = await response.arrayBuffer();
+        signal.throwIfAborted();
+        if (!bytes.byteLength) throw new Error('The download server returned an empty file.');
+        const file = await folder.createFile(asset.name, {overwrite: true});
+        signal.throwIfAborted();
+        const size = await file.write(bytes, {format: require('uxp').storage.formats.binary});
+        if (size !== bytes.byteLength) throw new Error('The downloaded file could not be saved in full.');
+    }
+
+    function imageExtension(address) {
+        try { return new URL(address).pathname.match(/\.(jpe?g|png|webp)$/i)?.[1].toLowerCase(); }
+        catch { return null; }
+    }
+
+    async function saveSuppliedPreviews(folder, files, cover, token, signal) {
+        const previews = new Map();
+        for (const asset of files.values()) {
+            const number = asset.name.match(/(\d+)\.[^.]+$/)?.[1];
+            const extension = imageExtension(asset.thumbnailUrl);
+            if (!number || !extension || extension === 'webp' || asset.thumbnailUrl === asset.url) continue;
+            const name = `${Number(number)}.${extension}`;
+            previews.set(name, {name, url: asset.thumbnailUrl});
+        }
+        try {
+            if (previews.size) {
+                const destination = await subfolder(folder, 'thumbnails');
+                const existing = await folderNames(destination);
+                const missing = [...previews.values()].filter(asset => !existing.has(asset.name));
+                await forEachTransfer(missing, signal, async asset => {
+                    try { await saveAsset(destination, asset, token, signal); }
+                    catch { /* The local original remains available for the preview. */ }
+                });
+            }
+            const extension = imageExtension(cover);
+            if (extension) {
+                const destination = await subfolder(folder, 'header');
+                const name = `header.${extension}`;
+                if (!(await folderNames(destination)).has(name)) {
+                    await saveAsset(destination, {name, url: cover}, token, signal);
+                }
+            }
+        } catch { /* Artwork does not determine whether the pack itself is complete. */ }
+    }
+
+    function packGroup(name) {
+        return [...document.querySelectorAll('[data-group-name].group-container')]
+            .find(group => group.dataset.groupName === name);
+    }
+
+    async function transferPack(name, assets, signal) {
+        const files = catalogFiles(assets);
+        const group = packGroup(name);
+        const state = active.get(group?.querySelector('.download-pack-btn')) ?? feedback();
+        state.sharesMetrics = false;
+        state.totalCount = files.size;
+        render(state);
+        let optionalArtwork;
+        try {
+            let folder = await globalThis.getLocalPackFolder(name);
+            if (!folder) {
+                const packs = await globalThis.getOrCreatePacksFolder();
+                if (!packs) throw new Error('Select a pack download folder first.');
+                folder = await subfolder(packs, fileName(name));
+            }
+            const existing = await folderNames(folder);
+            const missing = [...files.values()].filter(asset => !existing.has(asset.name));
+            state.savedCount = files.size - missing.length;
+            state.phase = 'receiving';
+            render(state);
+            if (missing.length) {
+                const {authToken} = await globalThis.ensureAuthContext();
+                if (!authToken) throw new Error('Sign in to download this pack.');
+                let firstError;
+                await forEachTransfer(missing, signal, async asset => {
+                    try {
+                        await saveAsset(folder, asset, authToken, signal);
+                        state.savedCount++;
+                        render(state);
+                    } catch (error) { firstError ??= error; }
+                });
+                if (firstError) {
+                    throw new Error(`${state.savedCount} of ${files.size} files saved. ${firstError.message}`);
+                }
+                const cover = packData(name)?.thumbnail ?? assets.find(asset => headerFile.test(asset.name))?.url;
+                optionalArtwork = () => saveSuppliedPreviews(folder, files, cover, authToken, signal);
+            }
+            signal.throwIfAborted();
+            const present = await folderNames(folder);
+            state.savedCount = [...files.keys()].filter(file => present.has(file)).length;
+            if (state.savedCount !== files.size) throw new Error('Some files could not be found in the pack folder.');
+            const current = packGroup(name);
+            if (current) {
+                current.setAttribute('data-downloaded', 'true');
+                await globalThis.loadLocalPackContent(name, current);
+                current.querySelector('.download-pack-btn')?.remove();
+                const toggle = current.querySelector('.group-toggle');
+                if (toggle) toggle.style.display = 'flex';
+            }
+            // Optional artwork must not hold the pack open once the originals are verified.
+            optionalArtwork?.().catch(() => {});
+        } catch (error) {
+            state.phase = 'incomplete';
+            render(state);
+            throw error;
+        }
+    }
+
+    // Patch the two version-specific entry points after the authored script defines them.
+    // The plug-in still chooses the save folder, supplies the authorized URLs and renders the pack.
+    document.addEventListener('DOMContentLoaded', () => {
+        if (!config.assetDownloadURL || !['downloadPack', 'isPackDownloaded', 'getLocalPackFolder',
+            'getOrCreatePacksFolder', 'loadLocalPackContent', 'ensureAuthContext']
+            .every(name => typeof globalThis[name] === 'function')) return;
+        const originalDownloaded = globalThis.isPackDownloaded;
+        globalThis.isPackDownloaded = async name => {
+            const assets = packData(name)?.images;
+            if (!assets) return originalDownloaded(name);
+            try {
+                const files = catalogFiles(assets);
+                const folder = await globalThis.getLocalPackFolder(name);
+                if (!folder) return false;
+                const present = await folderNames(folder);
+                return [...files.keys()].every(file => present.has(file));
+            } catch { return false; }
+        };
+        const controller = new AbortController();
+        window.addEventListener('pagehide', () => controller.abort(), {once: true});
+        globalThis.downloadPack = (name, assets) => {
+            const key = fileName(name).toLowerCase();
+            let pending = packDownloads.get(key);
+            if (!pending) {
+                pending = transferPack(name, assets, controller.signal).finally(() => packDownloads.delete(key));
+                packDownloads.set(key, pending);
+            }
+            return pending;
+        };
+    }, {once: true});
+
     Object.defineProperty(globalThis, 'pluginCraftAllowOptionalPreviewProbe', {
         value(address) {
-            if (active.size !== 1) return true;
-            const state = active.values().next().value;
-            if (!state.catalog) return true;
+            const state = currentWithMetrics();
+            if (!state?.catalog) return true;
             let target;
             try { target = new URL(address); } catch { return true; }
             const match = /\/thumbnails\/([1-9]\d{0,2})\.(?:jpg|png|jpeg)$/i.exec(target.pathname);

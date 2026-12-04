@@ -166,6 +166,142 @@
         }
         document.addEventListener('error', update, true);
         document.addEventListener('load', update, true);
+        document.addEventListener('DOMContentLoaded', () => {
+            const load = globalThis.loadThumbnailImage;
+            if (typeof load !== 'function') return;
+            globalThis.loadThumbnailImage = async function(image, address, observer) {
+                try {
+                    return await load.call(this, image, address, observer);
+                } catch (error) {
+                    // In 1.1.1 the failed fetch handler reads a key scoped to its try block.
+                    if (error?.name !== 'ReferenceError' || !/\brequestKey\b/.test(error.message) ||
+                        !(image instanceof HTMLImageElement)) throw error;
+                    image.dataset.loaded = '0';
+                    observer?.unobserve(image);
+                    if ((typeof pausedThumbnailLoading === 'undefined' || !pausedThumbnailLoading) &&
+                        (typeof isDownloading === 'undefined' || !isDownloading) && image.isConnected) {
+                        image.dispatchEvent(new Event('error'));
+                    }
+                }
+            };
+        }, {once: true});
+    }
+
+    function installPackLocalPreviews() {
+        if (typeof IntersectionObserver !== 'function') return;
+        const selector = '.group-content .thumb-container > img.thumb[data-is-local-file="true"]';
+        const managed = new WeakMap();
+        const thumbnailsByGroup = new WeakMap();
+        const waiting = [];
+        let active = 0;
+
+        async function indexThumbnails(group) {
+            try {
+                const name = group.closest('[data-group-name]')?.dataset.groupName;
+                if (typeof getLocalPackFolder !== 'function' || !name) return new Map();
+                const folder = await getLocalPackFolder(name);
+                const thumbnails = await folder?.getEntry('thumbnails');
+                const files = await thumbnails?.getEntries() ?? [];
+                const indexed = new Map();
+                for (const file of files) {
+                    const match = /^(\d+)\.(?:jpe?g|png|webp)$/i.exec(file.name);
+                    if (file.isFile && match) indexed.set(Number(match[1]), file);
+                }
+                return indexed;
+            } catch {
+                return new Map();
+            }
+        }
+
+        async function load(image, item) {
+            const {entry, group} = item;
+            if (!thumbnailsByGroup.has(group)) thumbnailsByGroup.set(group, indexThumbnails(group));
+            const thumbnails = await thumbnailsByGroup.get(group);
+            if (!image.isConnected || managed.get(image) !== item) return;
+            const number = /\d+(?=\.[^.]+$)/.exec(entry.name)?.[0];
+            const thumbnail = number == null ? null : thumbnails.get(Number(number));
+            let blob;
+            if (thumbnail) {
+                try { blob = await globalThis.pluginCraftReadLocalPreview(thumbnail); }
+                catch { /* Generate a preview from the original if the supplied one is unreadable. */ }
+            }
+            if (!image.isConnected || managed.get(image) !== item) return;
+            try {
+                blob ??= await globalThis.pluginCraftReadLocalPreview(entry);
+            } catch {
+                if (image.isConnected && managed.get(image) === item) image.dispatchEvent(new Event('error'));
+                return;
+            }
+            if (!image.isConnected || managed.get(image) !== item) return;
+            item.url = URL.createObjectURL(blob);
+            image.src = item.url;
+            image.dataset.blobUrl = item.url;
+        }
+
+        function drain() {
+            while (active < 2 && waiting.length) {
+                const [image, item] = waiting.shift();
+                if (!image.isConnected || managed.get(image) !== item) continue;
+                active++;
+                load(image, item).finally(() => {
+                    active--;
+                    drain();
+                });
+            }
+        }
+
+        const visibility = new IntersectionObserver(entries => {
+            for (const {target, isIntersecting} of entries) {
+                const item = managed.get(target);
+                if (!isIntersecting || !item) continue;
+                visibility.unobserve(target);
+                waiting.push([target, item]);
+            }
+            drain();
+        });
+
+        function release(image) {
+            const item = managed.get(image);
+            if (!item) return;
+            if (item.url) URL.revokeObjectURL(item.url);
+            visibility.unobserve(image);
+            managed.delete(image);
+        }
+
+        function watch(image) {
+            if (!image.isConnected || !image.matches(selector) || image.dataset.loaded !== '0' ||
+                typeof globalThis.pluginCraftReadLocalPreview !== 'function' || typeof previewMap === 'undefined') return;
+            const entry = previewMap.get(image);
+            const group = image.closest('.group-content');
+            const placeholder = image.getAttribute('src');
+            if (!entry?.isFile || !entry.url?.startsWith('file:') || !/\.(?:jpe?g|png|webp|gif|tiff?|psd)$/i.test(entry.name) ||
+                !placeholder?.startsWith('data:') || !group) return;
+            release(image);
+            // The package's initial and reopen timers skip these two fields.
+            // Claim the tile before either starts a full-resolution file read.
+            image.dataset.blobUrl = placeholder;
+            image.dataset.loaded = '1';
+            managed.set(image, {entry, group, url: null});
+            visibility.observe(image);
+        }
+
+        function inTree(node, callback) {
+            if (!(node instanceof Element)) return;
+            if (node instanceof HTMLImageElement) callback(node);
+            for (const image of node.querySelectorAll('img.thumb[data-is-local-file="true"]')) callback(image);
+        }
+
+        const mutations = new MutationObserver(records => {
+            for (const record of records) {
+                if (record.type === 'attributes') watch(record.target);
+                for (const node of record.addedNodes) inTree(node, watch);
+                for (const node of record.removedNodes) inTree(node, image => {
+                    if (!image.isConnected) release(image);
+                });
+            }
+        });
+        mutations.observe(document, {subtree: true, childList: true, attributes: true, attributeFilter: ['data-loaded']});
+        document.querySelectorAll(selector).forEach(watch);
     }
 
     let actionError;
@@ -253,7 +389,10 @@
         const compactPack = config?.pluginID === 'com.sesohq.everythingpack' && config.pluginVersion === '1.1.1';
         style.textContent = defaults + (compactPack ? everythingPackControls : '');
         document.head.prepend(style);
-        if (compactPack) installPackPreviewFallback();
+        if (compactPack) {
+            installPackPreviewFallback();
+            installPackLocalPreviews();
+        }
         fitMinorOverflow();
         return true;
     }

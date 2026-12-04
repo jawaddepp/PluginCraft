@@ -20,10 +20,18 @@ for name, width in [('fixture.png', 20), ('oversized.png', 9000)]:
     png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) +
            chunk(b'IDAT', zlib.compress(line * 2)) + chunk(b'IEND', b''))
     (work / name).write_bytes(png)
+
+width, height = 1800, 900
+header = struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0)
+line = b'\x00' + b'\xff\x00\x00\xff' * (width // 2) + b'\x00\x00\x00\x00' * (width // 2)
+(work / 'local-image.png').write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) +
+                                     chunk(b'IDAT', zlib.compress(line * height)) + chunk(b'IEND', b''))
+(work / 'not-an-image.png').write_bytes(b'<html>Unavailable</html>')
 PY
 
 cat > "$work/main.swift" <<'SWIFT'
 import Foundation
+import ImageIO
 
 let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
 let manager = FileManager.default
@@ -36,6 +44,14 @@ let authorization = "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0LWFjY291bnQifQ.
 let assetBase = "https://preview.example.invalid/"
 let fingerprint = "package-fingerprint-for-synthetic-testing"
 let mainDirectory = root.appendingPathComponent("main-cache")
+
+func localPreview(_ name: String, length: Int? = nil) throws -> Data {
+    let url = root.appendingPathComponent(name)
+    let length = try length ?? url.resourceValues(forKeys: [.fileSizeKey]).fileSize!
+    let file = try FileHandle(forReadingFrom: url)
+    defer { try? file.close() }
+    return try PanelLocalPreview.make(file: file, length: length)
+}
 
 func key(_ path: String, fingerprint package: String = fingerprint, authorization credential: String = authorization)
     -> PanelPreviewCache.Key {
@@ -56,6 +72,16 @@ if CommandLine.arguments.last == "reopen" {
     print("A different process reused the persisted preview.")
     exit(0)
 }
+
+let local = try localPreview("local-image.png")
+let localSource = CGImageSourceCreateWithData(local as CFData, nil)!
+let localImage = CGImageSourceCreateImageAtIndex(localSource, 0, nil)!
+precondition(localImage.width == 384 && localImage.height == 192)
+precondition(localImage.bitsPerComponent == 8 && localImage.alphaInfo != .none)
+precondition((try? localPreview("not-an-image.png")) == nil)
+precondition((try? localPreview("fixture.png", length: fixture.count - 1)) == nil)
+precondition((try? localPreview("fixture.png", length: 64 * 1_024 * 1_024 + 1)) == nil)
+print("Local previews keep the aspect ratio and alpha at a bounded display size.")
 
 let main = PanelPreviewCache(directory: mainDirectory)
 let coverKey = key("cover.png")

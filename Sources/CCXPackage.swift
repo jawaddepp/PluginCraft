@@ -189,7 +189,7 @@ struct CCXPackage: Encodable {
     }
 }
 
-enum JSONValue: Codable, Sendable {
+enum JSONValue: Codable, Equatable, Sendable {
     case null
     case boolean(Bool)
     case integer(Int64)

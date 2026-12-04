@@ -3,6 +3,7 @@
     const bridge = window.webkit.messageHandlers.pluginCraft;
     const nativeFetch = window.fetch.bind(window);
     const chunkSize = 256 * 1024;
+    const fileChunkSize = 1024 * 1024;
     const binaryLimit = 64 * 1024 * 1024;
     const request = (operation, params = {}) => bridge.postMessage({ operation, params });
     const decode = base64 => {
@@ -21,9 +22,9 @@
         return btoa(string);
     };
 
-    async function readChunks(operation, params, expectedSize, signal) {
+    async function readChunks(operation, params, expectedSize, signal, length = chunkSize) {
         signal?.throwIfAborted();
-        const first = await request(operation, { ...params, offset: 0, length: chunkSize });
+        const first = await request(operation, { ...params, offset: 0, length });
         if (expectedSize !== undefined && first.size !== expectedSize) throw new Error('Invalid native pixel buffer length.');
         const result = new Uint8Array(first.size);
         let bytes = decode(first.base64);
@@ -34,7 +35,7 @@
             result.set(bytes, offset);
             offset += bytes.length;
             if (offset === result.length) return result;
-            const next = await request(operation, { ...params, offset, length: chunkSize });
+            const next = await request(operation, { ...params, offset, length });
             bytes = decode(next.base64);
         }
     }
@@ -44,7 +45,7 @@
             throw new Error('Invalid panel byte transfer.');
         }
         try {
-            return size ? await readChunks('readByteTransfer', {id}, size, signal) : new Uint8Array();
+            return size ? await readChunks('readByteTransfer', {id}, size, signal, fileChunkSize) : new Uint8Array();
         } finally {
             await request('releaseByteTransfer', {id}).catch(() => {});
         }
@@ -57,7 +58,7 @@
             while (running < limit && waiting.length) waiting.shift()();
         }
         return (work, signal) => new Promise((resolve, reject) => {
-            signal.throwIfAborted();
+            signal?.throwIfAborted();
             if (waiting.length >= 256) {
                 reject(new Error('Too many queued panel network requests.'));
                 return;
@@ -71,12 +72,12 @@
                 running++;
                 // Keep the slot until the host request and any byte transfer finish.
                 work().then(resolve, reject).finally(() => {
-                    signal.removeEventListener('abort', abort);
+                    signal?.removeEventListener('abort', abort);
                     running--;
                     startNext();
                 });
             }
-            signal.addEventListener('abort', abort, {once: true});
+            signal?.addEventListener('abort', abort, {once: true});
             waiting.push(start);
             startNext();
         });
@@ -164,6 +165,8 @@
 
     const {webStorage, ...config} = globalThis.pluginCraftConfig;
     const downloadBuffers = new WeakMap();
+    // Saved-file reads and downloads draw from the same native buffer allowance.
+    const fileTransfers = networkQueue(2);
     if (config.assetDownloadURL) {
         Object.defineProperty(globalThis, 'pluginCraftAssetProgress', {
             value(id, phase, received, total) {
@@ -180,14 +183,14 @@
         subjectMask: () => readChunks('subjectMask', {}),
         asset: path => readChunks('assetRead', { path }),
         async readStorageBytes(params) {
-            return readTransfer(await request('storageBeginReadBytes', params));
+            return fileTransfers(async () => readTransfer(await request('storageBeginReadBytes', params)));
         },
         async writeStorageBytes(bytes, params, sourceBuffer) {
             if (bytes.byteLength > binaryLimit) throw new Error('This panel file is larger than 64 MiB.');
             const id = await request('storageBeginWriteBytes', {...params, size: bytes.byteLength});
             try {
-                for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-                    await request('storageWriteBytesChunk', {id, offset, base64: encode(bytes.subarray(offset, offset + chunkSize))});
+                for (let offset = 0; offset < bytes.length; offset += fileChunkSize) {
+                    await request('storageWriteBytesChunk', {id, offset, base64: encode(bytes.subarray(offset, offset + fileChunkSize))});
                 }
                 await request('storageFinishWriteBytes', {id});
                 const downloadID = downloadBuffers.get(sourceBuffer);
@@ -232,7 +235,6 @@
     Object.defineProperty(globalThis, 'pluginCraftJob', { value: job });
 
     const requests = networkQueue(4);
-    const downloads = networkQueue(2);
     let nextNetworkID = 0;
     window.fetch = async (resource, init) => {
         const url = new URL(resource instanceof Request ? resource.url : String(resource), location.href);
@@ -248,7 +250,7 @@
         if (download && globalThis.pluginCraftAllowOptionalPreviewProbe?.(endpoint.searchParams.get('url')) === false) {
             throw new DOMException('The optional thumbnail lookup reached its limit.', 'AbortError');
         }
-        const queue = download ? downloads : requests;
+        const queue = download ? fileTransfers : requests;
         return queue(async () => {
             const body = outgoing.body ? await outgoing.text() : null;
             outgoing.signal.throwIfAborted();

@@ -63,21 +63,8 @@ func compositeWorkerApply(_ session: PhotoCraftBridge.LayerSession, executable: 
     return value
 }
 
-func placeAsset(_ session: PhotoCraftBridge.LayerSession, executable: URL, file: URL) throws -> JSONValue {
-    let worker = try NativeActionWorkspace(executable: executable, source: session.actionSource())
-    _ = try worker.perform([:], command: "begin")
-    let descriptor: [String: JSONValue] = [
-        "_obj": .string("placeEvent"), "null": .object(["_kind": .string("local"), "_path": .string("")]),
-        "freeTransformCenterState": .object(["_enum": .string("quadCenterState"), "_value": .string("QCSAverage")]),
-        "offset": .object(["_obj": .string("offset"),
-            "horizontal": .object(["_unit": .string("pixelsUnit"), "_value": .integer(0)]),
-            "vertical": .object(["_unit": .string("pixelsUnit"), "_value": .integer(0)])]),
-        "_options": .object(["dialogOptions": .string("dontDisplay")])
-    ]
-    _ = try worker.perform(["descriptor": .object(descriptor), "assetName": .string(file.lastPathComponent)], command: "step",
-        asset: .init(path: file.lastPathComponent, data: try Data(contentsOf: file), immutable: false))
-    let result = try worker.perform(["preferLayeredResult": .boolean(true)], command: "finish")
-    return try session.applyNative(result, placingAsset: true)
+func placeAsset(_ session: PhotoCraftBridge.LayerSession, file: URL) throws -> JSONValue {
+    try session.placeAsset(.init(path: file.lastPathComponent, data: Data(contentsOf: file), immutable: false))
 }
 
 func compositeSession(_ bridge: PhotoCraftBridge, maxPixels: Int) throws -> PhotoCraftBridge.LayerSession {
@@ -164,7 +151,7 @@ do {
                         try FileManager.default.copyItem(at: session.input, to: session.output)
                         try session.apply()
                     case "place":
-                        guard case .object(let outcome) = try placeAsset(session, executable: executable, file: URL(fileURLWithPath: words[1])),
+                        guard case .object(let outcome) = try placeAsset(session, file: URL(fileURLWithPath: words[1])),
                               case .boolean(true) = outcome["placedAsset"] else { preconditionFailure() }
                     case "quit":
                         // Return so the session releases its private folder.
@@ -218,8 +205,7 @@ do {
                 guard case .object = try session.applyNative(result) else { preconditionFailure("Expected an editable result.") }
             }
         } else if args.count > 4, args[4] == "--place-asset" {
-            let executable = URL(fileURLWithPath: args[5])
-            let file = URL(fileURLWithPath: args[6])
+            let file = URL(fileURLWithPath: args[5])
             let composite = args.contains("--composite-selection")
             let session = try bridge.prepareLayer(filterName: "Placement Test", allowsEditable: true,
                                                   allowsCompositePreview: composite)
@@ -232,20 +218,7 @@ do {
                 }
                 let source = session.actionSource()
                 precondition((source.layerIndex != nil) == args.contains("--smart-selection"))
-                let worker = try NativeActionWorkspace(executable: executable, source: source)
-                _ = try worker.perform([:], command: "begin")
-                let descriptor: [String: JSONValue] = [
-                    "_obj": .string("placeEvent"), "null": .object(["_kind": .string("local"), "_path": .string("")]),
-                    "freeTransformCenterState": .object(["_enum": .string("quadCenterState"), "_value": .string("QCSAverage")]),
-                    "offset": .object(["_obj": .string("offset"),
-                        "horizontal": .object(["_unit": .string("pixelsUnit"), "_value": .integer(0)]),
-                        "vertical": .object(["_unit": .string("pixelsUnit"), "_value": .integer(0)])]),
-                    "_options": .object(["dialogOptions": .string("dontDisplay")])
-                ]
-                _ = try worker.perform(["descriptor": .object(descriptor), "assetName": .string(file.lastPathComponent)], command: "step",
-                    asset: .init(path: file.lastPathComponent, data: try Data(contentsOf: file), immutable: false))
-                let result = try worker.perform(["preferLayeredResult": .boolean(true)], command: "finish")
-                guard case .object(let outcome) = try session.applyNative(result, placingAsset: true),
+                guard case .object(let outcome) = try placeAsset(session, file: file),
                       case .boolean(true) = outcome["placedAsset"] else { preconditionFailure("Expected an inserted asset.") }
             }
             if coordinated {
@@ -639,7 +612,7 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
 
         control(port, token, "app.open", {"path": placement})
         original = document()["layers"][0]
-        subprocess.run([runner, str(port), token_file, exchange, "--place-asset", sys.argv[1], exchange / asset],
+        subprocess.run([runner, str(port), token_file, exchange, "--place-asset", exchange / asset],
                        check=True, timeout=75)
         placed = document()
         layer_content = lambda layer: {key: value for key, value in layer.items() if key != "selected"}
@@ -657,7 +630,7 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
         print("Two 4097×4096 asset imports kept the original visible and produced separate embedded Smart Objects with Undo.")
         existing = undone["layers"][0]["id"]
         command("layer.select", {"layer": existing})
-        subprocess.run([runner, str(port), token_file, exchange, "--place-asset", sys.argv[1], exchange / asset, "--smart-selection"],
+        subprocess.run([runner, str(port), token_file, exchange, "--place-asset", exchange / asset, "--smart-selection"],
                        check=True, timeout=75)
         smart_source = document()
         assert len(smart_source["layers"]) == 4 and smart_source["layers"][2]["id"] == existing, smart_source
@@ -665,7 +638,7 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
 
         control(port, token, "app.open", {"path": selection_canvas})
         original_id = document()["activeLayer"]
-        with subprocess.Popen([runner, str(port), token_file, exchange, "--place-asset", sys.argv[1], exchange / asset, "--selection"],
+        with subprocess.Popen([runner, str(port), token_file, exchange, "--place-asset", exchange / asset, "--selection"],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
             def checkpoint(expected):
                 assert select.select([run.stdout], [], [], 45)[0], expected
@@ -772,8 +745,8 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
 
         command("layer.select", {"layer": group})
         before = document()
-        subprocess.run([runner, str(port), token_file, exchange, "--place-asset", sys.argv[1],
-                        exchange / asset, "--composite-selection"], check=True, timeout=75)
+        subprocess.run([runner, str(port), token_file, exchange, "--place-asset", exchange / asset, "--composite-selection"],
+                       check=True, timeout=75)
         placed = document()
         group_index = next(index for index, layer in enumerate(placed["layers"]) if layer["id"] == group)
         children = placed["layers"][group_index]["children"]
@@ -842,6 +815,33 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
             assert document() == before and tab_identities() == tabs, (mode, depth)
             command("file.close", {"save": "discard"})
         print("Visible composites of RGB16/32, Gray16, CMYK8/16 and Lab8/16 documents, full and reduced, kept the visible colours, skipped hidden layers and left the source unchanged.")
+
+        # The image is larger than the reduced panel preview, so a preview-based
+        # placement would shrink it. Center it at full size on the original canvas.
+        smaller_asset = exchange / "Wide Asset.png"
+        fixture(smaller_asset, pixels=((237, 147, 18, 255),) * 80, height=60)
+        for mode, depth in (("rgb", 8), ("rgb", 16), ("gray", 16), ("cmyk", 16), ("lab", 16)):
+            command("file.new", {"name": f"Reduced Place {mode} {depth}", "width": 96, "height": 80,
+                                 "mode": mode, "depth": depth, "background": "white"})
+            command("layer.new.layer", {"name": "Masked Paint"})
+            fill(blue, (8, 8, 48, 32))
+            command("layer.layerMask.revealAll")
+            before = document()
+            result = subprocess.run([runner, str(port), token_file, exchange, "--composite-session", sys.argv[1], "1920"],
+                                    input=f"digest\nplace {smaller_asset}\nquit\n", capture_output=True, text=True, timeout=90)
+            assert result.returncode == 0, (mode, depth, result.stderr)
+            _, label, digest_value, outcome = result.stdout.strip().splitlines()
+            assert label.startswith("Visible composite|") and digest_value.startswith("48x40:") and outcome == "ok", result.stdout
+            after = document()
+            assert (after["mode"], after["depth"]) == (before["mode"], before["depth"]), after
+            placed = after["layers"][0]
+            assert placed["bounds"] == [8, 10, 80, 60], placed
+            assert placed["smartSource"] == {"kind": "embedded", "fileName": smaller_asset.name}, placed
+            assert list(map(layer_content, after["layers"][1:])) == list(map(layer_content, before["layers"])), after
+            command("edit.undo")
+            assert list(map(layer_content, document()["layers"])) == list(map(layer_content, before["layers"]))
+            command("file.close", {"save": "discard"})
+        print("Reduced previews placed embedded assets at full size on the original RGB, Gray, CMYK and Lab canvases and undid each placement in one step.")
 
         def composite_label(timeout=60):
             with subprocess.Popen([runner, str(port), token_file, exchange, "--composite-session", sys.argv[1]],

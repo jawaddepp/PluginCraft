@@ -11,7 +11,7 @@ let configuration = WKWebViewConfiguration()
 configuration.websiteDataStore = .nonPersistent()
 let script = try String(contentsOfFile: "PanelRuntime/catalog-download.js", encoding: .utf8)
 configuration.userContentController.addUserScript(WKUserScript(
-    source: "window.pluginCraftConfig = {pluginID:'com.sesohq.everythingpack',pluginVersion:'1.1.1'};\n" + script,
+    source: "window.pluginCraftConfig = {pluginID:'com.sesohq.everythingpack',pluginVersion:'1.1.1',assetDownloadURL:'https://assets.example.invalid/download'};\n" + script,
     injectionTime: .atDocumentStart, forMainFrameOnly: true
 ))
 
@@ -40,6 +40,7 @@ let catalog = """
             <div class="item-row" id="pair"><div class="thumb-container"><span class="item-name-overlay">Layout B</span><button id="open" class="download-btn">Open</button></div></div>
         </div>
     </section>
+    <section class="group-container" data-group-name="Retry Pack"><header class="group-header">Retry Pack<button id="retry" class="download-pack-btn">Download</button></header></section>
 </main>
 <script>
     const template = document.getElementById('template');
@@ -66,6 +67,118 @@ let catalog = """
     ));
     const saved = id => document.dispatchEvent(new CustomEvent('plugincraft-asset-saved', {detail: {id, bytes: 100}}));
     const check = (condition, message) => { if (!condition) throw Error(message); };
+
+    const files = new Map([['Texture 1.png', new Uint8Array([1])], ['Texture 3.png', new Uint8Array()],
+        ['Existing notes.txt', new Uint8Array([7])]]);
+    globalThis.pluginCraftListedFileSize = entry => entry.size;
+    const attempts = new Map();
+    const savedFiles = [];
+    const packedAssets = Array.from({length: 4}, (_, index) => ({
+        name: `Texture ${index + 1}.png`,
+        url: `https://assets.example.invalid/packs/retry/${index + 1}.png`
+    }));
+    packedAssets[1].thumbnailUrl = previews + '02.jpg';
+    allImageGroups['Retry Pack'] = {images: packedAssets, thumbnail: 'https://assets.example.invalid/packs/retry/header.jpg'};
+    let writeFailure = true, activeFetches = 0, peakFetches = 0, renders = 0;
+    let finishCover;
+    const coverReady = new Promise(resolve => { finishCover = resolve; });
+    function mockFolder(entries) {
+        return {
+            isFolder: true,
+            async getEntries() {return [...entries].map(([name, value]) =>
+                ({name, isFile: value instanceof Uint8Array, isFolder: value instanceof Map, size: value.byteLength}));},
+            async getEntry(name) {
+                const entry = entries.get(name);
+                if (!(entry instanceof Map)) throw Error('Entry not found.');
+                return mockFolder(entry);
+            },
+            async createFolder(name) {
+                const children = new Map();
+                entries.set(name, children);
+                return mockFolder(children);
+            },
+            async createFile(name) {
+                return {async write(buffer) {
+                    if (name === 'Texture 4.png' && writeFailure) {
+                        writeFailure = false;
+                        throw Error('Disk write failed.');
+                    }
+                    const bytes = new Uint8Array(buffer);
+                    entries.set(name, bytes);
+                    savedFiles.push(name);
+                    return bytes.byteLength;
+                }};
+            }
+        };
+    }
+    async function getLocalPackFolder(name) { return name === 'Retry Pack' ? mockFolder(files) : null; }
+    async function getOrCreatePacksFolder() { return mockFolder(new Map([['Retry Pack', files]])); }
+    async function isPackDownloaded() { return true; }
+    async function ensureAuthContext() { return {authToken:'qa-token'}; }
+    async function downloadPack() { throw Error('The legacy downloader unexpectedly ran.'); }
+    async function loadLocalPackContent(name, group) {
+        check(name === 'Retry Pack' && group.dataset.groupName === name, 'Wrong pack rendered');
+        renders++;
+    }
+    const formatBinary = Symbol();
+    function require(name) {
+        check(name === 'uxp', 'Unexpected module');
+        return {storage:{formats:{binary:formatBinary}}};
+    }
+    window.fetch = async (url, options) => {
+        check(url.origin + url.pathname === pluginCraftConfig.assetDownloadURL, 'Download skipped the authorized endpoint');
+        check(options.headers.Authorization === 'Bearer qa-token', 'Missing test authorization');
+        const original = new URL(url.searchParams.get('url'));
+        const number = (attempts.get(original.href) ?? 0) + 1;
+        attempts.set(original.href, number);
+        peakFetches = Math.max(peakFetches, ++activeFetches);
+        try {
+            await settle();
+            if (original.href === packedAssets[2].url && number === 1) return new Response(null, {status:503});
+            if (original.href === allImageGroups['Retry Pack'].thumbnail) {
+                await coverReady;
+                return new Response(null, {status:404});
+            }
+            return new Response(new Uint8Array([11, 12, 13]));
+        } finally { activeFetches--; }
+    };
+    const retry = document.getElementById('retry');
+    let lastDownload, lastFailure;
+    retry.onclick = () => {
+        retry.disabled = true;
+        retry.textContent = 'Downloading…';
+        lastDownload = downloadPack('Retry Pack', packedAssets).catch(error => {
+            lastFailure = error.message;
+            retry.disabled = false;
+            retry.textContent = 'Download';
+        });
+    };
+
+    async function verifyPackDownloads() {
+        check(!(await isPackDownloaded('Retry Pack')), 'One preexisting file hid a partial pack');
+        check(await isPackDownloaded('Unlisted Pack'), 'Unlisted local pack did not use the authored check');
+        retry.click();
+        await lastDownload;
+        await settle();
+        check(lastFailure?.includes('2 of 4 files saved') && lastFailure?.includes('HTTP 503'), 'Partial failure lost the count or the cause');
+        check(!retry.disabled && retry.isConnected && renders === 0, 'Partial pack removed its retry button');
+        check(label(feedback()[0]).includes('2 of 4 files saved'), 'Partial progress disappeared');
+        check(!(await isPackDownloaded('Retry Pack')), 'Partial result was marked as complete');
+        check(attempts.size === 3 && peakFetches === 2, 'Originals were not downloaded two at a time');
+        check(!attempts.has(packedAssets[0].url), 'Preexisting file was redownloaded');
+        retry.click();
+        await lastDownload;
+        await settle();
+        check(await isPackDownloaded('Retry Pack'), 'Retry did not make the complete pack available');
+        check(attempts.get(packedAssets[1].url) === 1 && attempts.get(packedAssets[2].url) === 2 && attempts.get(packedAssets[3].url) === 2,
+            'Retry downloaded a verified file again or skipped a failed file');
+        check(files.get('Texture 1.png')[0] === 1 && files.get('Existing notes.txt')[0] === 7,
+            'Retry overwrote existing local files');
+        check(renders === 1 && !retry.isConnected && !feedback().length, 'Optional artwork delayed pack completion');
+        for (let tick = 0; tick < 20 && attempts.size < 5; tick++) await settle();
+        check(savedFiles.includes('2.jpg') && attempts.size === 5, 'Supplied previews were skipped or speculative URLs were fetched');
+        finishCover();
+    }
 
     async function startTemplate() {
         const before = template.closest('.item-row').getBoundingClientRect();
@@ -177,6 +290,7 @@ func run() async throws {
             try png.write(to: directory.appendingPathComponent("catalog-download-\(width).png"))
         }
         try await evaluate("await finishChecks()", in: webView)
+        try await evaluate("await verifyPackDownloads()", in: webView)
         print("Passed WebKit download feedback checks at \(width)px.")
     }
 }

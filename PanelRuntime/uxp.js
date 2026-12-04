@@ -16,8 +16,8 @@
     const binaryFileLimit = 64 * 1024 * 1024;
     const arrayBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
 
-    function registerEntry(entry, fileReference) {
-        entryRecords.set(entry, { fileReference });
+    function registerEntry(entry, fileReference, listedSize) {
+        entryRecords.set(entry, { fileReference, listedSize });
         return Object.freeze(entry);
     }
 
@@ -91,7 +91,7 @@
         }
     };
 
-    function fileInScope(path, scope) {
+    function fileInScope(path, scope, listedSize) {
         const params = Object.freeze({ path, ...scope.access });
         return registerEntry({
             ...scope.locate(path), isEntry: true, isFile: true, isFolder: false,
@@ -122,7 +122,25 @@
             async delete() {
                 await request('storageRemove', params);
             }
-        }, scope.access ? params : undefined);
+        }, scope.access ? params : undefined, listedSize);
+    }
+
+    if (job.pluginID === 'com.sesohq.everythingpack' && job.pluginVersion === '1.1.1') {
+        Object.defineProperty(globalThis, 'pluginCraftListedFileSize', {
+            value: entry => entryRecords.get(entry)?.listedSize
+        });
+        Object.defineProperty(globalThis, 'pluginCraftReadLocalPreview', {
+            async value(entry) {
+                const params = entryRecords.get(entry)?.fileReference;
+                if (typeof params?.grant !== 'string') throw new Error('A preview requires a granted file entry.');
+                const {base64} = await request('storagePreview', params);
+                if (typeof base64 !== 'string' || !base64 || base64.length > 4 * Math.ceil(1_048_576 / 3)) {
+                    throw new Error('Invalid local preview data.');
+                }
+                const bytes = Uint8Array.from(atob(base64), character => character.charCodeAt(0));
+                return new Blob([bytes], {type: 'image/png'});
+            }
+        });
     }
 
     function folderInScope(path, scope) {
@@ -131,9 +149,10 @@
             ...scope.locate(path), isEntry: true, isFolder: true, isFile: false,
             async getEntries() {
                 const entries = await requestChild('storageList', path);
-                return entries.map(({ name, kind }) => {
+                return entries.map(({ name, kind, size }) => {
                     const child = pathFor(path, name);
-                    return kind === 'folder' ? folderInScope(child, scope) : fileInScope(child, scope);
+                    const bytes = typeof size === 'string' && /^\d+$/.test(size) ? Number(size) : undefined;
+                    return kind === 'folder' ? folderInScope(child, scope) : fileInScope(child, scope, bytes);
                 });
             },
             async getEntry(name) {

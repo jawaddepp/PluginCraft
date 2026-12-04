@@ -190,14 +190,57 @@ struct PhotoCraftBridge {
             applyLock.withLock { nativeSource ?? NativeActionWorkspace.Source(file: input) }
         }
 
-        func applyNative(_ answer: NativeActionWorkspace.Answer, placingAsset: Bool = false) throws -> JSONValue {
-            if placingAsset {
-                guard supportsEditable, let editable = answer.editableResult, let index = editable.source.layerIndex else {
-                    throw BridgeFailure("The asset could not be delivered as a Smart Object.")
-                }
-                try applyLayered(file: editable.source.file, indices: [index], editable: editable.layer, preservingSource: true)
-                return .object(["placedAsset": .boolean(true)])
+        func placeAsset(_ asset: NativeActionWorkspace.Asset) throws -> JSONValue {
+            guard applyLock.try() else { throw BridgeFailure("An Apply operation is already in progress.") }
+            defer { applyLock.unlock() }
+            let name = (asset.path as NSString).lastPathComponent
+            let extensionName = (name as NSString).pathExtension.lowercased()
+            guard !asset.immutable, name.utf8.count <= 255, !name.contains("\\"),
+                  name.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
+                  ["psd", "png", "jpg", "jpeg"].contains(extensionName),
+                  (1...64 * 1_024 * 1_024).contains(asset.data.count) else {
+                throw BridgeFailure("Place a PSD, PNG, or JPEG image of up to 64 MiB from the panel's download folder.")
             }
+
+            let stage = folder.appendingPathComponent("place-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            defer { try? FileManager.default.removeItem(at: stage) }
+            let file = stage.appendingPathComponent(name)
+            try asset.data.write(to: file, options: .withoutOverwriting)
+
+            let control = try PhotoCraftControl(port: bridge.port, tokenFile: bridge.tokenFile, allowsLegacyControl: false)
+            try control.requireIdleActions()
+            let active = try control.snapshot()
+            guard active.supportsGuards else { throw BridgeFailure("Placing a plug-in asset needs the matching PhotoCraft patch.") }
+            let shown = try active.requireActive()
+            let current: PhotoCraftSnapshot
+            if shown.identifiesSameDocument(as: baseline) {
+                current = active
+            } else if let compositeResult, shown.identifiesSameDocument(as: compositeResult) {
+                current = try control.activateOriginal(baseline, layerID: nil, lastResult: nil, requiresFilterSource: false)
+            } else {
+                throw BridgeFailure("Return to the document where you opened the panel before placing an asset.")
+            }
+            let target = try current.requireActive()
+            guard try current.filterFormat().supportsLayers else {
+                throw BridgeFailure("Place an asset in an RGB, Grayscale, CMYK, or Lab document.")
+            }
+            let reply = try control.guardedCommand("file.placeEmbedded", ["path": file.path, "pluginCraftPlaceAsset": true],
+                                                   active: target, layer: current.activeLayer, requireLayerMatch: true, commitID: UUID())
+            let after = try control.state(after: reply)
+            guard let edited = after.active, edited.identifiesSameDocument(as: target), edited.revision > target.revision,
+                  let placed = reply["layer"] as? UInt64, placed == after.activeLayer,
+                  let layer = after.layer(placed, includingGroups: true), layer["kind"] as? String == "Smart Object",
+                  (layer["smartSource"] as? [String: Any])?["kind"] as? String == "embedded" else {
+                throw BridgeFailure("PhotoCraft could not confirm placement of the embedded asset.")
+            }
+            // The original capture stays stale if an edit preceded placement. A composite capture
+            // also becomes stale when its visible layers change.
+            if !usesComposite, target.identifiesOriginalVersion(as: baseline) { baseline = edited }
+            return .object(["placedAsset": .boolean(true)])
+        }
+
+        func applyNative(_ answer: NativeActionWorkspace.Answer) throws -> JSONValue {
             if !usesComposite, let editable = answer.editableResult, let index = editable.source.layerIndex, supportsEditable {
                 try applyLayered(file: editable.source.file, indices: [index], editable: editable.layer)
                 let settings = editable.layer.generatorSettings
@@ -216,29 +259,17 @@ struct PhotoCraftBridge {
             return .boolean(true)
         }
 
-        private func applyLayered(file: URL, indices: [Int], editable: NativeActionWorkspace.EditableLayer?,
-                                  preservingSource: Bool = false) throws {
+        private func applyLayered(file: URL, indices: [Int], editable: NativeActionWorkspace.EditableLayer?) throws {
             guard applyLock.try() else { throw BridgeFailure("An Apply operation is already in progress.") }
             defer { applyLock.unlock() }
-            let existingEffect = preservingSource ? nil : editableLayerID
+            let existingEffect = editableLayerID
             guard editable != nil || existingEffect != nil else {
                 throw BridgeFailure("Only a captured Smart Object can be released into layers.")
             }
             let control = try PhotoCraftControl(port: bridge.port, tokenFile: bridge.tokenFile, allowsLegacyControl: false)
             try control.requireIdleActions()
             let current: PhotoCraftSnapshot
-            if preservingSource {
-                let active = try control.snapshot()
-                let shown = try active.requireActive()
-                if shown.identifiesSameDocument(as: baseline) {
-                    current = active
-                } else if let compositeResult, shown.identifiesSameDocument(as: compositeResult) {
-                    // Apply showed PluginCraft's own separate result. Assets belong in the original.
-                    current = try control.activateOriginal(baseline, layerID: nil, lastResult: nil, requiresFilterSource: false)
-                } else {
-                    throw BridgeFailure("Return to the document where you opened the panel before placing an asset.")
-                }
-            } else if let existingEffect {
+            if let existingEffect {
                 current = try control.activateOriginal(baseline, layerID: existingEffect, lastResult: nil, allowsEditable: true,
                                                        requiresOriginalVersion: true)
                 guard try current.requireActive().identifiesOriginalVersion(as: baseline) else {
@@ -275,24 +306,17 @@ struct PhotoCraftBridge {
                       (layers[lastIndex]["smartSource"] as? [String: Any])?["kind"] as? String == "embedded") else {
                 throw BridgeFailure("PhotoCraft could not verify the layered filter result.")
             }
-            let hidden = existingEffect == nil && !preservingSource ? [layerID, lastResult].compactMap { $0 } : []
+            let hidden = existingEffect == nil ? [layerID, lastResult].compactMap { $0 } : []
             let (copied, after) = try control.copyLayers(outputs, from: opened, to: target, name: editable?.name,
                                                          offset: region?.offset, hiding: hidden,
                                                          replacing: editable != nil ? existingEffect : nil,
                                                          releasing: editable == nil ? existingEffect : nil,
-                                                         inserting: preservingSource,
                                                          sourceSelection: imported.activeLayer, commitID: UUID())
             guard let edited = after.active, edited.identifiesSameDocument(as: target), edited.revision > target.revision,
                   let active = copied.last, after.activeLayer == active, (existingEffect ?? active) == active,
-                  copied.allSatisfy({ after.layer($0, includingGroups: preservingSource) != nil }),
-                  editable == nil || after.layer(active, includingGroups: preservingSource)?["kind"] as? String == "Smart Object" else {
+                  copied.allSatisfy({ after.layer($0) != nil }),
+                  editable == nil || after.layer(active)?["kind"] as? String == "Smart Object" else {
                 throw BridgeFailure("PhotoCraft could not confirm the layered filter result.")
-            }
-            if preservingSource {
-                // Keep an earlier filter snapshot stale if the document was already
-                // changed before this independent insertion.
-                if !usesComposite, target.identifiesOriginalVersion(as: baseline) { baseline = edited }
-                return
             }
             if let nativeSource { try? FileManager.default.removeItem(at: nativeSource.file) }
             nativeSource = editable.map { _ in NativeActionWorkspace.Source(file: staged, layerIndex: lastIndex) }
@@ -1032,13 +1056,15 @@ private final class PhotoCraftControl {
 
     func guardedCommand(_ name: String, _ params: [String: Any], documents: [PhotoCraftTab] = [],
                         active: PhotoCraftTab? = nil, layer: UInt64? = nil,
+                        requireLayerMatch: Bool = false,
                         commitID: UUID? = nil) throws -> [String: Any] {
         try guardedCall("engine.execute", ["command": name, "params": params],
-                        documents: documents, active: active, layer: layer, commitID: commitID)
+                        documents: documents, active: active, layer: layer, requireLayerMatch: requireLayerMatch, commitID: commitID)
     }
 
     func guardedCall(_ name: String, _ params: [String: Any], documents: [PhotoCraftTab] = [],
                      active: PhotoCraftTab? = nil, layer: UInt64? = nil,
+                     requireLayerMatch: Bool = false,
                      commitID: UUID? = nil) throws -> [String: Any] {
         var expected = documents
         if let active, !expected.contains(active) { expected.append(active) }
@@ -1049,7 +1075,7 @@ private final class PhotoCraftControl {
             let current = try snapshot()
             guard !current.hasDialog, expected.allSatisfy(current.tabs.contains),
                   active == nil || active == current.active,
-                  layer == nil || layer == current.activeLayer else { throw failure }
+                  (layer == nil && !requireLayerMatch) || layer == current.activeLayer else { throw failure }
             return try call(name, params)
         }
         let stamps: [[String: Any]] = try expected.map { tab in
@@ -1058,7 +1084,7 @@ private final class PhotoCraftControl {
         }
         var guardParams: [String: Any] = ["documents": stamps]
         guardParams["active"] = active?.index
-        guardParams["activeLayer"] = layer
+        guardParams["activeLayer"] = layer.map { $0 as Any } ?? (requireLayerMatch ? NSNull() : nil)
         var guarded = params
         guarded["pluginCraftGuard"] = guardParams
         guarded["pluginCraftCommitID"] = commitID?.uuidString
@@ -1201,7 +1227,6 @@ private final class PhotoCraftControl {
 
     func copyLayers(_ ids: [UInt64], from source: PhotoCraftTab, to destination: PhotoCraftTab, name: String? = nil,
                     offset: [Int]? = nil, hiding: [UInt64] = [], replacing: UInt64? = nil, releasing: UInt64? = nil,
-                    inserting: Bool = false,
                     sourceSelection: UInt64? = nil, commitID: UUID? = nil) throws -> ([UInt64], PhotoCraftSnapshot) {
         var params: [String: Any] = [
             "source": source.index, "document": destination.index, "layers": ids,
@@ -1209,7 +1234,7 @@ private final class PhotoCraftControl {
         params["name"] = name
         params["offset"] = offset
         if supportsGuards == nil { _ = try snapshot() }
-        if supportsGuards == true && (inserting || !hiding.isEmpty) { params["pluginCraftHideLayers"] = hiding }
+        if supportsGuards == true && !hiding.isEmpty { params["pluginCraftHideLayers"] = hiding }
         if let replacing {
             guard supportsGuards == true else { throw BridgeFailure("Editing a Smart Object requires the matching PhotoCraft patch.") }
             params["pluginCraftReplaceLayer"] = replacing
