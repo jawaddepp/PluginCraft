@@ -139,14 +139,12 @@ const childState = (tag, state, layer) => ({ ...state, documentId: tag + 55, nam
     activeLayer: tag + 81, selectedLayers: [tag + 81],
     layers: [{ ...layer, id: tag + 81, name: 'Layer ' + tag, actionProperties: { generatorSettings: { s: 0 } } }] });
 
-async function checkOwnedControlOrigins() {
-    const host = makeHost({ stateAfterStep: (p, state, layer) => p.descriptor.tag === 100 ? childState(100, state, layer) : state });
-    const { context, ps } = host;
+function installOwnedControls(context) {
     // This is an event-policy unit fixture using our actual widget constructors, not a claim
     // that these model events are physical browser input. The offscreen probe checks WebKit.
     class TestEvent {
         constructor(type, options = {}) { Object.assign(this, {type, isTrusted: false, eventPhase: 0, currentTarget: null}, options); }
-        stopPropagation() {}
+        stopPropagation() { this.stopped = true; }
     }
     class Element {
         listeners = new Map();
@@ -156,14 +154,20 @@ async function checkOwnedControlOrigins() {
             event.currentTarget = this; event.eventPhase = 2;
             const previous = context.window.event;
             context.window.event = event;
-            try { this.listeners.get(event.type)?.(event); }
-            finally { context.window.event = previous; event.currentTarget = null; event.eventPhase = 0; }
+            try {
+                this.listeners.get(event.type)?.(event);
+                const host = this.getRootNode?.().host;
+                if (host && event.composed && event.bubbles && !event.stopped) host.dispatchEvent(event);
+            } finally { context.window.event = previous; event.currentTarget = null; event.eventPhase = 0; }
         }
         attachShadow() {
             const children = new Map();
-            this.shadowRoot = {append(...elements) { for (const element of elements) { children.set(element.localName, element); element.getRootNode = () => this; } },
+            this.shadowRoot = {host: this, append(...elements) { for (const element of elements) { children.set(element.localName, element); element.getRootNode = () => this; } },
                 querySelector(type) { if (!children.has(type)) { const element = new Element(); element.localName = type; this.append(element); } return children.get(type); }};
             return this.shadowRoot;
+        }
+        click() {
+            for (const type of ['input', 'change']) this.dispatchEvent(new TestEvent(type, {isTrusted: true, bubbles: true, composed: type === 'input'}));
         }
         toggleAttribute(key, value) { if (value) this.attrs.set(key, ''); else this.attrs.delete(key); }
         setAttribute(key, value) { this.attrs.set(key, value); }
@@ -177,13 +181,20 @@ async function checkOwnedControlOrigins() {
         const path = require.resolve('../PanelRuntime/' + name + '.js');
         vm.runInContext(fs.readFileSync(path, 'utf8'), context, {filename: path});
     }
+    return { TestEvent, create(name) { const widget = new (classes.get(name))(); widget.localName = name; return widget; } };
+}
+
+async function checkOwnedControlOrigins() {
+    const host = makeHost({ stateAfterStep: (p, state, layer) => p.descriptor.tag === 100 ? childState(100, state, layer) : state });
+    const { context, ps } = host;
+    const { TestEvent, create } = installOwnedControls(context);
     let entered, release;
     const ready = new Promise(resolve => { entered = resolve; });
     const held = new Promise(resolve => { release = resolve; });
     const running = ps.core.executeAsModal(async () => { await ps.action.batchPlay([op('set', 100)]); entered(); await held; });
     await ready;
     for (const name of ['sp-checkbox', 'sp-textfield']) {
-        const widget = new (classes.get(name))(); widget.localName = name;
+        const widget = create(name);
         const input = widget.shadowRoot.querySelector('input');
         const observed = [];
         let forwarded;
@@ -197,9 +208,101 @@ async function checkOwnedControlOrigins() {
     release(); await running;
 }
 
+async function checkProgrammaticControlActivation() {
+    // Own control constructors model both browser paths: a composed native input and a
+    // non-composed change forwarded by our widget. The real offscreen WebKit probe checks
+    // that input.click() produces these events; this fixture checks their modal ownership.
+    for (const kind of ['input', 'change']) for (const beganFromInput of [false, true]) {
+        const host = makeHost({stateAfterStep: (p, state, layer) => p.descriptor.tag === 100 ? childState(100, state, layer) : state});
+        const {TestEvent, create} = installOwnedControls(host.context);
+        const checkbox = create('sp-checkbox');
+        let nested, called = false;
+        checkbox.addEventListener(kind, () => {
+            called = true;
+            assert.equal(host.ps.app.activeDocument.name, 'Temporary 100', 'a programmatic activation reads its caller’s working state');
+            nested = host.ps.core.executeAsModal(() => host.ps.action.batchPlay([op('set', 101)]));
+        });
+        if (beganFromInput) host.setInputEvent(new TestEvent('click', {isTrusted: true}));
+        const running = host.ps.core.executeAsModal(async () => {
+            await host.ps.action.batchPlay([op('set', 100)]);
+            checkbox.click();
+            assert.equal(called, true);
+            await nested;
+        });
+        host.setInputEvent(null);
+        let timeout;
+        try {
+            await Promise.race([running, new Promise((_, reject) => {
+                timeout = setTimeout(() => reject(new Error('Programmatic checkbox activation must not wait behind its own modal operation.')), 1000);
+            })]);
+        } finally { clearTimeout(timeout); }
+        assert.equal(host.commits, 1, 'awaited input/change handlers remain in their caller’s workspace');
+        assert.deepEqual(steps(host), ['1:100', '1:101']);
+        assert.equal(host.ps.core.isModal, false);
+        assert.equal(host.context.pluginCraftJob.controlActivationOrigin(), null);
+    }
+
+    // A programmatic activation inside a genuinely new input inherits that input, including
+    // reentrant activation of another control. It still queues independently of the older A.
+    {
+        const host = makeHost({stateAfterStep: (p, state, layer) => p.descriptor.tag === 100 ? childState(100, state, layer) : state});
+        const {TestEvent, create} = installOwnedControls(host.context);
+        const first = create('sp-checkbox'), second = create('sp-checkbox');
+        let entered, release, next;
+        const ready = new Promise(resolve => { entered = resolve; });
+        const held = new Promise(resolve => { release = resolve; });
+        const running = host.ps.core.executeAsModal(async () => {
+            await host.ps.action.batchPlay([op('set', 100)]); entered(); await held;
+        });
+        await ready;
+        first.addEventListener('input', () => second.click());
+        second.addEventListener('change', () => {
+            assert.equal(host.ps.app.activeDocument.name, 'Doc', 'the distinct input reads committed state through nested control activations');
+            next = host.ps.core.executeAsModal(() => host.ps.action.batchPlay([op('set', 1)]));
+        });
+        host.setInputEvent(new TestEvent('click', {isTrusted: true}));
+        first.click();
+        host.setInputEvent(null);
+        assert.ok(next);
+        assert.equal(host.context.pluginCraftJob.controlActivationOrigin(), null);
+        release(); await Promise.all([running, next]);
+        assert.equal(host.commits, 2);
+        assert.deepEqual(steps(host), ['1:100', '2:1']);
+    }
+
+    // Exceptions restore both a nested activation scope and an outer scope whose authoritative
+    // origin is null. A standalone widget without the bootstrap helper retains native click().
+    {
+        const host = makeHost();
+        const {TestEvent, create} = installOwnedControls(host.context);
+        const first = create('sp-checkbox'), throwing = create('sp-checkbox');
+        const job = host.context.pluginCraftJob;
+        throwing.addEventListener('input', () => { throw new Error('Own control handler failure'); });
+        first.addEventListener('input', () => {
+            assert.throws(() => throwing.click(), /Own control handler failure/);
+            assert.equal(job.controlActivationOrigin().event, null, 'nested failure restores the original null input context');
+            throw new Error('Own outer handler failure');
+        });
+        assert.throws(() => first.click(), /Own outer handler failure/);
+        assert.equal(job.controlActivationOrigin(), null);
+        const next = create('sp-checkbox'), current = new TestEvent('click', {isTrusted: true});
+        next.addEventListener('change', () => { assert.equal(job.controlActivationOrigin().event, current); });
+        host.setInputEvent(current); next.click(); host.setInputEvent(null);
+        assert.equal(job.controlActivationOrigin(), null, 'a later activation does not inherit a failed scope');
+        const legacyContext = vm.createContext({window: {}});
+        const {create: createLegacy} = installOwnedControls(legacyContext);
+        const legacy = createLegacy('sp-checkbox'), events = [];
+        legacy.addEventListener('input', () => events.push('input'));
+        legacy.addEventListener('change', () => events.push('change'));
+        legacy.click();
+        assert.deepEqual(events, ['input', 'change']);
+    }
+}
+
 async function main() {
     const refuse = d => d._obj === 'transform' ? REFUSED : null;
     await checkOwnedControlOrigins();
+    await checkProgrammaticControlActivation();
 
     // The public modal state remains true through awaits and nested scopes, and clears after
     // either success or failure, so a UI can defer another change until its Apply has ended.

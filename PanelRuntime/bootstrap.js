@@ -176,7 +176,22 @@
     }
     const finishStorageWrites = installLocalStorage(webStorage);
     const controlInputOrigins = new WeakMap();
+    const controlActivationOrigins = [];
     const ownedControlNames = new Set(['sp-checkbox', 'sp-slider', 'sp-textfield']);
+    function controlInputOrigin(event) {
+        const entry = controlInputOrigins.get(event);
+        return entry && entry.original.currentTarget === entry.input && entry.original.eventPhase !== 0 ? entry.original : null;
+    }
+    function withProgrammaticControlActivation(callback) {
+        // A native input's programmatic click can emit trusted input/change events. They belong
+        // to the caller of our control, including when that caller has no input event at all.
+        // This scope is synchronous; it neither creates nor retains async ownership.
+        const dispatched = window.event;
+        const origin = controlActivationOrigins.at(-1) ?? Object.freeze({event: controlInputOrigin(dispatched) ?? dispatched ?? null});
+        controlActivationOrigins.push(origin);
+        try { return callback(); }
+        finally { controlActivationOrigins.pop(); }
+    }
     function forwardControlEvent(host, original) {
         const forwarded = new Event(original.type, {bubbles: true, composed: true});
         const input = host.shadowRoot?.querySelector('input');
@@ -192,10 +207,9 @@
         baseURL: location.origin === 'null' ? `${location.protocol}//${location.host}/` : `${location.origin}/`,
         request,
         forwardControlEvent,
-        controlInputOrigin(event) {
-            const entry = controlInputOrigins.get(event);
-            return entry && entry.original.currentTarget === entry.input && entry.original.eventPhase !== 0 ? entry.original : null;
-        },
+        controlInputOrigin,
+        withProgrammaticControlActivation,
+        controlActivationOrigin: () => controlActivationOrigins.at(-1) ?? null,
         pixels: () => readChunks('pixels', {}),
         subjectMask: () => readChunks('subjectMask', {}),
         asset: path => readChunks('assetRead', { path }),

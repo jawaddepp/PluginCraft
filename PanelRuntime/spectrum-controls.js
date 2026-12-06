@@ -89,7 +89,12 @@
             }
         }
 
-        click() { this.input.click(); }
+        click() {
+            if (globalThis.pluginCraftJob?.withProgrammaticControlActivation) {
+                return globalThis.pluginCraftJob.withProgrammaticControlActivation(() => this.input.click());
+            }
+            return this.input.click();
+        }
 
         reflectInput() {
             this.toggleAttribute('checked', this.checked);

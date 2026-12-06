@@ -978,8 +978,9 @@
         // DOM's legacy Window.event is current only during dispatch, and not inside shadow-tree
         // listeners. It supplies positive evidence for a new input, never general async context.
         // https://dom.spec.whatwg.org/#interface-window-extensions
+        const activation = job.controlActivationOrigin?.();
         const dispatched = globalThis.window?.event;
-        const event = job.controlInputOrigin?.(dispatched) ?? dispatched;
+        const event = activation ? activation.event : job.controlInputOrigin?.(dispatched) ?? dispatched;
         return event?.isTrusted === true && modalInputTypes.has(event.type) ? event : null;
     }
 
