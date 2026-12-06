@@ -456,6 +456,11 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
            if not key.startswith(("PLUGINCRAFT_HOST_", "PHOTOCRAFT_CONTROL_TOKEN"))}
     env.update(PHOTOCRAFT_CONFIG_DIR=str(root / "Settings"),
                PLUGINCRAFT_HOST_COMMAND_FILE=str(exchange / "command"))
+    # This isolated bridge fixture must not depend on an asynchronous update-service prompt.
+    # Seed its own preferences before launch, so no startup check can race an Apply.
+    settings = root / "Settings"
+    settings.mkdir()
+    (settings / "preferences.json").write_text(json.dumps({"general": {"automaticallyCheckUpdates": False}}))
     log_path = root / "editor.log"
     with log_path.open("w") as log:
         editor = subprocess.Popen([
@@ -479,6 +484,8 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
 
         def document():
             return control(port, token, "ui.inspect")["document"]
+
+        assert command("prefs.get", {"path": "general.automaticallyCheckUpdates"}) is False
 
         for name, change in cases.items():
             control(port, token, "app.open", {"path": name})
@@ -570,6 +577,18 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
             finally:
                 proxy.shutdown()
                 thread.join()
+            final_state = control(port, token, "ui.inspect")
+            assert len(proxy.commits) == 3, {
+                "returncode": run.returncode,
+                "stderr": error,
+                "commitCount": len(proxy.commits),
+                "commits": [{"commitID": params.get("pluginCraftCommitID"), "reply": reply}
+                            for params, reply in proxy.commits],
+                "firstDocument": first,
+                "changedDocument": changed,
+                "finalDocument": final_state.get("document"),
+                "dialogs": final_state.get("dialogs"),
+            }
             first_commit, replay, second_commit = proxy.commits
             assert first_commit[0] == replay[0] and first_commit[1]["result"] == replay[1]["result"], proxy.commits
             assert second_commit[0]["pluginCraftCommitID"] != first_commit[0]["pluginCraftCommitID"]
