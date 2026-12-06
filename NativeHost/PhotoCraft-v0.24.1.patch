@@ -1,10 +1,10 @@
 diff --git a/apps/photocraft/Cargo.toml b/apps/photocraft/Cargo.toml
-index bef42fe..d14a69f 100644
+index bef42fe..b49337a 100644
 --- a/apps/photocraft/Cargo.toml
 +++ b/apps/photocraft/Cargo.toml
 @@ -13,0 +14,2 @@ heif = ["photocraft-codecs/heif"]
-+# Enables the PluginCraft entry in the native macOS Filter menu.
-+plugincraft = []
++# Enables PluginCraft's native menu entry and its social/web export interface.
++plugincraft = ["photocraft-ui-egui/plugincraft"]
 diff --git a/apps/photocraft/src/actionjson.rs b/apps/photocraft/src/actionjson.rs
 new file mode 100644
 index 0000000..1ff3d4b
@@ -2866,11 +2866,209 @@ index baf7973..ab689ea 100644
 +    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--plugincraft-workspace")) {
 +        std::process::exit(actionjson::serve());
 +    }
+diff --git a/apps/photocraft/src/services.rs b/apps/photocraft/src/services.rs
+index 70cb79c..3dbc52b 100644
+--- a/apps/photocraft/src/services.rs
++++ b/apps/photocraft/src/services.rs
+@@ -536,0 +537 @@ pub fn automation(workspace: Option<photocraft_automation::AuthorizedWorkspace>)
++    let write_root = workspace.as_ref().and_then(photocraft_automation::AuthorizedWorkspace::write_folder);
+@@ -546,0 +548,3 @@ pub fn automation(workspace: Option<photocraft_automation::AuthorizedWorkspace>)
++    let write_new = workspace.clone().map(|workspace| {
++        Box::new(move |path: &str, bytes: &[u8]| workspace.write_new(path, bytes).map_err(|error| error.to_string())) as photocraft_ui_egui::AutomationWriteFn
++    });
+@@ -569 +573 @@ pub fn automation(workspace: Option<photocraft_automation::AuthorizedWorkspace>)
+-    photocraft_ui_egui::AutomationServices { read, write, open_pcraft, locate, save, command, authorize }
++    photocraft_ui_egui::AutomationServices { read, write, write_new, write_root, open_pcraft, locate, save, command, authorize }
+@@ -618,0 +623,2 @@ pub fn native(
++        automation_write_new: automation.write_new,
++        automation_write_root: automation.write_root,
+diff --git a/crates/automation/src/headless.rs b/crates/automation/src/headless.rs
+index a2a435d..9477064 100644
+--- a/crates/automation/src/headless.rs
++++ b/crates/automation/src/headless.rs
+@@ -204 +204 @@ impl Headless {
+-        let (mut o, save_path) = match &self.filesystem {
++        let (mut o, save_path, source_path) = match &self.filesystem {
+@@ -206 +206 @@ impl Headless {
+-            Filesystem::TrustedLocal => (files::open_with_options(path, opts)?, Some(requested.to_string())),
++            Filesystem::TrustedLocal => (files::open_with_options(path, opts)?, Some(requested.to_string()), Some(requested.to_string())),
+@@ -210 +210,2 @@ impl Headless {
+-                (files::open_bytes_with_options(name, &bytes, opts)?, save_path)
++                let source = workspace.location(requested).map(|location| location.to_string_lossy().into_owned());
++                (files::open_bytes_with_options(name, &bytes, opts)?, save_path, source)
+@@ -224,0 +226 @@ impl Headless {
++            st.source_path = source_path;
+@@ -614,0 +617,3 @@ impl Headless {
++            if id == "file.export.social" {
++                return self.export_social(&params).map(Admitted::Done);
++            }
+@@ -642,0 +648,32 @@ impl Headless {
++    /// Export a snapshot through the same encoder as the native panel, using only the
++    /// granted write capability. Nested engine actions retain the ambient-path refusal.
++    fn export_social(&mut self, params: &Value) -> Result<Value, AutomationError> {
++        self.sync_jobs();
++        photocraft_engine::social_export::settings_from_params(params)?;
++        let path = params.get("path").and_then(Value::as_str);
++        if path.is_some() && !matches!(&self.filesystem, Filesystem::Workspace(_)) {
++            return Err(AutomationError::BadRequest("automation filesystem access is not granted: write authority is absent".into()));
++        }
++        let source_base = match &self.filesystem {
++            Filesystem::Workspace(workspace) => workspace.write_folder(),
++            _ => None,
++        };
++        let encoded = photocraft_engine::social_export::encode_for_session_with_base(&self.session, params, source_base.as_deref())?;
++        let mut report = encoded.report();
++        if let Some(path) = path {
++            let Filesystem::Workspace(workspace) = &self.filesystem else {
++                return Err(AutomationError::BadRequest("automation filesystem access is not granted: write authority is absent".into()));
++            };
++            let source_base = source_base.as_deref().ok_or_else(|| AutomationError::BadRequest("automation write authority is absent".into()))?;
++            let target = source_base.join(path);
++            photocraft_engine::social_export::validate_destination_in(&self.session, &target.to_string_lossy(), &encoded, source_base)?;
++            if params.get("overwrite").and_then(Value::as_bool).unwrap_or(false) {
++                workspace.write(path, &encoded.bytes)?;
++            } else {
++                workspace.write_new(path, &encoded.bytes)?;
++            }
++            report["path"] = json!(path);
++        }
++        Ok(report)
++    }
++
+diff --git a/crates/automation/src/rpc/tests.rs b/crates/automation/src/rpc/tests.rs
+index a61d684..31aa8e0 100644
+--- a/crates/automation/src/rpc/tests.rs
++++ b/crates/automation/src/rpc/tests.rs
+@@ -6,0 +7,80 @@ fn session() -> Mutex<Headless> {
++#[test]
++fn social_export_scopes_writes_preserves_open_sources_and_does_not_edit_the_document() {
++    struct Scratch(std::path::PathBuf);
++    impl Drop for Scratch {
++        fn drop(&mut self) {
++            let _ = std::fs::remove_dir_all(&self.0);
++        }
++    }
++    let mut nonce = [0; 16];
++    getrandom::fill(&mut nonce).unwrap();
++    let base = Scratch(std::env::temp_dir().join(format!("pc-social-export-{:032x}", u128::from_ne_bytes(nonce))));
++    let inside = base.0.join("workspace");
++    std::fs::create_dir_all(&inside).unwrap();
++    let mut h = Headless::with_workspace(crate::AuthorizedWorkspace::new(Some(&inside), Some(&inside)).unwrap());
++    assert!(h.handle("engine.execute", json!({"command":"file.export.socialPresets"})).is_ok());
++    h.handle("doc.new", json!({"width":16,"height":12,"background":"white"})).unwrap();
++    let before = h.handle("doc.inspect", json!({})).unwrap();
++    let request = |path: Value, overwrite| json!({"command":"file.export.social","params":{"path":path,"overwrite":overwrite,"settings":{"format":"png","mode":"lossless"}}});
++    let output = h.handle("engine.execute", request(json!("export.png"), false)).unwrap();
++    let bytes = std::fs::read(inside.join("export.png")).unwrap();
++    assert_eq!(output["bytes"].as_u64(), Some(bytes.len() as u64));
++    assert_eq!(photocraft_codecs::decode(&bytes).unwrap().dimensions(), (16, 12));
++    assert_eq!(h.handle("doc.inspect", json!({})).unwrap(), before);
++    assert!(h.handle("engine.execute", request(json!("export.png"), false)).is_err());
++    assert_eq!(std::fs::read(inside.join("export.png")).unwrap(), bytes);
++    let outside = base.0.join("outside.png");
++    assert!(h.handle("engine.execute", request(json!(outside), true)).is_err());
++    assert!(!outside.exists());
++    h.handle("doc.open", json!({"path":"export.png"})).unwrap();
++    let opened = h.handle("doc.inspect", json!({})).unwrap();
++    assert!(h.handle("engine.execute", request(json!("export.png"), true)).is_err());
++    assert_eq!(std::fs::read(inside.join("export.png")).unwrap(), bytes);
++    assert_eq!(h.handle("doc.inspect", json!({})).unwrap(), opened);
++    // Release directory handles before the scratch directory on Windows.
++    drop(h);
++}
++
++#[test]
++fn social_export_protects_sources_in_overlapping_roots_without_granting_save_authority() {
++    struct Scratch(std::path::PathBuf);
++    impl Drop for Scratch {
++        fn drop(&mut self) {
++            let _ = std::fs::remove_dir_all(&self.0);
++        }
++    }
++    let mut nonce = [0; 16];
++    getrandom::fill(&mut nonce).unwrap();
++    let base = Scratch(std::env::temp_dir().join(format!("pc-social-overlap-{:032x}", u128::from_ne_bytes(nonce))));
++    let read = base.0.join("images");
++    std::fs::create_dir_all(&read).unwrap();
++    let source = read.join("source.png");
++    let mut maker = Headless::trusted_local();
++    maker.handle("doc.new", json!({"width":8,"height":6,"background":"white"})).unwrap();
++    maker.handle("doc.save", json!({"path":source})).unwrap();
++    drop(maker);
++    let original = std::fs::read(&source).unwrap();
++    let mut h = Headless::with_workspace(crate::AuthorizedWorkspace::new(Some(&read), Some(&base.0)).unwrap());
++    h.handle("doc.open", json!({"path":"source.png"})).unwrap();
++    assert!(h.session.active().unwrap().path.is_none(), "an export protection check must not grant implicit Save authority");
++    assert_eq!(h.session.active().unwrap().source_path.as_deref(), source.to_str());
++    h.handle("engine.execute", json!({"command":"image.adjustments.invert"})).unwrap();
++    let before = h.handle("doc.inspect", json!({})).unwrap();
++    let request = |path: Value| json!({"command":"file.export.social","params":{"path":path,"overwrite":true,"settings":{"format":"png","mode":"lossless"}}});
++    for path in [json!("images/source.png"), json!(source)] {
++        assert!(h.handle("engine.execute", request(path)).is_err());
++        assert_eq!(std::fs::read(&source).unwrap(), original);
++    }
++    #[cfg(unix)]
++    {
++        let alias = base.0.join("alias.png");
++        std::fs::hard_link(&source, &alias).unwrap();
++        assert!(h.handle("engine.execute", request(json!("alias.png"))).is_err());
++        assert_eq!(std::fs::read(&alias).unwrap(), original);
++    }
++    assert!(h.handle("engine.execute", request(json!("new.png"))).is_ok());
++    assert_eq!(h.handle("doc.inspect", json!({})).unwrap(), before);
++    assert!(h.session.active().unwrap().path.is_none());
++    drop(h);
++}
++
+diff --git a/crates/automation/src/server.rs b/crates/automation/src/server.rs
+index 4a27505..ba691c4 100644
+--- a/crates/automation/src/server.rs
++++ b/crates/automation/src/server.rs
+@@ -1059 +1059,5 @@ impl PhotocraftMcp {
+-                    if headless {
++                    if id == "file.export.social" {
++                        // Both adapters intercept this export and publish its bytes through
++                        // their granted write capability; the ambient engine path stays denied.
++                        true
++                    } else if headless {
 diff --git a/crates/automation/src/workspace.rs b/crates/automation/src/workspace.rs
-index 3ebce3c..772fd8c 100644
+index 3ebce3c..a0a505a 100644
 --- a/crates/automation/src/workspace.rs
 +++ b/crates/automation/src/workspace.rs
-@@ -706 +706,8 @@ pub fn authorize_desktop_engine_command(id: &str, params: &Value) -> Result<(),
+@@ -190,0 +191,30 @@ impl AuthorizedWorkspace {
++    /// Publish a complete new export beneath the write capability. An occupied destination,
++    /// including a symlink, is never replaced, even if it appeared while encoding the image.
++    pub fn write_new(&self, path: &str, bytes: &[u8]) -> Result<(), AutomationError> {
++        let relative = request_path(path, self.write.as_ref())?;
++        let root = self.write.as_ref().ok_or_else(|| AutomationError::BadRequest(format!("{DENIED}: write authority is absent")))?;
++        let leaf = relative.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
++        let parent = relative.parent().map(Path::to_path_buf).unwrap_or_default();
++        let tmp = parent.join(photocraft_format::atomic::temp_name(&leaf));
++        let mut options = OpenOptions::new();
++        options.write(true).create_new(true);
++        let opened = root.dir.open_with(&tmp, &options);
++        let _cleanup = TempRemoval { dir: &root.dir, path: &tmp, armed: opened.is_ok() };
++        let written = opened.and_then(|file| {
++            let mut file = file.into_std();
++            file.write_all(bytes)?;
++            photocraft_format::atomic::sync_file(&file)
++        });
++        // Creating the destination as a hard link publishes the fully written file atomically
++        // and fails if any entry already occupies the name. Both paths are capability scoped.
++        written.and_then(|()| root.dir.hard_link(&tmp, &root.dir, &relative)).map_err(|error| file_error("create export", path, error))?;
++        #[cfg(unix)]
++        {
++            let dir = if parent.as_os_str().is_empty() { PathBuf::from(".") } else { parent };
++            if let Ok(d) = root.dir.open(&dir) {
++                let _ = photocraft_format::atomic::sync_file(&d.into_std());
++            }
++        }
++        Ok(())
++    }
++
+@@ -662,0 +693 @@ pub fn authorize_engine_command(id: &str, params: &Value) -> Result<(), Automati
++            | "file.export.socialPresets"
+@@ -706 +737,8 @@ pub fn authorize_desktop_engine_command(id: &str, params: &Value) -> Result<(),
 -    if id.starts_with("image.mode.") || id == "measurementLog.export" {
 +    // A bit-depth change does not resolve colour profiles. PluginCraft's RGB
 +    // conversion explicitly selects an in-memory builtin instead of a working space.
@@ -2881,10 +3079,37 @@ index 3ebce3c..772fd8c 100644
 +    });
 +    if (id.starts_with("image.mode.") && !safe_mode) || id == "measurementLog.export" {
 diff --git a/crates/automation/src/workspace/tests.rs b/crates/automation/src/workspace/tests.rs
-index fc55bdd..f6d9ff4 100644
+index fc55bdd..22e3daa 100644
 --- a/crates/automation/src/workspace/tests.rs
 +++ b/crates/automation/src/workspace/tests.rs
-@@ -1603,0 +1604,11 @@ fn csh_import_requires_inline_data_in_automation() {
+@@ -13,0 +14,26 @@ fn roots(name: &str) -> (PathBuf, PathBuf, AuthorizedWorkspace) {
++#[test]
++fn new_exports_preserve_collisions_and_clean_their_temporary_files() {
++    let (inside, _, workspace) = roots("social-export-create");
++    workspace.write_new("image.png", b"first export").unwrap();
++    assert!(workspace.write_new("image.png", b"replacement").is_err());
++    assert_eq!(std::fs::read(inside.join("image.png")).unwrap(), b"first export");
++    assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 1);
++    assert!(workspace.write_new("../escaped.png", b"outside").is_err());
++    assert!(AuthorizedWorkspace::default().write_new("image.png", b"denied").is_err());
++}
++
++#[cfg(unix)]
++#[test]
++fn new_exports_never_replace_symlinks_or_follow_an_outside_parent() {
++    let (inside, outside, workspace) = roots("social-export-links");
++    let protected = outside.join("protected.png");
++    std::fs::write(&protected, b"protected").unwrap();
++    std::os::unix::fs::symlink(&protected, inside.join("image.png")).unwrap();
++    assert!(workspace.write_new("image.png", b"replacement").is_err());
++    std::os::unix::fs::symlink(&outside, inside.join("elsewhere")).unwrap();
++    assert!(workspace.write_new("elsewhere/new.png", b"outside").is_err());
++    assert_eq!(std::fs::read(&protected).unwrap(), b"protected");
++    assert!(!outside.join("new.png").exists());
++    assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 2);
++}
++
+@@ -1603,0 +1630,11 @@ fn csh_import_requires_inline_data_in_automation() {
 +#[test]
 +fn desktop_filter_conversions_do_not_resolve_ambient_profiles() {
 +    for id in ["image.mode.bits8", "image.mode.bits16", "image.mode.bits32"] {
@@ -3074,12 +3299,18 @@ index 07c8df0..278281e 100644
 +    PLACE_EMBEDDED, RAW_LAYOUT_KEYS, open_bytes_as, open_bytes_as_with_options, place_bytes, place_plugincraft_asset, raw_defaults, raw_layout_param,
 +};
 diff --git a/crates/engine-core/src/cmd/file_cmds/open.rs b/crates/engine-core/src/cmd/file_cmds/open.rs
-index 5a17afa..7912ba8 100644
+index 5a17afa..fe1c2e7 100644
 --- a/crates/engine-core/src/cmd/file_cmds/open.rs
 +++ b/crates/engine-core/src/cmd/file_cmds/open.rs
 @@ -3,0 +4 @@ use crate::color_cmds::ColorExt;
 +use crate::layer_place::Place;
-@@ -426,0 +428,32 @@ pub fn place_bytes(s: &mut Session, name: &str, bytes: Vec<u8>, linked: Option<S
+@@ -215,0 +217 @@ pub fn open_bytes_as_with_options(
++    let source_path = path.clone();
+@@ -232,0 +235 @@ pub fn open_bytes_as_with_options(
++        st.source_path = source_path;
+@@ -322,0 +326 @@ fn open_photoshop_raw(s: &mut Session, path: &str, bytes: &[u8], layout: &photoc
++        st.source_path = Some(path.to_owned());
+@@ -426,0 +431,32 @@ pub fn place_bytes(s: &mut Session, name: &str, bytes: Vec<u8>, linked: Option<S
 +/// Place a downloaded plug-in asset as a new embedded Smart Object on the active canvas.
 +/// The caller provides bytes through its read capability and verifies the document/selection.
 +pub fn place_plugincraft_asset(s: &mut Session, name: &str, bytes: Vec<u8>) -> Result<Value> {
@@ -3112,17 +3343,17 @@ index 5a17afa..7912ba8 100644
 +    place_input(s, input)
 +}
 +
-@@ -467,0 +501,2 @@ pub(crate) struct PlaceInput {
+@@ -467,0 +504,2 @@ pub(crate) struct PlaceInput {
 +    /// Override the stock insertion policy for a caller that has already checked its target.
 +    pub(super) slot: Option<Place>,
-@@ -542,0 +578 @@ impl PlaceInput {
+@@ -542,0 +581 @@ impl PlaceInput {
 +            slot: None,
-@@ -589,0 +626 @@ pub(crate) struct Prepared {
+@@ -589,0 +629 @@ pub(crate) struct Prepared {
 +    pub(super) slot: Option<Place>,
-@@ -594 +631 @@ pub(crate) fn apply_place(s: &mut Session, p: Prepared) -> Result<Value> {
+@@ -594 +634 @@ pub(crate) fn apply_place(s: &mut Session, p: Prepared) -> Result<Value> {
 -    let Prepared { warnings, content, layer_name, label, scale, bounds, smart, frame, deselect } = p;
 +    let Prepared { warnings, content, layer_name, label, scale, bounds, smart, frame, deselect, slot } = p;
-@@ -616 +653,2 @@ pub(crate) fn apply_place(s: &mut Session, p: Prepared) -> Result<Value> {
+@@ -616 +656,2 @@ pub(crate) fn apply_place(s: &mut Session, p: Prepared) -> Result<Value> {
 -            crate::layer_place::insert_new(doc, *active, layer, place_slot(doc, *active));
 +            let slot = slot.unwrap_or_else(|| place_slot(doc, *active));
 +            crate::layer_place::insert_new(doc, *active, layer, slot);
@@ -3713,7 +3944,7 @@ index a78e20d..2eb305c 100644
 +            budget >> 20,
 +            budget_source()
 diff --git a/crates/engine-core/src/doc_state.rs b/crates/engine-core/src/doc_state.rs
-index 93683f2..8913ed1 100644
+index 93683f2..f1a7cad 100644
 --- a/crates/engine-core/src/doc_state.rs
 +++ b/crates/engine-core/src/doc_state.rs
 @@ -0,0 +1,2 @@
@@ -3724,14 +3955,20 @@ index 93683f2..8913ed1 100644
 +
 @@ -8,0 +13 @@ pub struct DocState {
 +    open_stamp: u64,
-@@ -120,0 +126,5 @@ impl DocState {
+@@ -12,0 +18,3 @@ pub struct DocState {
++    /// Original file identity for protecting exports, even when a read-only or capability-
++    /// scoped open cannot grant implicit Save authority. This is runtime provenance only.
++    pub source_path: Option<String>,
+@@ -120,0 +129,5 @@ impl DocState {
 +    /// Process-local identity for this open document, independent of the persisted document ID.
 +    pub fn open_stamp(&self) -> u64 {
 +        self.open_stamp
 +    }
 +
-@@ -152,0 +163 @@ impl DocState {
+@@ -152,0 +166 @@ impl DocState {
 +            open_stamp: NEXT_OPEN_STAMP.fetch_add(1, Ordering::Relaxed),
+@@ -154,0 +169 @@ impl DocState {
++            source_path: path.clone(),
 diff --git a/crates/engine-core/src/inspect.rs b/crates/engine-core/src/inspect.rs
 index dbca3b7..137b2ad 100644
 --- a/crates/engine-core/src/inspect.rs
@@ -3754,6 +3991,18 @@ index dbca3b7..137b2ad 100644
 +        }
 +    }
 +
+diff --git a/crates/engine-core/src/install.rs b/crates/engine-core/src/install.rs
+index 4d09f8d..dc6666c 100644
+--- a/crates/engine-core/src/install.rs
++++ b/crates/engine-core/src/install.rs
+@@ -100,0 +101 @@ const TABLES: &[Table] = &[
++    ("social_export", crate::social_export::specs),
+diff --git a/crates/engine-core/src/lib.rs b/crates/engine-core/src/lib.rs
+index 5f0f432..88b7097 100644
+--- a/crates/engine-core/src/lib.rs
++++ b/crates/engine-core/src/lib.rs
+@@ -161,0 +162 @@ pub use cmd::web_cmds;
++pub mod social_export;
 diff --git a/crates/engine-core/src/memory_gate.rs b/crates/engine-core/src/memory_gate.rs
 index 67fc681..9db9713 100644
 --- a/crates/engine-core/src/memory_gate.rs
@@ -3781,6 +4030,1258 @@ index 67fc681..9db9713 100644
 @@ -106 +106 @@ fn header_pixels(bytes: &[u8]) -> Option<u64> {
 -                0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => return Some(be16(at + 5)?.saturating_mul(be16(at + 7)?)),
 +                0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => return Some((be16(at + 7)?, be16(at + 5)?)),
+diff --git a/crates/engine-core/src/social_export.rs b/crates/engine-core/src/social_export.rs
+new file mode 100644
+index 0000000..3698989
+--- /dev/null
++++ b/crates/engine-core/src/social_export.rs
+@@ -0,0 +1,847 @@
++//! Full-document web and social exports. Settings affect a private, flattened copy only.
++//! The preview is decoded from the exact encoded bytes subsequently written by the UI.
++//!
++//! Preset dimensions and descriptions are independently authored application defaults, informed
++//! by public platform documentation checked on 2026-12-06. They are not vendor preset assets:
++//! - Instagram app photos: <https://help.instagram.com/1631821640426723>.
++//! - Meta feed image ads: <https://business-auth.facebook.com/business/ads-guide/update/image>.
++//! - Meta story image ads: <https://business-auth.facebook.com/business/ads-guide/update/image/instagram-story/outcome-engagement>.
++//! - Telegram photos versus original files: <https://telegram.org/faq#q-how-do-i-send-photos-in-full-quality>.
++//!
++//! Ad-guide dimensions are practical choices, not mandatory organic-post sizes. No preset can
++//! promise to prevent a platform from processing an uploaded photo.
++
++use std::path::{Path, PathBuf};
++
++use craft_cms::{Builtin, Intent, Profile, Transform};
++use photocraft_algo::resample::{Resample, crop_surface, resize_surface_with_interrupt, translate_surface};
++use photocraft_codecs::{ChannelLayout, SampleType as CodecSample};
++use photocraft_color::{ColorMode, SampleType};
++use photocraft_doc::{Document, Layer, LayerContent};
++use photocraft_geom::{Rect, Size};
++use photocraft_raster::Interrupt;
++use serde::{Deserialize, Serialize};
++use serde_json::{Value, json};
++
++use crate::{EngineError, Result, Session};
++
++const COMMAND: &str = "file.export.social";
++pub const MAX_SIDE: u32 = 32_768;
++pub const MAX_PIXELS: u64 = 67_108_864;
++const MAX_SOURCE_PIXELS: u64 = 268_435_456;
++const PREVIEW_SIDE: u32 = 2048;
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "lowercase")]
++pub enum Format {
++    Png,
++    #[default]
++    Jpeg,
++    Webp,
++}
++
++impl Format {
++    pub fn extension(self) -> &'static str {
++        match self {
++            Self::Png => "png",
++            Self::Jpeg => "jpg",
++            Self::Webp => "webp",
++        }
++    }
++
++    pub fn label(self) -> &'static str {
++        match self {
++            Self::Png => "PNG",
++            Self::Jpeg => "JPEG",
++            Self::Webp => "WebP",
++        }
++    }
++
++    fn codec(self) -> photocraft_codecs::Format {
++        match self {
++            Self::Png => photocraft_codecs::Format::Png,
++            Self::Jpeg => photocraft_codecs::Format::Jpeg,
++            Self::Webp => photocraft_codecs::Format::WebP,
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "lowercase")]
++pub enum Mode {
++    Lossless,
++    #[default]
++    Optimized,
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "lowercase")]
++pub enum Fit {
++    #[default]
++    Fit,
++    Crop,
++    Pad,
++}
++
++/// Lossless describes the prepared raster: resizing, colour conversion and bit-depth conversion
++/// are independent operations and are disclosed in the result's warnings.
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
++pub struct Settings {
++    pub format: Format,
++    pub mode: Mode,
++    pub width: Option<u32>,
++    pub height: Option<u32>,
++    pub fit: Fit,
++    pub allow_upscale: bool,
++    pub quality: u8,
++    pub transparency: bool,
++    pub matte: [u8; 3],
++    pub max_bytes: Option<u64>,
++    pub convert_to_srgb: bool,
++    pub embed_profile: bool,
++}
++
++impl Default for Settings {
++    fn default() -> Self {
++        Self {
++            format: Format::Jpeg,
++            mode: Mode::Optimized,
++            width: None,
++            height: None,
++            fit: Fit::Fit,
++            allow_upscale: false,
++            quality: 90,
++            transparency: true,
++            matte: [255; 3],
++            max_bytes: None,
++            convert_to_srgb: true,
++            embed_profile: true,
++        }
++    }
++}
++
++fn bad(message: impl Into<String>) -> EngineError {
++    EngineError::BadParams { cmd: COMMAND.into(), msg: message.into() }
++}
++
++fn other(error: impl std::fmt::Display) -> EngineError {
++    EngineError::Other(error.to_string())
++}
++
++impl Settings {
++    pub fn validate(&self) -> Result<()> {
++        if !(1..=100).contains(&self.quality) {
++            return Err(bad("Quality must be between 1 and 100."));
++        }
++        if self.mode == Mode::Lossless && self.format == Format::Jpeg {
++            return Err(bad("JPEG uses lossy compression. Choose PNG or lossless WebP for lossless export."));
++        }
++        for (name, side) in [("Width", self.width), ("Height", self.height)] {
++            if side.is_some_and(|v| v == 0 || v > MAX_SIDE) {
++                return Err(bad(format!("{name} must be between 1 and {MAX_SIDE} pixels.")));
++            }
++        }
++        if self.width.zip(self.height).is_some_and(|(w, h)| u64::from(w) * u64::from(h) > MAX_PIXELS) {
++            return Err(bad(format!("Export exceeds the {MAX_PIXELS}-pixel limit.")));
++        }
++        if self.max_bytes == Some(0) {
++            return Err(bad("The file-size target must be greater than zero."));
++        }
++        if self.fit != Fit::Fit && (self.width.is_none() || self.height.is_none()) {
++            return Err(bad("Crop and padding require both width and height."));
++        }
++        Ok(())
++    }
++}
++
++#[derive(Clone, Copy, Debug, Serialize)]
++#[serde(rename_all = "camelCase")]
++pub struct Preset {
++    pub id: &'static str,
++    pub label: &'static str,
++    pub group: &'static str,
++    pub description: &'static str,
++    pub width: Option<u32>,
++    pub height: Option<u32>,
++    pub format: Format,
++    pub mode: Mode,
++    pub fit: Fit,
++}
++
++impl Preset {
++    pub fn settings(&self) -> Settings {
++        Settings {
++            format: self.format,
++            mode: self.mode,
++            width: self.width,
++            height: self.height,
++            fit: self.fit,
++            convert_to_srgb: self.id != "telegram-original",
++            ..Settings::default()
++        }
++    }
++}
++
++pub fn presets() -> &'static [Preset] {
++    use self::{
++        Fit::{Fit, Pad},
++        Format::{Jpeg, Png, Webp},
++        Mode::{Lossless, Optimized},
++    };
++    &[
++        Preset {
++            id: "instagram-square",
++            label: "Square post",
++            group: "Instagram",
++            description: "1080 × 1080. Padding preserves the complete design; crop fills the square.",
++            width: Some(1080),
++            height: Some(1080),
++            format: Jpeg,
++            mode: Optimized,
++            fit: Pad,
++        },
++        Preset {
++            id: "instagram-portrait",
++            label: "Portrait post",
++            group: "Instagram",
++            description: "1080 × 1350 (4:5). A practical feed size; platform processing still applies.",
++            width: Some(1080),
++            height: Some(1350),
++            format: Jpeg,
++            mode: Optimized,
++            fit: Pad,
++        },
++        Preset {
++            id: "instagram-tall",
++            label: "Tall post",
++            group: "Instagram",
++            description: "1080 × 1440 (3:4). Supported by the Instagram app; other publishing tools may differ.",
++            width: Some(1080),
++            height: Some(1440),
++            format: Jpeg,
++            mode: Optimized,
++            fit: Pad,
++        },
++        Preset {
++            id: "instagram-story",
++            label: "Story",
++            group: "Instagram",
++            description: "1440 × 2560 (9:16), based on Meta's image-ad guide. Check text placement in the publishing app.",
++            width: Some(1440),
++            height: Some(2560),
++            format: Jpeg,
++            mode: Optimized,
++            fit: Pad,
++        },
++        Preset {
++            id: "facebook-square",
++            label: "Square post",
++            group: "Facebook",
++            description: "1440 × 1440. A practical square format, not a promise to bypass Facebook processing.",
++            width: Some(1440),
++            height: Some(1440),
++            format: Jpeg,
++            mode: Optimized,
++            fit: Pad,
++        },
++        Preset {
++            id: "facebook-portrait",
++            label: "Portrait post",
++            group: "Facebook",
++            description: "1440 × 1800 (4:5), based on Meta's feed image-ad guide; ordinary posts may be processed differently.",
++            width: Some(1440),
++            height: Some(1800),
++            format: Jpeg,
++            mode: Optimized,
++            fit: Pad,
++        },
++        Preset {
++            id: "facebook-story",
++            label: "Story",
++            group: "Facebook",
++            description: "1440 × 2560 (9:16). A practical story format; leave room for the publishing app's controls.",
++            width: Some(1440),
++            height: Some(2560),
++            format: Jpeg,
++            mode: Optimized,
++            fit: Pad,
++        },
++        Preset {
++            id: "telegram-photo",
++            label: "Channel or chat photo",
++            group: "Telegram",
++            description: "Keeps the design's proportions. Telegram can recompress photos; choose Send in High Quality in Telegram.",
++            width: Some(2560),
++            height: Some(2560),
++            format: Jpeg,
++            mode: Optimized,
++            fit: Fit,
++        },
++        Preset {
++            id: "telegram-original",
++            label: "Original file",
++            group: "Telegram",
++            description: "Original dimensions and lossless PNG. Send as a file in Telegram to avoid additional photo compression.",
++            width: None,
++            height: None,
++            format: Png,
++            mode: Lossless,
++            fit: Fit,
++        },
++        Preset {
++            id: "web",
++            label: "Website image",
++            group: "Web",
++            description: "Responsive WebP up to 1920 pixels on the long side. Keeps transparency when needed.",
++            width: Some(1920),
++            height: Some(1920),
++            format: Webp,
++            mode: Optimized,
++            fit: Fit,
++        },
++    ]
++}
++
++#[derive(Debug)]
++pub struct EncodedExport {
++    pub bytes: Vec<u8>,
++    pub width: u32,
++    pub height: u32,
++    pub format: Format,
++    pub quality: u8,
++    pub warnings: Vec<String>,
++    pub target_met: bool,
++    pub before_rgba: Vec<u8>,
++    pub after_rgba: Vec<u8>,
++    pub preview_width: u32,
++    pub preview_height: u32,
++    pub preview_scale: f32,
++    /// The source of a modeless snapshot stays protected even if it is closed before export.
++    pub source_path: Option<PathBuf>,
++    /// The original read identity is protected separately from the current render/save path.
++    pub source_origin: Option<PathBuf>,
++}
++
++impl EncodedExport {
++    pub fn report(&self) -> Value {
++        json!({"bytes":self.bytes.len(),"width":self.width,"height":self.height,"format":self.format,"quality":self.quality,"warnings":self.warnings,"targetMet":self.target_met,"previewWidth":self.preview_width,"previewHeight":self.preview_height,"previewScale":self.preview_scale})
++    }
++}
++
++#[derive(Debug, Clone, Copy)]
++struct Geometry {
++    scaled: Size,
++    output: Size,
++    offset: (i32, i32),
++}
++
++fn geometry(source: Size, st: &Settings) -> Result<Geometry> {
++    if source.width == 0 || source.height == 0 {
++        return Err(bad("The document is empty."));
++    }
++    let sw = f64::from(source.width);
++    let sh = f64::from(source.height);
++    let bound_w = st.width.map(f64::from).unwrap_or_else(|| st.height.map_or(sw, |h| f64::from(h) * sw / sh));
++    let bound_h = st.height.map(f64::from).unwrap_or_else(|| st.width.map_or(sh, |w| f64::from(w) * sh / sw));
++    let factor = if st.fit == Fit::Crop { (bound_w / sw).max(bound_h / sh) } else { (bound_w / sw).min(bound_h / sh) };
++    let factor = if st.allow_upscale { factor } else { factor.min(1.0) };
++    let scaled = Size::new((sw * factor).round().max(1.0) as u32, (sh * factor).round().max(1.0) as u32);
++    let output = if st.fit == Fit::Fit {
++        scaled
++    } else {
++        // A crop from a small source keeps the requested ratio at a smaller size; padding can
++        // reach the requested canvas without inventing detail in the picture itself.
++        let f =
++            if st.fit == Fit::Crop && !st.allow_upscale { (f64::from(scaled.width) / bound_w).min(f64::from(scaled.height) / bound_h).min(1.0) } else { 1.0 };
++        Size::new((bound_w * f).round().max(1.0) as u32, (bound_h * f).round().max(1.0) as u32)
++    };
++    for size in [scaled, output] {
++        if size.width > MAX_SIDE || size.height > MAX_SIDE || u64::from(size.width) * u64::from(size.height) > MAX_PIXELS {
++            return Err(bad("The prepared image exceeds the export size limit. Choose a smaller size."));
++        }
++    }
++    if st.format == Format::Webp && (output.width > 16_383 || output.height > 16_383) {
++        return Err(bad("WebP supports at most 16,383 pixels per side. Choose PNG or a smaller size."));
++    }
++    let offset = ((i64::from(output.width) - i64::from(scaled.width)) / 2, (i64::from(output.height) - i64::from(scaled.height)) / 2);
++    Ok(Geometry { scaled, output, offset: (offset.0 as i32, offset.1 as i32) })
++}
++
++/// The picker gives sRGB colours, independently of the image profile retained by the export.
++fn add_matte(copy: &mut Document, matte: [u8; 3], warnings: &mut Vec<String>) -> Result<()> {
++    let chromatic = matte[0] != matte[1] || matte[1] != matte[2];
++    if copy.mode == ColorMode::Grayscale && chromatic {
++        let profile = crate::color_cmds::document_profile(copy);
++        crate::color_cmds::convert_document_from(copy, &profile, Builtin::Srgb.profile(), Intent::Perceptual, true)?;
++        warnings.push("Converted the grayscale export copy to RGB so the selected background colour can be preserved.".into());
++    }
++    let profile = crate::color_cmds::document_profile(copy);
++    let mut colour = [f32::from(matte[0]) / 255.0, f32::from(matte[1]) / 255.0, f32::from(matte[2]) / 255.0, 1.0];
++    // The default white and black endpoints need no transform. Keep already-sRGB exports
++    // byte-stable, while neutral mid-tones still follow a retained profile's tone curves.
++    if !profile.same_bytes(Builtin::Srgb.profile()) && matte != [255; 3] && matte != [0; 3] {
++        let transform = Transform::new(Builtin::Srgb.profile(), &profile, Intent::RelativeColorimetric, true).map_err(other)?;
++        let mut converted = [0.0f32; 16];
++        transform.eval(&colour[..3], &mut converted).map_err(other)?;
++        if copy.mode == ColorMode::Grayscale {
++            colour[..3].fill(converted[0].clamp(0.0, 1.0));
++        } else {
++            for (channel, sample) in colour[..3].iter_mut().zip(converted) {
++                *channel = sample.clamp(0.0, 1.0);
++            }
++        }
++    }
++    let mut background = Layer::raster("Matte", copy.pixel_format());
++    let samples = photocraft_raster::from_rgba(&copy.pixel_format(), colour);
++    if let LayerContent::Raster(ref mut surface) = background.content {
++        surface.fill_rect(copy.bounds(), &samples);
++    }
++    // LayerTree is bottom-to-top. The matte belongs behind the prepared image.
++    copy.layers.insert(0, background);
++    Ok(())
++}
++
++fn prepare(doc: &Document, st: &Settings, profile: &Profile, ctl: &Interrupt, warnings: &mut Vec<String>) -> Result<Document> {
++    st.validate()?;
++    if doc.mode == ColorMode::Multichannel {
++        return Err(bad("Multichannel documents have no web colour representation. Convert a copy to RGB before exporting."));
++    }
++    ctl.check().map_err(|_| EngineError::Cancelled)?;
++    doc.scratch_health().map_err(other)?;
++    let geom = geometry(doc.size, st)?;
++    if st.fit == Fit::Crop && !st.allow_upscale && st.width.zip(st.height).is_some_and(|(w, h)| geom.output != Size::new(w, h)) {
++        warnings.push(format!("The source is too small to fill the requested crop without enlargement. Exporting {} × {} pixels instead; choose padding or enable upscaling to reach the requested size.",geom.output.width,geom.output.height));
++    }
++    let pixels = u64::from(doc.size.width) * u64::from(doc.size.height);
++    if pixels > MAX_SOURCE_PIXELS {
++        return Err(bad("The source is too large for this export. Export a smaller document first."));
++    }
++    let rows = photocraft_compose::band_rows_for(doc.size.width, 64).max(1) as u32;
++    let band_bytes = u64::from(doc.size.width).saturating_mul(u64::from(doc.size.height.min(rows))).saturating_mul(16);
++    let output_pixels = u64::from(geom.output.width) * u64::from(geom.output.height);
++    let needed = pixels
++        .saturating_mul(doc.pixel_format().bytes_per_pixel() as u64)
++        .saturating_mul(2)
++        .saturating_add(band_bytes.max(128 << 20))
++        .saturating_add(output_pixels.saturating_mul(12));
++    if photocraft_io::memory::available().is_some_and(|free| needed > free) {
++        return Err(bad("There is not enough memory to prepare this export. Close other documents or use a smaller source."));
++    }
++    let mut copy = doc.clone();
++    if crate::color_cmds::mode_space(doc.mode) == profile.color_space {
++        copy.icc_profile = Some(profile.to_bytes());
++    }
++    let target = Builtin::Srgb.profile();
++    let must_rgb = !matches!(doc.mode, ColorMode::Rgb | ColorMode::Grayscale | ColorMode::Indexed | ColorMode::Bitmap);
++    let convert = st.convert_to_srgb || must_rgb;
++    // CMYK conversion remains per-layer: flattening the ink model first changes the colours
++    // of blended, masked documents compared with PhotoCraft's existing export pipeline.
++    if matches!(doc.mode, ColorMode::Cmyk | ColorMode::Duotone) && convert {
++        crate::color_cmds::convert_document_from(&mut copy, profile, target, Intent::Perceptual, true)?;
++    }
++    let fmt = copy.pixel_format();
++    let surface = photocraft_compose::composite_to_surface_with_interrupt(&copy, copy.bounds(), fmt, None, ctl).map_err(|_| EngineError::Cancelled)?;
++    doc.scratch_health().map_err(other)?;
++    copy.mode = fmt.mode;
++    copy.layers = vec![Layer::new("Export", LayerContent::Raster(surface))].into();
++    copy.selection = None;
++    copy.color_table = None;
++    copy.duotone = None;
++    if convert && (copy.mode != ColorMode::Rgb || !crate::color_cmds::document_profile(&copy).same_bytes(target)) {
++        crate::color_cmds::convert_document_from(&mut copy, profile, target, Intent::Perceptual, true)?;
++    }
++    if convert && (!profile.same_bytes(target) || doc.mode != ColorMode::Rgb) {
++        warnings.push("Converted a copy to sRGB for consistent web colours.".into());
++    }
++    if !st.convert_to_srgb && must_rgb {
++        warnings.push("This colour mode was converted to sRGB because the selected web format cannot preserve it.".into());
++    }
++    ctl.check().map_err(|_| EngineError::Cancelled)?;
++    ctl.progress(0.35);
++    let src = copy.layers.first().and_then(Layer::surface).ok_or_else(|| bad("The export raster could not be prepared."))?;
++    let mut surface = if geom.scaled != doc.size {
++        resize_surface_with_interrupt(
++            src,
++            f64::from(geom.scaled.width) / f64::from(doc.size.width),
++            f64::from(geom.scaled.height) / f64::from(doc.size.height),
++            Resample::Bicubic,
++            ctl,
++        )
++        .map_err(|_| EngineError::Cancelled)?
++    } else {
++        src.clone()
++    };
++    if geom.scaled != doc.size {
++        warnings.push(format!("Resized from {} × {} to {} × {} pixels.", doc.size.width, doc.size.height, geom.scaled.width, geom.scaled.height));
++    }
++    if geom.offset != (0, 0) {
++        surface = translate_surface(&surface, geom.offset.0, geom.offset.1);
++    }
++    surface = crop_surface(&surface, Rect::from_xywh(0, 0, geom.output.width, geom.output.height));
++    if geom.output != geom.scaled {
++        warnings.push(if st.fit == Fit::Crop {
++            "Cropped the centre of the image to match the selected proportions.".into()
++        } else {
++            "Added padding without stretching the image.".into()
++        });
++    }
++    copy.size = geom.output;
++    copy.layers = vec![Layer::new("Export", LayerContent::Raster(surface))].into();
++    // Matte is added after resampling so transparent edges interpolate against their own
++    // alpha, avoiding coloured fringes. This is still only a private export copy.
++    if st.format == Format::Jpeg || !st.transparency {
++        add_matte(&mut copy, st.matte, warnings)?;
++    }
++    if doc.depth == SampleType::F32 {
++        warnings
++            .push("Floating-point values are converted to the selected image format's supported depth; HDR values outside its range may be clipped.".into());
++    } else if doc.depth == SampleType::U16 && st.format != Format::Png {
++        warnings.push("Converted the prepared raster to 8-bit for this format. PNG can retain 16-bit data.".into());
++    }
++    copy.metadata.exif = None;
++    copy.metadata.xmp = None;
++    copy.metadata.text.clear();
++    Ok(copy)
++}
++
++fn options(st: &Settings, quality: u8) -> photocraft_io::ExportOptions {
++    let mut o = photocraft_io::ExportOptions { xmp: photocraft_io::XmpEmbed::None, strip_exif: true, ..Default::default() };
++    o.encode.jpeg_quality = quality;
++    o.encode.jpeg_chroma_subsampling = false;
++    o.encode.jpeg_format = photocraft_codecs::JpegFormat::Progressive;
++    o.encode.png_compression = photocraft_codecs::PngCompression::Best;
++    o.encode.embed_metadata = false;
++    o.encode.embed_icc = st.embed_profile;
++    o.encode.webp_lossless = st.mode == Mode::Lossless;
++    o.encode.webp_quality = quality;
++    o
++}
++
++fn preview(doc: &Document, width: u32, height: u32, ctl: &Interrupt) -> Result<Vec<u8>> {
++    ctl.check().map_err(|_| EngineError::Cancelled)?;
++    let mut copy = doc.clone();
++    if copy.mode != ColorMode::Rgb || !crate::color_cmds::document_profile(&copy).same_bytes(Builtin::Srgb.profile()) {
++        let p = crate::color_cmds::document_profile(&copy);
++        crate::color_cmds::convert_document_from(&mut copy, &p, Builtin::Srgb.profile(), Intent::Perceptual, true)?;
++    }
++    if copy.size != Size::new(width, height) {
++        let sx = f64::from(width) / f64::from(copy.size.width);
++        let sy = f64::from(height) / f64::from(copy.size.height);
++        for layer in &mut copy.layers {
++            if let LayerContent::Raster(ref mut s) = layer.content {
++                *s = resize_surface_with_interrupt(s, sx, sy, Resample::Bilinear, ctl).map_err(|_| EngineError::Cancelled)?;
++            }
++        }
++        copy.size = Size::new(width, height);
++    }
++    let out = photocraft_io::export_preview_png_with_renderer(&copy, None).map_err(other)?;
++    let image = photocraft_codecs::decode(&out.bytes).map_err(other)?;
++    Ok(image.convert(ChannelLayout::Rgba, CodecSample::U8).data().to_vec())
++}
++
++pub fn encode(doc: &Document, settings: &Settings, source_profile: &Profile, interrupt: &Interrupt) -> Result<EncodedExport> {
++    encode_authorized(doc, settings, source_profile, interrupt, None)
++}
++
++/// An editor snapshot keeps its original path interpretation after moving to a worker thread.
++pub fn encode_snapshot(
++    doc: &Document,
++    settings: &Settings,
++    source_profile: &Profile,
++    interrupt: &Interrupt,
++    authorize: Option<fn(&str, &Value) -> Result<()>>,
++    document_path: Option<&Path>,
++) -> Result<EncodedExport> {
++    let _document = crate::doc_path::scope(document_path);
++    let mut result = encode_authorized(doc, settings, source_profile, interrupt, authorize)?;
++    result.source_path = document_path.map(Path::to_path_buf);
++    Ok(result)
++}
++
++pub fn encode_authorized(
++    doc: &Document,
++    st: &Settings,
++    source_profile: &Profile,
++    ctl: &Interrupt,
++    authorize: Option<fn(&str, &Value) -> Result<()>>,
++) -> Result<EncodedExport> {
++    let _scope = crate::jobs::render_authorization_scope(authorize);
++    let mut warnings = Vec::new();
++    let prepared = prepare(doc, st, source_profile, ctl, &mut warnings)?;
++    let mut quality = st.quality;
++    // Each encoder probe has its own internal 0..1 progress; do not let a completed probe
++    // announce completion while quality search and comparison decoding are still running.
++    let cancelled = || ctl.cancelled();
++    let encoding_interrupt = Interrupt::cancel_only(&cancelled);
++    let encode_one = |q| photocraft_io::export_flat_with_renderer(&prepared, st.format.codec(), &options(st, q), &encoding_interrupt, None).map_err(other);
++    let mut out = encode_one(quality)?;
++    if let Some(target) = st.max_bytes.filter(|_| st.mode == Mode::Optimized && st.format != Format::Png)
++        && out.bytes.len() as u64 > target
++    {
++        let minimum = quality.min(40);
++        let mut low = minimum;
++        let mut high = quality.saturating_sub(1);
++        let mut best = None;
++        // At most seven quality probes, each using the same prepared raster.
++        for _ in 0..7 {
++            if low > high {
++                break;
++            }
++            ctl.check().map_err(|_| EngineError::Cancelled)?;
++            let q = low + (high - low) / 2;
++            let candidate = encode_one(q)?;
++            if candidate.bytes.len() as u64 <= target {
++                best = Some((q, candidate));
++                low = q.saturating_add(1);
++            } else {
++                if q == 0 {
++                    break;
++                }
++                high = q - 1;
++            }
++        }
++        if let Some((q, candidate)) = best {
++            quality = q;
++            out = candidate;
++        } else {
++            quality = minimum;
++            out = encode_one(minimum)?;
++        }
++    }
++    warnings.extend(out.warnings);
++    prepared.scratch_health().map_err(other)?;
++    doc.scratch_health().map_err(other)?;
++    let target_met = st.max_bytes.is_none_or(|target| out.bytes.len() as u64 <= target);
++    if !target_met {
++        warnings.push("The file-size target could not be met at the permitted quality. Increase the target or reduce the dimensions.".into());
++    }
++    if st.mode == Mode::Lossless || st.format == Format::Png {
++        warnings.push(
++            "Lossless compression preserves the prepared raster; resizing, colour conversion and depth conversion can still change source pixels.".into(),
++        );
++    }
++    if !st.embed_profile {
++        warnings.push("The colour profile is not embedded. Other viewers may interpret the colours differently.".into());
++    }
++    ctl.check().map_err(|_| EngineError::Cancelled)?;
++    ctl.progress(0.8);
++    let image = photocraft_codecs::decode(&out.bytes).map_err(other)?;
++    let mut decoded = photocraft_io::image_to_document("Encoded preview", &image).map_err(other)?.document;
++    // A deliberately untagged output still needs its real source interpretation in this
++    // comparison; the warning above explains why external viewers may differ.
++    if decoded.icc_profile.is_none() {
++        decoded.icc_profile = prepared.icc_profile.clone();
++    }
++    let width = prepared.size.width;
++    let height = prepared.size.height;
++    let scale = (f64::from(PREVIEW_SIDE) / f64::from(width.max(height))).min(1.0);
++    let pw = (f64::from(width) * scale).round().max(1.0) as u32;
++    let ph = (f64::from(height) * scale).round().max(1.0) as u32;
++    let before_rgba = preview(&prepared, pw, ph, ctl)?;
++    let after_rgba = preview(&decoded, pw, ph, ctl)?;
++    if scale < 1.0 {
++        warnings.push("The comparison preview is reduced for memory use. The exported file retains the dimensions shown.".into());
++    }
++    ctl.check().map_err(|_| EngineError::Cancelled)?;
++    ctl.progress(1.0);
++    Ok(EncodedExport {
++        bytes: out.bytes,
++        width,
++        height,
++        format: st.format,
++        quality,
++        warnings,
++        target_met,
++        before_rgba,
++        after_rgba,
++        preview_width: pw,
++        preview_height: ph,
++        preview_scale: scale as f32,
++        source_path: None,
++        source_origin: None,
++    })
++}
++
++/// Publish the bytes the user inspected. No document path, active layer or history is changed.
++pub fn write_encoded(session: &Session, path: &str, result: &EncodedExport, overwrite: bool) -> Result<Value> {
++    if let Some(authorize) = session.authorize {
++        authorize(COMMAND, &json!({"path":path,"overwrite":overwrite}))?;
++    }
++    validate_destination(session, path, result)?;
++    #[cfg(not(target_arch = "wasm32"))]
++    {
++        let mut publication_warning = None;
++        if overwrite {
++            photocraft_format::atomic_write_no_follow(Path::new(path), &result.bytes).map_err(other)?;
++        } else {
++            if let Err(error) = photocraft_format::write_export_noreplace(Path::new(path), &result.bytes) {
++                if error.published {
++                    publication_warning = Some(error.to_string());
++                } else {
++                    return Err(other(error));
++                }
++            }
++        }
++        let mut report = result.report();
++        report["path"] = json!(path);
++        if let Some(warning) = publication_warning
++            && let Some(warnings) = report["warnings"].as_array_mut()
++        {
++            warnings.push(json!(warning));
++        }
++        Ok(report)
++    }
++    #[cfg(target_arch = "wasm32")]
++    {
++        Err(bad("File export is not available on the web."))
++    }
++}
++
++/// Shared destination policy for the native picker and capability-based automation writers.
++/// Automation passes its resolved workspace path; the actual write still goes through its
++/// capability, never through the ambient file-system path used for these comparisons.
++pub fn validate_destination(session: &Session, path: &str, result: &EncodedExport) -> Result<()> {
++    validate_destination_with_base(session, path, result, None)
++}
++
++/// Interpret relative automation save identities against its write capability's root.
++pub fn validate_destination_in(session: &Session, path: &str, result: &EncodedExport, source_base: &Path) -> Result<()> {
++    validate_destination_with_base(session, path, result, Some(source_base))
++}
++
++fn source_matches(path: &Path, source: &Path, source_base: Option<&Path>) -> bool {
++    let resolved = source_base.filter(|_| source.is_relative()).map(|base| base.join(source));
++    let source = resolved.as_deref().unwrap_or(source);
++    crate::file_cmds::same_file(path, source) || crate::file_cmds::same_destination(path, source)
++}
++
++fn validate_destination_with_base(session: &Session, path: &str, result: &EncodedExport, source_base: Option<&Path>) -> Result<()> {
++    if path.trim().is_empty() {
++        return Err(bad("Choose an export file."));
++    }
++    let ext = crate::file_cmds::extension(path).ok_or_else(|| bad("The export name needs a file extension."))?;
++    if ext != result.format.extension() && !(result.format == Format::Jpeg && ext == "jpeg") {
++        return Err(bad(format!("The file extension must match {}.", result.format.label())));
++    }
++    if [result.source_path.as_ref(), result.source_origin.as_ref()].into_iter().flatten().any(|source| source_matches(Path::new(path), source, source_base)) {
++        return Err(bad("Choose another file. An export cannot replace the source document."));
++    }
++    if session
++        .documents()
++        .iter()
++        .flat_map(|d| [d.path.as_deref(), d.source_path.as_deref()])
++        .flatten()
++        .any(|source| source_matches(Path::new(path), Path::new(source), source_base))
++    {
++        return Err(bad("Choose another file. An export cannot replace a document that is open in PhotoCraft."));
++    }
++    #[cfg(not(target_arch = "wasm32"))]
++    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
++        return Err(bad("Choose a regular file, not a symbolic link."));
++    }
++    Ok(())
++}
++
++pub fn settings_from_params(p: &Value) -> Result<Settings> {
++    let fields = p.as_object().ok_or_else(|| bad("Export parameters must be an object."))?;
++    if fields.keys().any(|k| !matches!(k.as_str(), "preset" | "settings" | "path" | "overwrite")) {
++        return Err(bad("Unknown export parameter."));
++    }
++    if p.get("preset").is_some_and(|v| !v.is_string()) {
++        return Err(bad("Preset must be a string."));
++    }
++    if p.get("path").is_some_and(|v| !v.is_null() && !v.is_string()) {
++        return Err(bad("The export path must be a string."));
++    }
++    if p.get("path").and_then(Value::as_str).is_some_and(|path| path.trim().is_empty()) {
++        return Err(bad("Choose an export file."));
++    }
++    if p.get("overwrite").is_some_and(|v| !v.is_boolean()) {
++        return Err(bad("Overwrite must be true or false."));
++    }
++    let mut settings = if let Some(id) = p.get("preset").and_then(Value::as_str) {
++        presets().iter().find(|v| v.id == id).ok_or_else(|| bad("Unknown export preset."))?.settings()
++    } else {
++        Settings::default()
++    };
++    if let Some(patch) = p.get("settings") {
++        let patch = patch.as_object().ok_or_else(|| bad("Settings must be an object."))?;
++        let mut value = serde_json::to_value(&settings).map_err(other)?;
++        if let Some(fields) = value.as_object_mut() {
++            for (k, v) in patch {
++                fields.insert(k.clone(), v.clone());
++            }
++        }
++        settings = serde_json::from_value(value).map_err(|e| bad(format!("Invalid export settings: {e}")))?;
++    }
++    settings.validate()?;
++    Ok(settings)
++}
++
++pub fn encode_for_session(session: &Session, p: &Value) -> Result<EncodedExport> {
++    encode_for_session_with_base(session, p, None)
++}
++
++/// Capability frontends supply the write root for a relative current save path. The original
++/// read identity remains a protection boundary, but Save As determines relative asset lookup.
++pub fn encode_for_session_with_base(session: &Session, p: &Value, source_base: Option<&Path>) -> Result<EncodedExport> {
++    let settings = settings_from_params(p)?;
++    let state = session.active().ok_or(EngineError::NoDocument)?;
++    let doc = state.doc.clone();
++    let source = state.path.as_deref().or(state.source_path.as_deref()).map(Path::new);
++    let resolved = source.filter(|path| path.is_relative()).and_then(|path| source_base.map(|base| base.join(path)));
++    let source = resolved.as_deref().or(source);
++    let _document = crate::doc_path::scope(source);
++    let profile = match crate::color_cmds::embedded_profile(&doc) {
++        Some(profile) => profile,
++        None => crate::color_cmds::export_working_profile(session, doc.mode)?,
++    };
++    let mut encoded = encode_snapshot(&doc, &settings, &profile, &Interrupt::NONE, session.authorize, source)?;
++    encoded.source_origin = state.source_path.as_deref().map(PathBuf::from);
++    Ok(encoded)
++}
++
++pub(crate) fn command(session: &mut Session, p: &Value) -> Result<Value> {
++    let out = encode_for_session(session, p)?;
++    match p.get("path") {
++        None | Some(Value::Null) => Ok(out.report()),
++        Some(Value::String(path)) => {
++            let overwrite = match p.get("overwrite") {
++                None => false,
++                Some(Value::Bool(v)) => *v,
++                _ => return Err(bad("Overwrite must be true or false.")),
++            };
++            write_encoded(session, path, &out, overwrite)
++        }
++        _ => Err(bad("The export path must be a string.")),
++    }
++}
++
++pub(crate) fn specs() -> Vec<crate::CommandSpec> {
++    vec![
++        crate::CommandSpec {
++            id: COMMAND,
++            label: "Export for Social and Web…",
++            menu: &["File", "Export"],
++            shortcut: None,
++            params: r#"{"preset":str?,"settings":object?,"path":str?,"overwrite":bool=false} → {bytes,width,height,format,quality,warnings,targetMet,path?}"#,
++            enabled: |s| s.active().map(|_| ()).ok_or_else(|| "no document open".into()),
++            journal: false,
++            run: command,
++        },
++        crate::CommandSpec {
++            id: "file.export.socialPresets",
++            label: "Social and Web Export Presets",
++            menu: &[],
++            shortcut: None,
++            params: "{} → {presets}",
++            enabled: |_| Ok(()),
++            journal: false,
++            run: |_, _| Ok(json!({"presets":presets()})),
++        },
++    ]
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/engine-core/src/social_export/tests.rs b/crates/engine-core/src/social_export/tests.rs
+new file mode 100644
+index 0000000..589f8b1
+--- /dev/null
++++ b/crates/engine-core/src/social_export/tests.rs
+@@ -0,0 +1,386 @@
++// All fixtures are generated here from our own small raster surfaces; no third-party assets.
++use super::*;
++use photocraft_color::PixelFormat;
++use photocraft_raster::Surface;
++
++fn document(width: u32, height: u32) -> Document {
++    let fmt = PixelFormat::new(ColorMode::Rgb, SampleType::U8, true);
++    let mut surface = Surface::new(fmt);
++    surface.fill_rect(Rect::from_xywh(0, 0, width, height), &[0.2, 0.4, 0.6, 0.75]);
++    let mut doc = Document::new("Own test fixture", Size::new(width, height), ColorMode::Rgb, SampleType::U8);
++    doc.layers.push(Layer::new("Visible", LayerContent::Raster(surface)));
++    doc.icc_profile = Some(Builtin::Srgb.profile().to_bytes());
++    doc
++}
++fn lossless() -> Settings {
++    Settings { format: Format::Png, mode: Mode::Lossless, convert_to_srgb: false, ..Settings::default() }
++}
++fn run(doc: &Document, st: &Settings) -> EncodedExport {
++    encode(doc, st, Builtin::Srgb.profile(), &Interrupt::NONE).unwrap()
++}
++
++fn fill_fixture(session: &mut Session, rgba: [f32; 4]) {
++    // Core's unit registry intentionally excludes the painting crate's edit.fill command.
++    session
++        .edit("Generated fixture", |doc, active| {
++            let bounds = doc.bounds();
++            let values = photocraft_raster::from_rgba(&doc.pixel_format(), rgba);
++            let id = active.or_else(|| doc.layers.first().map(|l| l.id)).unwrap();
++            if let LayerContent::Raster(ref mut surface) = doc.layer_mut(id).unwrap().content {
++                surface.fill_rect(bounds, &values);
++            }
++            Ok(())
++        })
++        .unwrap();
++}
++
++#[test]
++fn fit_preserves_the_entire_rectangle_and_crop_preserves_aspect_without_upscaling() {
++    let source = Size::new(400, 200);
++    let mut settings = lossless();
++    settings.width = Some(100);
++    settings.height = Some(100);
++    let fit = geometry(source, &settings).unwrap();
++    assert!(fit.output.width > fit.output.height);
++    assert_eq!(fit.output, Size::new(100, 50));
++    settings.fit = Fit::Crop;
++    let crop = geometry(source, &settings).unwrap();
++    assert_eq!(crop.output, Size::new(100, 100));
++    assert_eq!(crop.scaled, Size::new(200, 100));
++    assert!(crop.offset.0 < 0);
++    settings.width = Some(1000);
++    settings.height = Some(1000);
++    let small = geometry(source, &settings).unwrap();
++    assert_eq!(small.scaled, source);
++    assert_eq!(small.output, Size::new(200, 200));
++    settings.fit = Fit::Pad;
++    let pad = geometry(source, &settings).unwrap();
++    assert_eq!(pad.scaled, source);
++    assert_eq!(pad.output, Size::new(1000, 1000));
++}
++
++#[test]
++fn full_composite_ignores_selected_layer_and_hidden_layers_without_changing_source() {
++    let mut doc = document(8, 6);
++    let mut top = doc.layers[0].clone();
++    top.id = photocraft_doc::LayerId::fresh();
++    top.name = "Hidden".into();
++    top.visible = false;
++    if let LayerContent::Raster(ref mut s) = top.content {
++        s.fill_rect(doc.bounds(), &[1., 0., 0., 1.]);
++    }
++    doc.layers.insert(0, top);
++    let before = doc.clone();
++    let output = run(&doc, &lossless());
++    assert_eq!(output.before_rgba, output.after_rgba);
++    assert_eq!(&output.after_rgba[..4], &[51, 102, 153, 191]);
++    assert_eq!(doc.layers.len(), before.layers.len());
++    assert_eq!(doc.size, before.size);
++    assert!(!doc.layers[0].visible);
++    assert_eq!(doc.icc_profile, before.icc_profile);
++}
++
++#[test]
++fn alpha_padding_and_jpeg_matte_are_visible_in_decoded_output() {
++    let doc = document(8, 4);
++    let mut st = lossless();
++    st.width = Some(8);
++    st.height = Some(8);
++    st.fit = Fit::Pad;
++    let padded = run(&doc, &st);
++    assert_eq!(padded.after_rgba[3], 0);
++    assert_eq!(padded.width, padded.height);
++    st.format = Format::Jpeg;
++    st.mode = Mode::Optimized;
++    st.matte = [255, 255, 255];
++    let jpeg = run(&doc, &st);
++    assert_eq!(jpeg.after_rgba[3], 255);
++    assert!(jpeg.after_rgba[0] > 240);
++    assert!(jpeg.after_rgba[1] > 240);
++    let centre = (4 * 8 + 4) * 4;
++    assert!(jpeg.after_rgba[centre] < 160, "the matte must not cover the image");
++    assert!(jpeg.after_rgba[centre + 2] > jpeg.after_rgba[centre], "the image's colour remains visible");
++    st.format = Format::Png;
++    st.mode = Mode::Lossless;
++    st.transparency = false;
++    let opaque = run(&doc, &st);
++    assert_eq!(opaque.after_rgba[centre + 3], 255);
++    for channel in 0..3 {
++        let source = u32::from(padded.after_rgba[centre + channel]);
++        let alpha = u32::from(padded.after_rgba[centre + 3]);
++        let expected = ((source * alpha + 255 * (255 - alpha)) as f32 / 255.0).round() as u8;
++        assert!(opaque.after_rgba[centre + channel].abs_diff(expected) <= 1, "matte channel{channel}");
++    }
++}
++
++#[test]
++fn exact_size_and_impossible_target_are_reported_without_hiding_failure() {
++    let doc = document(19, 13);
++    let mut st = lossless();
++    st.max_bytes = Some(1);
++    let out = run(&doc, &st);
++    assert!(!out.target_met);
++    assert!(out.bytes.len() > 1);
++    assert_eq!(out.report()["bytes"], out.bytes.len());
++    assert!(out.warnings.iter().any(|v| v.contains("could not be met")));
++}
++
++#[test]
++fn lossless_webp_matches_prepared_pixels_and_jpeg_never_claims_lossless() {
++    let doc = document(9, 7);
++    let mut st = lossless();
++    st.format = Format::Webp;
++    let output = run(&doc, &st);
++    assert_eq!(output.before_rgba, output.after_rgba);
++    st.format = Format::Jpeg;
++    assert!(st.validate().is_err());
++}
++
++#[test]
++fn cancellation_and_bad_dimensions_stop_before_render() {
++    let doc = document(3, 2);
++    let cancel = || true;
++    assert!(matches!(encode(&doc, &lossless(), Builtin::Srgb.profile(), &Interrupt::cancel_only(&cancel)), Err(EngineError::Cancelled)));
++    let mut st = lossless();
++    st.width = Some(u32::MAX);
++    assert!(st.validate().is_err());
++    assert!(settings_from_params(&json!({"settings":{"quality":0}})).is_err());
++    assert!(settings_from_params(&json!({"settings":{"allowUpscale":"yes"}})).is_err());
++    assert!(settings_from_params(&json!({"overwrite":"yes"})).is_err());
++}
++
++#[test]
++fn exclusive_export_keeps_existing_file_and_open_sources_safe() {
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("export.png");
++    let mut session = crate::session();
++    let doc = document(4, 3);
++    let output = run(&doc, &lossless());
++    session.add_document(doc, None);
++    let path = path.to_str().unwrap();
++    write_encoded(&session, path, &output, false).unwrap();
++    let original = std::fs::read(path).unwrap();
++    assert!(write_encoded(&session, path, &output, false).is_err());
++    assert_eq!(std::fs::read(path).unwrap(), original);
++    session.active_mut().unwrap().path = Some(path.into());
++    assert!(write_encoded(&session, path, &output, true).is_err());
++    assert_eq!(std::fs::read(path).unwrap(), original);
++}
++
++#[test]
++fn settings_preset_patch_is_strict_and_retains_explicit_original_dimensions() {
++    let settings =
++        settings_from_params(&json!({"preset":"instagram-square","settings":{"format":"png","mode":"lossless","width":null,"height":null,"fit":"fit"}}))
++            .unwrap();
++    assert_eq!(settings.format, Format::Png);
++    assert_eq!(settings.width, None);
++    assert!(settings_from_params(&json!({"settings":{"formatt":"png"}})).is_err());
++}
++
++#[test]
++fn original_png_preserves_native_sixteen_bit_samples() {
++    let mut session = crate::session();
++    session.add_document(document(7, 5), None);
++    session.execute("image.mode.bits16", json!({})).unwrap();
++    fill_fixture(&mut session, [0.12345, 0.34567, 0.56789, 1.0]);
++    let doc = &session.active().unwrap().doc;
++    let expected = photocraft_io::export_flat(doc, photocraft_codecs::Format::Png, &photocraft_io::ExportOptions::default()).unwrap();
++    let actual = run(doc, &lossless());
++    let expected = photocraft_codecs::decode(&expected.bytes).unwrap();
++    let actual = photocraft_codecs::decode(&actual.bytes).unwrap();
++    assert_eq!(actual.sample_type(), CodecSample::U16);
++    assert_eq!(actual.data(), expected.data());
++}
++
++#[test]
++fn floating_point_and_gray_exports_match_native_flat_export() {
++    for gray in [false, true] {
++        let mut session = crate::session();
++        session.add_document(document(7, 5), None);
++        if gray {
++            session.execute("image.mode.grayscale", json!({})).unwrap();
++        }
++        session.execute("image.mode.bits32", json!({})).unwrap();
++        fill_fixture(&mut session, [0.21404114, 0.21404114, 0.21404114, 1.0]);
++        let doc = &session.active().unwrap().doc;
++        let expected = photocraft_io::export_flat(doc, photocraft_codecs::Format::Png, &photocraft_io::ExportOptions::default()).unwrap();
++        let profile = crate::color_cmds::document_profile(doc);
++        let actual = encode(doc, &lossless(), &profile, &Interrupt::NONE).unwrap();
++        let expected = photocraft_codecs::decode(&expected.bytes).unwrap().convert(ChannelLayout::Rgba, CodecSample::U8);
++        let actual = photocraft_codecs::decode(&actual.bytes).unwrap().convert(ChannelLayout::Rgba, CodecSample::U8);
++        assert_eq!(actual.data(), expected.data(), "gray={gray}");
++    }
++}
++
++#[test]
++fn cmyk_conversion_matches_existing_per_layer_export_order() {
++    let mut session = crate::session();
++    session.add_document(document(13, 9), None);
++    session.execute("layer.new.layer", json!({})).unwrap();
++    fill_fixture(&mut session, [0.7, 0.2, 0.4, 1.0]);
++    session.execute("layer.setProps", json!({"opacity":0.65,"blend":"multiply"})).unwrap();
++    session.execute("image.mode.cmyk", json!({})).unwrap();
++    let source = session.active().unwrap().doc.clone();
++    let profile = crate::color_cmds::document_profile(&source);
++    let actual = encode(&source, &Settings { format: Format::Png, mode: Mode::Lossless, ..Settings::default() }, &profile, &Interrupt::NONE).unwrap();
++    let mut reference = (*source).clone();
++    crate::color_cmds::convert_document_from(&mut reference, &profile, Builtin::Srgb.profile(), Intent::Perceptual, true).unwrap();
++    let expected = photocraft_io::export_flat(&reference, photocraft_codecs::Format::Png, &photocraft_io::ExportOptions::default()).unwrap();
++    let expected = photocraft_codecs::decode(&expected.bytes).unwrap().convert(ChannelLayout::Rgba, CodecSample::U8);
++    let actual = photocraft_codecs::decode(&actual.bytes).unwrap().convert(ChannelLayout::Rgba, CodecSample::U8);
++    assert_eq!(actual.data(), expected.data());
++}
++
++#[test]
++fn a_closed_snapshot_source_is_still_protected() {
++    let dir = tempfile::tempdir().unwrap();
++    let source = dir.path().join("source.png");
++    std::fs::write(&source, b"source remains unchanged").unwrap();
++    let output = encode_snapshot(&document(4, 3), &lossless(), Builtin::Srgb.profile(), &Interrupt::NONE, None, Some(&source)).unwrap();
++    let session = crate::session();
++    assert!(write_encoded(&session, source.to_str().unwrap(), &output, true).is_err());
++    assert_eq!(std::fs::read(&source).unwrap(), b"source remains unchanged");
++}
++
++#[test]
++fn relative_automation_save_paths_and_hard_links_are_protected_in_their_write_root() {
++    let root = tempfile::tempdir().unwrap();
++    let source = root.path().join("Source.png");
++    let alias = root.path().join("Alias.png");
++    std::fs::write(&source, b"original").unwrap();
++    std::fs::hard_link(&source, &alias).unwrap();
++    let mut session = crate::session();
++    session.add_document(document(4, 3), Some("Source.png".into()));
++    let mut result = run(&session.active().unwrap().doc, &lossless());
++    assert!(validate_destination_in(&session, source.to_str().unwrap(), &result, root.path()).is_err());
++    assert!(validate_destination_in(&session, alias.to_str().unwrap(), &result, root.path()).is_err());
++    assert!(validate_destination_in(&session, root.path().join("New.png").to_str().unwrap(), &result, root.path()).is_ok());
++    result.source_path = Some("Source.png".into());
++    let empty = crate::session();
++    assert!(validate_destination_in(&empty, alias.to_str().unwrap(), &result, root.path()).is_err());
++    assert_eq!(std::fs::read(source).unwrap(), b"original");
++}
++
++fn transparent_profile_fixture(mode: ColorMode, profile: &Profile) -> Document {
++    let mut document = Document::new("Generated colour-profile fixture", Size::new(3, 2), mode, SampleType::U8);
++    document.layers.push(Layer::raster("Transparent", document.pixel_format()));
++    document.icc_profile = Some(profile.to_bytes());
++    document
++}
++
++/// Decode the actual file and honour its embedded profile independently of the UI preview.
++fn managed_srgb_pixel(bytes: &[u8]) -> [u8; 3] {
++    let image = photocraft_codecs::decode(bytes).unwrap();
++    let profile = Profile::parse(image.icc.as_deref().unwrap()).unwrap();
++    let rgba = image.convert(ChannelLayout::Rgba, CodecSample::U8);
++    let mut input = [0.0; 3];
++    for (sample, value) in input.iter_mut().zip(&rgba.data()[..3]) {
++        *sample = f32::from(*value) / 255.0;
++    }
++    let channels = if profile.color_space == craft_cms::ColorSpace::Gray { 1 } else { 3 };
++    let transform = Transform::new(&profile, Builtin::Srgb.profile(), Intent::RelativeColorimetric, true).unwrap();
++    let mut output = [0.0; 16];
++    transform.eval(&input[..channels], &mut output).unwrap();
++    [output[0], output[1], output[2]].map(|sample| (sample.clamp(0.0, 1.0) * 255.0).round() as u8)
++}
++
++#[test]
++fn retained_rgb_profile_mattes_match_the_srgb_picker_in_managed_output() {
++    for builtin in [Builtin::DisplayP3, Builtin::AdobeRgbCompat] {
++        let profile = builtin.profile();
++        let document = transparent_profile_fixture(ColorMode::Rgb, profile);
++        let original_profile = document.icc_profile.clone();
++        for matte in [[40, 150, 220], [128; 3], [255; 3]] {
++            let settings = Settings { transparency: false, matte, ..lossless() };
++            let encoded = encode(&document, &settings, profile, &Interrupt::NONE).unwrap();
++            let managed = managed_srgb_pixel(&encoded.bytes);
++            assert!(managed.iter().zip(matte).all(|(actual, chosen)| actual.abs_diff(chosen) <= 2), "{builtin:?} {matte:?} became {managed:?}");
++            let decoded = photocraft_codecs::decode(&encoded.bytes).unwrap();
++            assert!(Profile::parse(decoded.icc.as_deref().unwrap()).unwrap().same_bytes(profile), "the image's RGB profile is retained");
++        }
++        assert_eq!(document.icc_profile, original_profile);
++        assert_eq!(document.mode, ColorMode::Rgb);
++        assert_eq!(document.layers[0].surface().unwrap().tile_count(), 0, "the transparent source is unchanged");
++    }
++}
++
++#[test]
++fn grayscale_coloured_matte_becomes_rgb_without_mutating_the_source() {
++    let profile = Builtin::DotGain20Compat.profile();
++    let document = transparent_profile_fixture(ColorMode::Grayscale, profile);
++    let original_profile = document.icc_profile.clone();
++    let matte = [220, 65, 145];
++    let encoded = encode(&document, &Settings { transparency: false, matte, ..lossless() }, profile, &Interrupt::NONE).unwrap();
++    let decoded = photocraft_codecs::decode(&encoded.bytes).unwrap();
++    assert!(decoded.layout().is_rgb(), "a coloured matte needs an RGB output");
++    let managed = managed_srgb_pixel(&encoded.bytes);
++    assert!(managed.iter().zip(matte).all(|(actual, chosen)| actual.abs_diff(chosen) <= 1), "{matte:?} became {managed:?}");
++    assert!(encoded.warnings.iter().any(|warning| warning.contains("grayscale export copy to RGB")));
++    assert_eq!(document.mode, ColorMode::Grayscale);
++    assert_eq!(document.icc_profile, original_profile);
++    assert_eq!(document.layers[0].surface().unwrap().tile_count(), 0);
++}
++
++#[test]
++fn grayscale_neutral_matte_keeps_the_profile_and_matches_the_srgb_picker() {
++    let profile = Builtin::DotGain20Compat.profile();
++    let document = transparent_profile_fixture(ColorMode::Grayscale, profile);
++    for matte in [[128; 3], [255; 3], [0; 3]] {
++        let encoded = encode(&document, &Settings { transparency: false, matte, ..lossless() }, profile, &Interrupt::NONE).unwrap();
++        let decoded = photocraft_codecs::decode(&encoded.bytes).unwrap();
++        assert!(decoded.layout().is_gray());
++        let managed = managed_srgb_pixel(&encoded.bytes);
++        assert!(managed.iter().zip(matte).all(|(actual, chosen)| actual.abs_diff(chosen) <= 2), "{matte:?} became {managed:?}");
++        assert!(Profile::parse(decoded.icc.as_deref().unwrap()).unwrap().same_bytes(profile));
++    }
++}
++
++#[test]
++fn save_as_uses_the_current_asset_folder_and_protects_both_snapshot_identities() {
++    fn require_current_asset_scope(command: &str, _: &Value) -> Result<()> {
++        if command == "edit.profileInfo" {
++            let linked = crate::doc_path::resolve("asset.png").map_err(other)?;
++            let image = photocraft_codecs::decode(&std::fs::read(linked).map_err(other)?).map_err(other)?;
++            if image.data().get(..3) != Some(&[0, 0, 255]) {
++                return Err(bad("The current save folder's blue asset was not selected."));
++            }
++        }
++        Ok(())
++    }
++    let root = tempfile::tempdir().unwrap();
++    let original = root.path().join("Original");
++    let current = root.path().join("Current");
++    std::fs::create_dir(&original).unwrap();
++    std::fs::create_dir(&current).unwrap();
++    for (folder, rgb) in [(&original, [255, 0, 0]), (&current, [0, 0, 255])] {
++        let image = photocraft_codecs::Image::from_u8(1, 1, ChannelLayout::Rgb, rgb.to_vec()).unwrap();
++        let bytes = photocraft_codecs::encode(&image, photocraft_codecs::Format::Png, &Default::default()).unwrap();
++        std::fs::write(folder.join("asset.png"), bytes).unwrap();
++    }
++    let origin = original.join("Design.png");
++    let saved = current.join("Design.png");
++    std::fs::write(&origin, b"original source").unwrap();
++    std::fs::write(&saved, b"saved source").unwrap();
++    let alias = original.join("Alias.png");
++    std::fs::hard_link(&origin, &alias).unwrap();
++    let mut source = document(3, 2);
++    source.icc_profile = None;
++    let mut session = crate::session();
++    session.add_document(source, Some(origin.to_string_lossy().into_owned()));
++    session.saved_to("Current/Design.png".into());
++    session.authorize = Some(require_current_asset_scope);
++    let encoded = encode_for_session_with_base(&session, &json!({"settings":lossless()}), Some(root.path())).unwrap();
++    assert_eq!(encoded.source_path.as_deref(), Some(saved.as_path()));
++    assert_eq!(encoded.source_origin.as_deref(), Some(origin.as_path()));
++    let state = session.active().unwrap();
++    assert_eq!(state.path.as_deref(), Some("Current/Design.png"));
++    assert_eq!(state.source_path.as_deref(), origin.to_str());
++    assert!(state.doc.icc_profile.is_none());
++    // Even after the document is closed, neither save identity nor an origin alias may be overwritten.
++    let empty = crate::session();
++    for protected in [&origin, &saved, &alias] {
++        assert!(validate_destination_in(&empty, protected.to_str().unwrap(), &encoded, root.path()).is_err());
++    }
++    assert_eq!(std::fs::read(&origin).unwrap(), b"original source");
++    assert_eq!(std::fs::read(&saved).unwrap(), b"saved source");
++}
+diff --git a/crates/engine/src/install/command_ids.txt b/crates/engine/src/install/command_ids.txt
+index 1b4b91c..ab6e005 100644
+--- a/crates/engine/src/install/command_ids.txt
++++ b/crates/engine/src/install/command_ids.txt
+@@ -937,0 +938,2 @@ file.export.quickExport
++file.export.social
++file.export.socialPresets
 diff --git a/crates/engine/tests/it/smart_duplicates.rs b/crates/engine/tests/it/smart_duplicates.rs
 index dd9f2c7..be2353f 100644
 --- a/crates/engine/tests/it/smart_duplicates.rs
@@ -4722,6 +6223,12 @@ index 10e52ff..2fb30d0 100644
 @@ -389 +389 @@ fn layer_bands_end_on_tile_rows_and_cover_the_layer() {
 -    assert_eq!(band_rows(0, 2000, 8000), vec![(0, 2000)]);
 +    assert_eq!(row_bands(0, 2000, layer_band_height(8000)), vec![(0, 2000)]);
+diff --git a/crates/ui-egui/Cargo.toml b/crates/ui-egui/Cargo.toml
+index 14a0066..594cb17 100644
+--- a/crates/ui-egui/Cargo.toml
++++ b/crates/ui-egui/Cargo.toml
+@@ -10,0 +11 @@ workspace = true
++plugincraft = []
 diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
 index 50fed6c..5a44508 100644
 --- a/crates/ui-egui/src/app.rs
@@ -4938,7 +6445,7 @@ index 8341195..41e1758 100644
 @@ -56,0 +57 @@ mod params;
 +mod plugincraft;
 diff --git a/crates/ui-egui/src/control/dispatch.rs b/crates/ui-egui/src/control/dispatch.rs
-index 6ea6d9e..f4bb1a0 100644
+index 6ea6d9e..e89045d 100644
 --- a/crates/ui-egui/src/control/dispatch.rs
 +++ b/crates/ui-egui/src/control/dispatch.rs
 @@ -6,0 +7 @@ use super::params::{
@@ -4950,7 +6457,58 @@ index 6ea6d9e..f4bb1a0 100644
 +    if let Some(outcome) = plugincraft::execute(app, ctx, req, id, &mut params, wait) {
 +        return outcome;
 +    }
-@@ -1407,8 +1411,22 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+@@ -182,0 +187,11 @@ fn execute_command(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRe
++    if id == "file.export.social" {
++        if req.method == "engine.execute" {
++            return export_social(app, &params);
++        }
++        // Opening the hosted form performs no file access. Its eventual interactive Save
++        // uses the native picker; parameterized automation exports use the scoped path above.
++        #[cfg(feature = "plugincraft")]
++        if req.method == "ui.menu.invoke" && params.as_object().is_some_and(|fields| fields.is_empty()) {
++            return run_waiting(app, wait, |app| crate::menus::invoke(app, ctx, id, params));
++        }
++    }
+@@ -209,0 +225,38 @@ fn execute_command(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRe
++fn export_social(app: &mut PhotocraftApp, params: &Value) -> Reply {
++    if app.ui.transform.is_some() {
++        return err(tl!("Apply or cancel the current transform before exporting."));
++    }
++    let mut run = || -> Result<Value, String> {
++        photocraft_engine::social_export::settings_from_params(params).map_err(|error| error.to_string())?;
++        let path = params.get("path").and_then(Value::as_str);
++        let overwrite = params.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
++        if path.is_some() {
++            let configured = if overwrite { app.services.automation_write.is_some() } else { app.services.automation_write_new.is_some() };
++            if !configured {
++                return Err("automation write authority is not configured".into());
++            }
++        }
++        let encoded = photocraft_engine::social_export::encode_for_session_with_base(&app.session, params, app.services.automation_write_root.as_deref())
++            .map_err(|error| error.to_string())?;
++        let mut report = encoded.report();
++        if let Some(path) = path {
++            let target = app.services.automation_write_root.as_ref().map_or_else(|| std::path::PathBuf::from(path), |root| root.join(path));
++            if let Some(source_base) = app.services.automation_write_root.as_ref() {
++                photocraft_engine::social_export::validate_destination_in(&app.session, &target.to_string_lossy(), &encoded, source_base)
++                    .map_err(|error| error.to_string())?;
++            } else {
++                photocraft_engine::social_export::validate_destination(&app.session, &target.to_string_lossy(), &encoded).map_err(|error| error.to_string())?;
++            }
++            let writer = if overwrite { app.services.automation_write.as_mut() } else { app.services.automation_write_new.as_mut() }
++                .ok_or("automation write authority is not configured")?;
++            writer(path, &encoded.bytes)?;
++            report["path"] = json!(path);
++        }
++        Ok(report)
++    };
++    match run() {
++        Ok(value) => ok(value),
++        Err(error) => err(error),
++    }
++}
++
+@@ -1407,8 +1460,22 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
 -        "app.open" => match str_param(p, "path") {
 -            Some(path) => match p.get("approveHighMemory") {
 -                None | Some(Value::Null) => app_open(app, path, false),
@@ -4981,12 +6539,12 @@ index 6ea6d9e..f4bb1a0 100644
 +            };
 +            if guard.is_some() { plugincraft::reply_state(app, ctx, outcome) } else { outcome }
 +        }
-@@ -1416,0 +1435,4 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+@@ -1416,0 +1484,4 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
 +                let guard = match Guard::read(ctx, p) {
 +                    Ok(guard) => guard,
 +                    Err(error) => return Some(err(error)),
 +                };
-@@ -1419,2 +1441,7 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+@@ -1419,2 +1490,7 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
 -                    // Saving bypasses `menus::invoke`: a Type box drag in progress applies its box first.
 -                    crate::type_box_preview::end_drag(app);
 +                    if let Some(guard) = guard {
@@ -4996,20 +6554,37 @@ index 6ea6d9e..f4bb1a0 100644
 +                        // Direct saves bypass `menus::invoke`, where the box would be applied first.
 +                        crate::type_box_preview::end_drag(app);
 +                    }
-@@ -1437,2 +1464,2 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+@@ -1437,2 +1513,2 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
 -fn app_open(app: &mut PhotocraftApp, path: &str, approved: bool) -> Reply {
 -    if let Some(outcome) = open_pcraft_directory(app, path) {
 +fn app_open(app: &mut PhotocraftApp, path: &str, approved: bool, record_recent: bool) -> Reply {
 +    if let Some(outcome) = open_pcraft_directory(app, path, record_recent) {
-@@ -1450 +1477 @@ fn app_open(app: &mut PhotocraftApp, path: &str, approved: bool) -> Reply {
+@@ -1450,6 +1526,8 @@ fn app_open(app: &mut PhotocraftApp, path: &str, approved: bool) -> Reply {
 -            let recent = automation_location(app, path);
-+            let recent = if record_recent { automation_location(app, path) } else { None };
-@@ -1472 +1499 @@ fn automation_location(app: &PhotocraftApp, path: &str) -> Option<String> {
+-            app.opened_from_listed(path, recent.as_deref());
+-            if let Some(state) = app.session.active_mut()
+-                && state.path.is_some()
+-            {
+-                state.path = save_path;
++            let origin = automation_location(app, path);
++            let recent = if record_recent { origin.as_deref() } else { None };
++            app.opened_from_listed(path, recent);
++            if let Some(state) = app.session.active_mut() {
++                state.source_path = origin.or_else(|| state.source_path.clone());
++                if state.path.is_some() {
++                    state.path = save_path;
++                }
+@@ -1472 +1550 @@ fn automation_location(app: &PhotocraftApp, path: &str) -> Option<String> {
 -fn open_pcraft_directory(app: &mut PhotocraftApp, path: &str) -> Option<Reply> {
 +fn open_pcraft_directory(app: &mut PhotocraftApp, path: &str, record_recent: bool) -> Option<Reply> {
-@@ -1482 +1509 @@ fn open_pcraft_directory(app: &mut PhotocraftApp, path: &str) -> Option<Reply> {
+@@ -1479,0 +1558,4 @@ fn open_pcraft_directory(app: &mut PhotocraftApp, path: &str) -> Option<Reply> {
++            let origin = automation_location(app, path);
++            if let Some(state) = app.session.active_mut() {
++                state.source_path = origin.clone();
++            }
+@@ -1482 +1564 @@ fn open_pcraft_directory(app: &mut PhotocraftApp, path: &str) -> Option<Reply> {
 -            if let Some(recent) = automation_location(app, path) {
-+            if record_recent && let Some(recent) = automation_location(app, path) {
++            if record_recent && let Some(recent) = origin {
 diff --git a/crates/ui-egui/src/control/inspect.rs b/crates/ui-egui/src/control/inspect.rs
 index 32718cc..c24ebe1 100644
 --- a/crates/ui-egui/src/control/inspect.rs
@@ -5447,7 +7022,7 @@ index 0000000..beb0ed8
 +    outcome
 +}
 diff --git a/crates/ui-egui/src/control/tests.rs b/crates/ui-egui/src/control/tests.rs
-index 0c58434..52f7384 100644
+index 0c58434..775145b 100644
 --- a/crates/ui-egui/src/control/tests.rs
 +++ b/crates/ui-egui/src/control/tests.rs
 @@ -53,0 +54,327 @@ fn top_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) -> Value {
@@ -5778,6 +7353,89 @@ index 0c58434..52f7384 100644
 +    assert_eq!(app.session.documents()[0].revision, source);
 +}
 +
+@@ -589,0 +917,16 @@ fn engine_execute_runs_with_defaults_but_menu_invoke_opens_the_dialog() {
++#[test]
++fn social_export_refuses_an_uncommitted_visible_transform() {
++    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
++    let ctx = app.ctx().clone();
++    app.run("file.new", json!({"width":32,"height":24})).unwrap();
++    app.run("edit.fill", json!({"color":"#4080c0"})).unwrap();
++    crate::menus::invoke(&mut app, &ctx, "edit.freeTransform", json!({})).unwrap();
++    assert!(app.ui.transform.is_some());
++    let before = app.session.active().unwrap().revision;
++    let result = call(&mut app, &ctx, "engine.execute", json!({"command":"file.export.social","params":{"settings":{"format":"png","mode":"lossless"}}}));
++    assert_eq!(result["ok"], false, "{result}");
++    assert!(result["error"].as_str().unwrap().contains("transform"), "{result}");
++    assert!(app.ui.transform.is_some());
++    assert_eq!(app.session.active().unwrap().revision, before);
++}
++
+diff --git a/crates/ui-egui/src/dialogs.rs b/crates/ui-egui/src/dialogs.rs
+index 90b792e..aee8e2e 100644
+--- a/crates/ui-egui/src/dialogs.rs
++++ b/crates/ui-egui/src/dialogs.rs
+@@ -557,0 +558,2 @@ pub(crate) const TAKERS: &[fn(&mut PhotocraftApp, &egui::Context)] = &[
++    #[cfg(all(feature = "plugincraft", not(target_arch = "wasm32")))]
++    crate::social_export_ui::take,
+@@ -594,0 +597,2 @@ pub fn run(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
++    #[cfg(all(feature = "plugincraft", not(target_arch = "wasm32")))]
++    crate::social_export_ui::feed(app, ui.ctx());
+@@ -697,0 +702,4 @@ pub fn open_command_dialog(app: &mut PhotocraftApp, command: &str, label: &str)
++    #[cfg(all(feature = "plugincraft", not(target_arch = "wasm32")))]
++    if command == crate::social_export_ui::COMMAND {
++        return crate::social_export_ui::open(app);
++    }
+diff --git a/crates/ui-egui/src/dialogs/export_dialog.rs b/crates/ui-egui/src/dialogs/export_dialog.rs
+index a778e6b..1c71f90 100644
+--- a/crates/ui-egui/src/dialogs/export_dialog.rs
++++ b/crates/ui-egui/src/dialogs/export_dialog.rs
+@@ -541 +541 @@ fn source_document(app: &PhotocraftApp, f: &Map<String, Value>) -> Result<Arc<Do
+-fn effective_source_profile(app: &PhotocraftApp, doc: &Document) -> Arc<Profile> {
++pub(crate) fn effective_source_profile(app: &PhotocraftApp, doc: &Document) -> Arc<Profile> {
+diff --git a/crates/ui-egui/src/file_open.rs b/crates/ui-egui/src/file_open.rs
+index c40cb77..95338d0 100644
+--- a/crates/ui-egui/src/file_open.rs
++++ b/crates/ui-egui/src/file_open.rs
+@@ -305,0 +306,3 @@ impl PhotocraftApp {
++        if let Some(st) = self.session.active_mut() {
++            st.source_path = Some(path.to_owned());
++        }
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 42ce93d..0771069 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -36,0 +37,2 @@ mod file_info_ui;
++#[cfg(all(feature = "plugincraft", not(target_arch = "wasm32")))]
++mod social_export_ui;
+diff --git a/crates/ui-egui/src/menu_catalog.rs b/crates/ui-egui/src/menu_catalog.rs
+index 3651eed..f7cf177 100644
+--- a/crates/ui-egui/src/menu_catalog.rs
++++ b/crates/ui-egui/src/menu_catalog.rs
+@@ -23,0 +24,2 @@ pub static CATALOG: &[(&[&str], &str, Option<&str>, &str)] = &[
++    #[cfg(all(feature = "plugincraft", not(target_arch = "wasm32")))]
++    (&["File", "Export"], "Export for Social & Web…", None, "file.export.social"),
+diff --git a/crates/ui-egui/src/menus/export_submenu_separator_tests.rs b/crates/ui-egui/src/menus/export_submenu_separator_tests.rs
+index 235f00e..1480920 100644
+--- a/crates/ui-egui/src/menus/export_submenu_separator_tests.rs
++++ b/crates/ui-egui/src/menus/export_submenu_separator_tests.rs
+@@ -18 +18,7 @@ fn export_preferences_is_alone_between_separators() {
+-    assert_eq!(ids[..at - 1], ["file.export.quickExportAsPng", "file.export.exportAs"], "the first group keeps Quick Export and Export As: {ids:?}");
++    let expected = [
++        "file.export.quickExportAsPng",
++        "file.export.exportAs",
++        #[cfg(all(feature = "plugincraft", not(target_arch = "wasm32")))]
++        "file.export.social",
++    ];
++    assert_eq!(ids[..at - 1], expected, "the first group keeps the export actions in order: {ids:?}");
+diff --git a/crates/ui-egui/src/menus/invoke.rs b/crates/ui-egui/src/menus/invoke.rs
+index f8d93e7..3a8b241 100644
+--- a/crates/ui-egui/src/menus/invoke.rs
++++ b/crates/ui-egui/src/menus/invoke.rs
+@@ -700,0 +701,4 @@ fn invoke_export_command(app: &mut PhotocraftApp, id: &str, params: &Value) -> R
++        #[cfg(all(feature = "plugincraft", not(target_arch = "wasm32")))]
++        "file.export.social" if params.is_null() || params.as_object().is_some_and(|p| p.is_empty()) => {
++            Some(Ok(dialog_reply(crate::social_export_ui::open(app)?)))
++        }
 diff --git a/crates/ui-egui/src/menus/native_menu.rs b/crates/ui-egui/src/menus/native_menu.rs
 index fa2cadc..8e8a6e6 100644
 --- a/crates/ui-egui/src/menus/native_menu.rs
@@ -5889,6 +7547,15 @@ index 3efd60f..81cad9a 100644
 +    assert!(!marker.exists());
 +}
 +
+diff --git a/crates/ui-egui/src/menus/state.rs b/crates/ui-egui/src/menus/state.rs
+index 9895578..f974660 100644
+--- a/crates/ui-egui/src/menus/state.rs
++++ b/crates/ui-egui/src/menus/state.rs
+@@ -49,0 +50,4 @@ pub fn is_enabled(app: &PhotocraftApp, id: &str) -> bool {
++    #[cfg(all(feature = "plugincraft", not(target_arch = "wasm32")))]
++    if id == crate::social_export_ui::COMMAND {
++        return app.session.active().is_some() && app.ui.transform.is_none();
++    }
 diff --git a/crates/ui-egui/src/panels/panel_docking.rs b/crates/ui-egui/src/panels/panel_docking.rs
 index 21bb2e3..fb8d725 100644
 --- a/crates/ui-egui/src/panels/panel_docking.rs
@@ -5916,4 +7583,1182 @@ index 21bb2e3..fb8d725 100644
 +        })
 +        .sum()
 +}
++
+diff --git a/crates/ui-egui/src/services.rs b/crates/ui-egui/src/services.rs
+index b337077..b516b16 100644
+--- a/crates/ui-egui/src/services.rs
++++ b/crates/ui-egui/src/services.rs
+@@ -357,0 +358,3 @@ pub struct AutomationServices {
++    pub write_new: Option<AutomationWriteFn>,
++    /// Identity-check base only; writes must still use the capability-scoped callbacks.
++    pub write_root: Option<std::path::PathBuf>,
+@@ -567,0 +571,3 @@ pub struct Services {
++    /// Publish an export beneath the granted write root without replacing an occupied path.
++    pub automation_write_new: Option<AutomationWriteFn>,
++    pub automation_write_root: Option<std::path::PathBuf>,
+@@ -690,0 +697,2 @@ impl Services {
++        self.automation_write_new = a.write_new;
++        self.automation_write_root = a.write_root;
+diff --git a/crates/ui-egui/src/social_export_ui.rs b/crates/ui-egui/src/social_export_ui.rs
+new file mode 100644
+index 0000000..e18d59f
+--- /dev/null
++++ b/crates/ui-egui/src/social_export_ui.rs
+@@ -0,0 +1,1150 @@
++//! PluginCraft's social/web exporter. The dialog owns an immutable full-document snapshot;
++//! preview work never changes the session, and Save writes the exact bytes shown here.
++
++use std::sync::{
++    Arc, Mutex,
++    atomic::{AtomicBool, AtomicU32, Ordering},
++};
++use std::time::{Duration, Instant};
++
++use craft::cms::Profile;
++use craft::ui::buttons::Button;
++use craft::ui::choice::{Checkbox, Segmented, Swatch};
++use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
++use craft::ui::dialog::{DialogId, DialogResult, DialogStack, HeldOk, StackDialog, dialog_id};
++use craft::ui::form::{Field, FieldDecimals, SliderField};
++use craft::ui::patterns::form_dialogs::{DialogFields, FormDialog};
++use craft::ui::pickers::Select;
++use craft::ui::runtime::access::{Politeness, announce};
++use craft::ui::runtime::memory::{SaveKey, saved_value, set_saved_value};
++use craft::ui::runtime::requests::ColorRequest;
++use craft::ui::sections::Section;
++use craft::ui::text::NumberField;
++use photocraft_doc::{DocId, Document};
++use photocraft_engine::social_export::{self, EncodedExport, Fit, Format, Mode, Settings};
++use photocraft_raster::Interrupt;
++use serde::{Deserialize, Serialize};
++use serde_json::{Value, json};
++
++use crate::PhotocraftApp;
++
++pub(crate) const COMMAND: &str = "file.export.social";
++const REMEMBER: SaveKey = SaveKey::new("plugincraft.socialExport.settings");
++
++#[derive(Clone, Default, Deserialize, Serialize)]
++struct Remembered {
++    preset: String,
++    settings: Settings,
++}
++
++type EncodeResult = Arc<Mutex<Option<Result<EncodedExport, String>>>>;
++
++struct Job {
++    generation: u64,
++    cancel: Arc<AtomicBool>,
++    progress: Arc<AtomicU32>,
++    result: EncodeResult,
++}
++
++impl Drop for Job {
++    fn drop(&mut self) {
++        self.cancel.store(true, Ordering::Relaxed);
++    }
++}
++
++struct SocialExportDialog {
++    document: DocId,
++    revision: u64,
++    source: Arc<Document>,
++    location: SourceLocation,
++    profile: Arc<Profile>,
++    authorize: Option<fn(&str, &Value) -> photocraft_engine::Result<()>>,
++    settings: Settings,
++    preset: String,
++    generation: u64,
++    dirty_since: Instant,
++    job: Option<Job>,
++    result: Option<Arc<EncodedExport>>,
++    before: Option<egui::TextureHandle>,
++    after: Option<egui::TextureHandle>,
++    show_before: bool,
++    actual_pixels: bool,
++    texture_actual: bool,
++    narrow_settings: bool,
++    paused: bool,
++    stale: bool,
++    source_closed: bool,
++    refresh_requested: bool,
++    color_request: Option<ColorRequest>,
++    color_picking: bool,
++    save_requested: bool,
++    picking: bool,
++    error: Option<String>,
++    success: Option<String>,
++}
++
++impl SocialExportDialog {
++    fn ready(&self) -> bool {
++        self.result.is_some() && self.job.is_none() && !self.stale && !self.source_closed && !self.picking
++    }
++
++    fn preset_modified(&self) -> bool {
++        social_export::presets().iter().find(|preset| preset.id == self.preset).is_some_and(|preset| preset.settings() != self.settings)
++    }
++
++    fn changed(&mut self) {
++        self.generation = self.generation.wrapping_add(1);
++        self.dirty_since = Instant::now();
++        self.result = None;
++        self.before = None;
++        self.after = None;
++        self.paused = false;
++        self.error = None;
++        self.success = None;
++        self.actual_pixels = false;
++        self.texture_actual = false;
++        if let Some(job) = &self.job {
++            job.cancel.store(true, Ordering::Relaxed);
++        }
++    }
++
++    fn cancel_job(&mut self) {
++        if let Some(job) = &self.job {
++            job.cancel.store(true, Ordering::Relaxed);
++        }
++        self.paused = true;
++    }
++
++    fn poll(&mut self, ctx: &egui::Context) {
++        if let Some(job) = &self.job {
++            let done = job.result.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
++            if let Some(done) = done {
++                let current = job.generation == self.generation && !job.cancel.load(Ordering::Relaxed);
++                self.job = None;
++                if current {
++                    match done.and_then(|result| {
++                        let count = usize::try_from(result.preview_width)
++                            .ok()
++                            .and_then(|w| usize::try_from(result.preview_height).ok().and_then(|h| w.checked_mul(h)))
++                            .and_then(|pixels| pixels.checked_mul(4));
++                        if result.preview_width == 0
++                            || result.preview_height == 0
++                            || count != Some(result.before_rgba.len())
++                            || count != Some(result.after_rgba.len())
++                        {
++                            return Err(tl!("The encoder returned an invalid preview. Try another format.").to_string());
++                        }
++                        Ok(result)
++                    }) {
++                        Ok(result) => {
++                            let size = [result.preview_width as usize, result.preview_height as usize];
++                            self.before = Some(ctx.load_texture(
++                                "social-export-before",
++                                egui::ColorImage::from_rgba_unmultiplied(size, &result.before_rgba),
++                                egui::TextureOptions::LINEAR,
++                            ));
++                            self.after = Some(ctx.load_texture(
++                                "social-export-after",
++                                egui::ColorImage::from_rgba_unmultiplied(size, &result.after_rgba),
++                                egui::TextureOptions::LINEAR,
++                            ));
++                            self.result = Some(Arc::new(result));
++                            announce(ctx, tl!("Export preview ready. The displayed file size is exact."), Politeness::Polite);
++                        }
++                        Err(error) => {
++                            self.error = Some(error.clone());
++                            self.paused = true;
++                            announce(ctx, error, Politeness::Assertive);
++                        }
++                    }
++                }
++            }
++        }
++        if self.job.is_some() || self.result.is_some() || self.paused || self.stale || self.source_closed {
++            return;
++        }
++        if self.dirty_since.elapsed() < Duration::from_millis(180) {
++            ctx.request_repaint_after(Duration::from_millis(180));
++            return;
++        }
++        if let Err(error) = self.settings.validate() {
++            self.error = Some(error.to_string());
++            self.paused = true;
++            return;
++        }
++        let cancel = Arc::new(AtomicBool::new(false));
++        let progress = Arc::new(AtomicU32::new(0));
++        let result = Arc::new(Mutex::new(None));
++        let (worker_cancel, worker_progress, worker_result) = (cancel.clone(), progress.clone(), result.clone());
++        let (doc, profile, settings, authorize, source_path, source_origin) =
++            (self.source.clone(), self.profile.clone(), self.settings.clone(), self.authorize, self.location.render.clone(), self.location.origin.clone());
++        let repaint = ctx.clone();
++        let started = std::thread::Builder::new().name("social-export-preview".into()).spawn(move || {
++            let cancel = || worker_cancel.load(Ordering::Relaxed);
++            let progress = |value: f32| worker_progress.store(value.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
++            let interrupt = Interrupt::new(&cancel, &progress);
++            let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                social_export::encode_snapshot(&doc, &settings, &profile, &interrupt, authorize, source_path.as_deref())
++                    .map(|mut result| {
++                        result.source_origin = source_origin;
++                        result
++                    })
++                    .map_err(|error| error.to_string())
++            }))
++            .unwrap_or_else(|_| Err("The image encoder stopped unexpectedly. Try a smaller output or another format.".into()));
++            *worker_result.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(encoded);
++            repaint.request_repaint();
++        });
++        match started {
++            Ok(_) => self.job = Some(Job { generation: self.generation, cancel, progress, result }),
++            Err(error) => {
++                self.error = Some(format!("{}: {error}", tl!("Could not start the image encoder")));
++                self.paused = true;
++            }
++        }
++    }
++
++    fn controls(&mut self, ui: &mut egui::Ui) {
++        let before = self.settings.clone();
++        let old_preset = self.preset.clone();
++        let mut entries = Vec::new();
++        let mut group = "";
++        for preset in social_export::presets() {
++            if group != preset.group {
++                entries.push(Entry::heading(tl!(preset.group).to_string()));
++                group = preset.group;
++            }
++            let mut label = format!("{} / {}", tl!(preset.group), tl!(preset.label));
++            if preset.id == self.preset && self.preset_modified() {
++                label.push_str(&format!(" ({})", tl!("modified")));
++            }
++            entries.push(Entry::new(preset.id.to_owned(), label));
++        }
++        Field::new(tl!("Destination")).show(ui, |ui, _| {
++            Select::new(tl!("Destination"), Bind::bound(&mut self.preset), &entries).unlisted_label(tl!("Custom")).show(ui);
++        });
++        if self.preset != old_preset
++            && let Some(preset) = social_export::presets().iter().find(|preset| preset.id == self.preset)
++        {
++            self.settings = preset.settings();
++        }
++        if let Some(preset) = social_export::presets().iter().find(|preset| preset.id == self.preset) {
++            let description =
++                if self.preset_modified() { tl!("Custom settings for this destination. Check the output dimensions below.") } else { tl!(preset.description) };
++            ui.label(egui::RichText::new(description).small().color(ui.visuals().weak_text_color()));
++            if self.preset_modified() && action(ui, tl!("Reset destination settings").as_ref()) {
++                self.settings = preset.settings();
++            }
++        }
++        ui.add_space(ui.spacing().item_spacing.y);
++        ui.strong(tl!("Image size"));
++        let mut original = self.settings.width.is_none() && self.settings.height.is_none();
++        if check(ui, tl!("Keep original dimensions").as_ref(), &mut original) {
++            if original {
++                self.settings.width = None;
++                self.settings.height = None;
++                self.settings.fit = Fit::Fit;
++            } else {
++                self.settings.width = Some(self.source.size.width);
++                self.settings.height = Some(self.source.size.height);
++            }
++        }
++        if !original {
++            let mut width = f64::from(self.settings.width.unwrap_or(self.source.size.width));
++            let mut height = f64::from(self.settings.height.unwrap_or(self.source.size.height));
++            number(ui, tl!("Width").as_ref(), &mut width, 1.0..=f64::from(social_export::MAX_SIDE), "px");
++            number(ui, tl!("Height").as_ref(), &mut height, 1.0..=f64::from(social_export::MAX_SIDE), "px");
++            self.settings.width = Some(width.round() as u32);
++            self.settings.height = Some(height.round() as u32);
++            let fit = [Entry::new(Fit::Fit, tl!("Fit inside")), Entry::new(Fit::Crop, tl!("Crop to fill")), Entry::new(Fit::Pad, tl!("Add padding"))];
++            Field::new(tl!("Fit image")).show(ui, |ui, _| {
++                Select::new(tl!("Fit image"), Bind::bound(&mut self.settings.fit), &fit).show(ui);
++            });
++            Checkbox::new(Bind::bound(&mut self.settings.allow_upscale))
++                .label(tl!("Allow enlargement"))
++                .tooltip(tl!("Enlargement adds pixels and cannot recover missing detail."))
++                .show(ui);
++        }
++        ui.separator();
++        ui.strong(tl!("Compression"));
++        let modes = [Entry::new(Mode::Optimized, tl!("Smaller file")), Entry::new(Mode::Lossless, tl!("Lossless"))];
++        let old_mode = self.settings.mode;
++        Segmented::new(tl!("Compression mode"), Bind::bound(&mut self.settings.mode), &modes).show(ui);
++        if self.settings.mode != old_mode {
++            if self.settings.mode == Mode::Lossless && self.settings.format == Format::Jpeg {
++                self.settings.format = Format::Png;
++            } else if self.settings.mode == Mode::Optimized && self.settings.format == Format::Png {
++                self.settings.format = Format::Jpeg;
++            }
++        }
++        ui.label(
++            egui::RichText::new(if self.settings.mode == Mode::Lossless {
++                tl!("Keeps every pixel after size, color and bit-depth conversion. File size may be larger.")
++            } else {
++                tl!("Trades some image information for a smaller file. Inspect details before exporting.")
++            })
++            .small()
++            .color(ui.visuals().weak_text_color()),
++        );
++        let formats =
++            [Entry::new(Format::Png, "PNG"), Entry::new(Format::Jpeg, "JPEG").enabled(self.settings.mode != Mode::Lossless), Entry::new(Format::Webp, "WebP")];
++        let old_format = self.settings.format;
++        Field::new(tl!("Format")).show(ui, |ui, _| {
++            Select::new(tl!("Format"), Bind::bound(&mut self.settings.format), &formats).show(ui);
++        });
++        if self.settings.format != old_format && self.settings.format == Format::Png {
++            self.settings.mode = Mode::Lossless;
++        }
++        if self.settings.mode == Mode::Optimized {
++            let mut quality = f64::from(self.settings.quality);
++            SliderField::new(if self.settings.max_bytes.is_some() { tl!("Maximum quality") } else { tl!("Quality") }, Bind::bound(&mut quality), 1.0..=100.0)
++                .step(1.0)
++                .field_decimals(FieldDecimals::Fixed(0))
++                .show(ui);
++            self.settings.quality = quality.round().clamp(1.0, 100.0) as u8;
++        }
++        Section::new(tl!("Advanced settings")).initially_open(false).show(ui, |ui, _| {
++            check(ui, tl!("Convert to sRGB").as_ref(), &mut self.settings.convert_to_srgb);
++            check(ui, tl!("Embed color profile").as_ref(), &mut self.settings.embed_profile);
++            Checkbox::new(Bind::bound(&mut self.settings.transparency)).label(tl!("Keep transparency")).enabled(self.settings.format != Format::Jpeg).show(ui);
++            let matte = craft::theme::Srgba::new(
++                f32::from(self.settings.matte[0]) / 255.0,
++                f32::from(self.settings.matte[1]) / 255.0,
++                f32::from(self.settings.matte[2]) / 255.0,
++                1.0,
++            );
++            let swatch = Swatch::new(tl!("Background"), matte)
++                .picker("matte")
++                .enabled(self.settings.format == Format::Jpeg || !self.settings.transparency)
++                .tooltip(tl!("Turn off Keep transparency to fill transparent areas with a background color."))
++                .show(ui);
++            if let Some(request) = swatch.pick_color {
++                self.color_request = Some(request);
++            }
++            let mut limited = self.settings.max_bytes.is_some();
++            if check(ui, tl!("Target file size").as_ref(), &mut limited) {
++                self.settings.max_bytes = limited.then_some(500_000);
++            }
++            if limited {
++                let mut kb = self.settings.max_bytes.unwrap_or(500_000) as f64 / 1000.0;
++                number(ui, tl!("Maximum size").as_ref(), &mut kb, 1.0..=1_000_000.0, "KB");
++                self.settings.max_bytes = Some((kb.round() as u64) * 1000);
++                ui.label(egui::RichText::new(tl!("If the target cannot be reached, the exporter reports it instead of silently changing dimensions.")).small());
++            }
++        });
++        if self.settings != before || self.preset != old_preset {
++            self.changed();
++        }
++    }
++
++    fn summary(&self, ui: &mut egui::Ui) {
++        if let Some(result) = &self.result {
++            ui.horizontal_wrapped(|ui| {
++                ui.label(if self.stale { tl!("Previous preview") } else { tl!("Output") });
++                ui.strong(format!("{} × {} px", result.width, result.height));
++                ui.label(format_label(result.format));
++                if self.settings.mode == Mode::Optimized && result.format != Format::Png {
++                    ui.label(format!("{} {}/100", tl!("Quality"), result.quality));
++                }
++                ui.strong(byte_size(result.bytes.len())).on_hover_text(format!("{} {}", result.bytes.len(), tl!("bytes")));
++                ui.label(tl!("actual file size"));
++            });
++            if result.preview_scale < 1.0 || !result.warnings.is_empty() {
++                Section::new(tl!("Export details")).initially_open(false).show(ui, |ui, _| {
++                    egui::ScrollArea::vertical().id_salt("social-export-details").max_height(80.0).show(ui, |ui| {
++                        if result.preview_scale < 1.0 {
++                            ui.label(tl!("The preview is reduced to save memory. The exported file keeps the output dimensions shown above."));
++                        }
++                        for warning in &result.warnings {
++                            ui.label(warning);
++                        }
++                    });
++                });
++            }
++        } else {
++            ui.label(egui::RichText::new(tl!("The exact file size appears after encoding.")).small().color(ui.visuals().weak_text_color()));
++        }
++    }
++
++    fn preview(&mut self, ui: &mut egui::Ui, height: f32) {
++        let top = ui.cursor().min.y;
++        ui.horizontal_wrapped(|ui| {
++            let views = [Entry::new(true, tl!("Before compression")), Entry::new(false, tl!("Exported image"))];
++            Segmented::new(tl!("Preview comparison"), Bind::bound(&mut self.show_before), &views).show(ui);
++            let actual = self.result.as_ref().is_some_and(|result| result.preview_scale == 1.0);
++            let zoom = [Entry::new(false, tl!("Fit")), Entry::new(true, "100%").enabled(actual)];
++            Segmented::new(tl!("Preview zoom"), Bind::bound(&mut self.actual_pixels), &zoom)
++                .tooltip(tl!("100% displays one image pixel per physical screen pixel. Large-image previews may be reduced."))
++                .show(ui);
++        });
++        if self.texture_actual != self.actual_pixels
++            && let Some(result) = &self.result
++        {
++            let size = [result.preview_width as usize, result.preview_height as usize];
++            let options = if self.actual_pixels { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
++            if let Some(texture) = &mut self.before {
++                texture.set(egui::ColorImage::from_rgba_unmultiplied(size, &result.before_rgba), options);
++            }
++            if let Some(texture) = &mut self.after {
++                texture.set(egui::ColorImage::from_rgba_unmultiplied(size, &result.after_rgba), options);
++            }
++            self.texture_actual = self.actual_pixels;
++        }
++        let margin = ui.spacing().window_margin;
++        let horizontal_margin = f32::from(margin.left) + f32::from(margin.right);
++        let vertical_margin = f32::from(margin.top) + f32::from(margin.bottom);
++        let used = ui.cursor().min.y - top;
++        let available = egui::vec2((ui.available_width() - horizontal_margin).max(1.0), (height - used - vertical_margin).max(80.0));
++        let texture = if self.show_before { self.before.as_ref() } else { self.after.as_ref() };
++        egui::Frame::new().fill(ui.visuals().extreme_bg_color).inner_margin(ui.spacing().window_margin).show(ui, |ui| {
++            ui.set_min_size(available);
++            if let (Some(texture), Some(result)) = (texture, &self.result) {
++                let native = egui::vec2(result.preview_width as f32, result.preview_height as f32) / ui.ctx().pixels_per_point();
++                let scale = if self.actual_pixels { 1.0 } else { (available.x / native.x).min(available.y / native.y).min(1.0) };
++                let size = native * scale;
++                egui::ScrollArea::both().id_salt("social-export-image").max_height(available.y).max_width(available.x).auto_shrink([false, false]).show(
++                    ui,
++                    |ui| {
++                        ui.allocate_ui_with_layout(available.max(size), egui::Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
++                            ui.add(egui::Image::new(texture).fit_to_exact_size(size).alt_text(if self.show_before {
++                                tl!("Prepared image before compression")
++                            } else {
++                                tl!("Decoded exported image")
++                            }));
++                        });
++                    },
++                );
++            } else {
++                ui.allocate_ui_with_layout(available, egui::Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
++                    ui.label(if self.stale {
++                        tl!("Refresh the preview to use the updated document.")
++                    } else if self.paused {
++                        tl!("Preview paused")
++                    } else {
++                        tl!("Preparing export preview…")
++                    });
++                });
++            }
++        });
++    }
++}
++
++impl StackDialog for SocialExportDialog {
++    type Result = ();
++
++    fn id(&self) -> DialogId {
++        dialog_id(COMMAND)
++    }
++    fn key(&self) -> Option<&str> {
++        Some(COMMAND)
++    }
++    fn held_state(&self) -> Option<HeldOk> {
++        if self.save_requested || self.picking { Some(HeldOk::Waiting) } else { self.error.as_ref().map(|error| HeldOk::Refused(error.clone().into())) }
++    }
++    fn confirm(&mut self, _: &egui::Context) -> Option<()> {
++        if self.ready() {
++            self.save_requested = true;
++        }
++        None
++    }
++    fn cancelled(&mut self, _: &egui::Context) {
++        self.cancel_job();
++    }
++
++    fn show(&mut self, ui: &mut egui::Ui, _: &DialogStack) -> Option<DialogResult<()>> {
++        let measuring = craft::ui::runtime::measure::active(ui.ctx());
++        let ready = self.ready();
++        let mut fields = DialogFields::new();
++        let shown = FormDialog::new(tl!("Export for Social & Web"), Bind::bound(&mut fields))
++            .ok_label(tl!("Export…"))
++            .cancel_label(tl!("Close"))
++            .alt_resets(false)
++            .enter_confirms(false)
++            .accept_stays_open(true)
++            .ok_enabled(ready)
++            .ok_reason(tl!("Wait for a current preview before exporting."))
++            .collection_body(true)
++            .shaped(|dialog| {
++                dialog.id(dialog_id(COMMAND)).resizable(true).overlay(|overlay| {
++                    // design: allow[literal-size/vec2](resizable image-inspector opening and minimum sizes)
++                    overlay.size(egui::vec2(1060.0, 720.0)).min_size(egui::vec2(560.0, 440.0))
++                })
++            })
++            .show(ui, |ui, _, _| {
++                ui.horizontal_wrapped(|ui| {
++                    ui.label(&self.source.name);
++                    ui.label(format!("{} × {} px", self.source.size.width, self.source.size.height));
++                    ui.label(tl!("Exports a copy of all visible layers."));
++                });
++                ui.separator();
++                self.summary(ui);
++                if self.stale || self.source_closed {
++                    ui.horizontal_wrapped(|ui| {
++                        ui.label(
++                            egui::RichText::new(if self.source_closed {
++                                tl!("The source document was closed. Reopen the exporter from a document.")
++                            } else {
++                                tl!("The document changed. Refresh before exporting.")
++                            })
++                            .color(ui.visuals().warn_fg_color),
++                        );
++                        if !self.source_closed && action(ui, tl!("Refresh preview").as_ref()) {
++                            self.refresh_requested = true;
++                        }
++                    });
++                }
++                let wide = ui.available_width() >= 640.0;
++                // Bound the image independently from scroll content. An unbounded ScrollArea
++                // otherwise lets the image push the exact output summary below the dialog fold.
++                let height = (ui.available_height() - 80.0).min((ui.ctx().content_rect().height() - 260.0).max(140.0)).clamp(140.0, 500.0);
++                if wide {
++                    let sidebar = if ui.available_width() < 820.0 { 260.0 } else { 300.0 };
++                    ui.horizontal_top(|ui| {
++                        ui.allocate_ui_with_layout(egui::vec2(sidebar, height), egui::Layout::top_down(egui::Align::Min), |ui| {
++                            ui.set_max_width(sidebar);
++                            egui::ScrollArea::vertical().id_salt("social-export-settings").max_height(height).show(ui, |ui| self.controls(ui));
++                        });
++                        ui.separator();
++                        ui.vertical(|ui| self.preview(ui, height));
++                    });
++                } else {
++                    ui.horizontal(|ui| {
++                        let panes = [Entry::new(true, tl!("Settings")), Entry::new(false, tl!("Preview"))];
++                        Segmented::new(tl!("Export pane"), Bind::bound(&mut self.narrow_settings), &panes).show(ui);
++                    });
++                    if self.narrow_settings {
++                        egui::ScrollArea::vertical().id_salt("social-export-settings").max_height(height).show(ui, |ui| self.controls(ui));
++                    } else {
++                        self.preview(ui, height);
++                    }
++                }
++                if self.job.is_some() {
++                    let progress = self.job.as_ref().map_or(0.0, |job| f32::from_bits(job.progress.load(Ordering::Relaxed)));
++                    let cancelling = self.job.as_ref().is_some_and(|job| job.cancel.load(Ordering::Relaxed));
++                    ui.horizontal(|ui| {
++                        ui.spinner();
++                        ui.label(if cancelling {
++                            if self.paused { tl!("Stopping preview…") } else { tl!("Updating preview…") }
++                        } else {
++                            tl!("Encoding full-resolution image…")
++                        });
++                        if Button::new(tl!("Stop preview")).enabled(!cancelling).show(ui).clicked() {
++                            self.cancel_job();
++                        }
++                    });
++                    if progress.is_finite() && progress > 0.0 {
++                        ui.add(egui::ProgressBar::new(progress).show_percentage());
++                    }
++                } else if self.paused && !self.stale && action(ui, tl!("Build preview").as_ref()) {
++                    self.changed();
++                }
++                if let Some(error) = &self.error {
++                    ui.colored_label(ui.visuals().error_fg_color, error);
++                }
++                if let Some(success) = &self.success {
++                    ui.label(success);
++                }
++                ui.label(
++                    egui::RichText::new(tl!("Social platforms may recompress uploads. Send Telegram images as files to keep the exported original."))
++                        .small()
++                        .color(ui.visuals().weak_text_color()),
++                );
++                true
++            });
++        if measuring {
++            return None;
++        }
++        if (shown.picked == Some(0) || shown.accepted.is_some()) && self.ready() {
++            self.save_requested = true;
++        }
++        if shown.closed.is_some() && !self.picking {
++            self.cancel_job();
++            Some(DialogResult::Cancel)
++        } else {
++            None
++        }
++    }
++
++    fn json_fields(&self) -> Option<Value> {
++        let mut fields = serde_json::to_value(&self.settings).ok()?;
++        if let Some(object) = fields.as_object_mut() {
++            object.insert("preset".into(), json!(self.preset));
++            object.insert("presetModified".into(), json!(self.preset_modified()));
++            object.insert("sourceDocument".into(), json!(self.document.0));
++            object.insert("sourceRevision".into(), json!(self.revision));
++            object.insert(
++                "previewStatus".into(),
++                json!(if self.stale {
++                    "stale"
++                } else if self.source_closed {
++                    "closed"
++                } else if self.job.is_some() {
++                    "encoding"
++                } else if self.result.is_some() {
++                    "ready"
++                } else if self.error.is_some() {
++                    "error"
++                } else if self.paused {
++                    "paused"
++                } else {
++                    "pending"
++                }),
++            );
++            object.insert("byteCount".into(), self.result.as_ref().map_or(Value::Null, |r| json!(r.bytes.len())));
++            object.insert("encodedQuality".into(), self.result.as_ref().map_or(Value::Null, |r| json!(r.quality)));
++            object.insert("outputWidth".into(), self.result.as_ref().map_or(Value::Null, |r| json!(r.width)));
++            object.insert("outputHeight".into(), self.result.as_ref().map_or(Value::Null, |r| json!(r.height)));
++            object.insert("previewScale".into(), self.result.as_ref().map_or(Value::Null, |r| json!(r.preview_scale)));
++            object.insert("warnings".into(), self.result.as_ref().map_or(json!([]), |r| json!(r.warnings)));
++            object.insert("error".into(), json!(self.error));
++            object.insert("success".into(), json!(self.success));
++            object.insert("view".into(), json!(if self.show_before { "before" } else { "after" }));
++            object.insert("zoom".into(), json!(if self.actual_pixels { "actual" } else { "fit" }));
++        }
++        Some(fields)
++    }
++
++    fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
++        if self.picking {
++            return Err(tl!("Finish the save dialog first.").into());
++        }
++        match field {
++            "settings" => {
++                let mut settings: Settings = serde_json::from_value(value).map_err(|error| error.to_string())?;
++                settings.validate().map_err(|error| error.to_string())?;
++                if settings.format == Format::Png {
++                    settings.mode = Mode::Lossless;
++                }
++                self.settings = settings;
++                self.changed();
++            }
++            "preset" => {
++                let preset = value
++                    .as_str()
++                    .and_then(|id| social_export::presets().iter().find(|preset| preset.id == id))
++                    .ok_or_else(|| tl!("Unknown destination preset.").to_string())?;
++                self.preset = preset.id.into();
++                self.settings = preset.settings();
++                self.changed();
++            }
++            "refresh" if value == true => {
++                self.refresh_requested = true;
++            }
++            "stopPreview" if value == true => self.cancel_job(),
++            "retry" if value == true => self.changed(),
++            "view" => {
++                self.show_before = match value.as_str() {
++                    Some("before") => true,
++                    Some("after") => false,
++                    _ => return Err("view must be before or after".into()),
++                }
++            }
++            "zoom" => {
++                self.actual_pixels = match value.as_str() {
++                    Some("fit") => false,
++                    Some("actual") if self.result.as_ref().is_some_and(|r| r.preview_scale == 1.0) => true,
++                    _ => return Err(tl!("Actual-pixel zoom is unavailable for a reduced preview.").into()),
++                }
++            }
++            _ => {
++                let mut json = serde_json::to_value(&self.settings).map_err(|error| error.to_string())?;
++                let object = json.as_object_mut().ok_or_else(|| "invalid export settings".to_string())?;
++                if !object.contains_key(field) {
++                    return Err(format!("{}: {field}", tl!("Unknown export setting")));
++                }
++                object.insert(field.into(), value);
++                let mut settings: Settings = serde_json::from_value(json).map_err(|error| error.to_string())?;
++                settings.validate().map_err(|error| error.to_string())?;
++                if settings.format == Format::Png {
++                    settings.mode = Mode::Lossless;
++                }
++                self.settings = settings;
++                self.changed();
++            }
++        }
++        Ok(())
++    }
++}
++
++pub(crate) fn open(app: &mut PhotocraftApp) -> Result<DialogId, String> {
++    if app.ui.transform.is_some() {
++        return Err(tl!("Apply or cancel the current transform before exporting.").to_string());
++    }
++    let source = app.session.active().ok_or_else(|| tl!("Open a document before exporting.").to_string())?;
++    let remembered: Remembered = saved_value(app.ctx(), &REMEMBER);
++    let default = social_export::presets().first().map(|preset| (preset.id.to_owned(), preset.settings()));
++    let (preset, settings) = if remembered.settings.validate().is_ok() && !remembered.preset.is_empty() {
++        (remembered.preset, remembered.settings)
++    } else {
++        default.unwrap_or_else(|| ("custom".into(), Settings::default()))
++    };
++    let dialog = SocialExportDialog {
++        document: source.doc.id,
++        revision: source.revision,
++        source: source.doc.clone(),
++        location: source_location(app, source.path.as_deref(), source.source_path.as_deref()),
++        profile: crate::export_dialog::effective_source_profile(app, &source.doc),
++        authorize: app.session.authorize,
++        settings,
++        preset,
++        generation: 0,
++        dirty_since: Instant::now(),
++        job: None,
++        result: None,
++        before: None,
++        after: None,
++        show_before: false,
++        actual_pixels: false,
++        texture_actual: false,
++        narrow_settings: true,
++        paused: false,
++        stale: false,
++        source_closed: false,
++        refresh_requested: false,
++        color_request: None,
++        color_picking: false,
++        save_requested: false,
++        picking: false,
++        error: None,
++        success: None,
++    };
++    Ok(app.framework.dialogs.open(dialog))
++}
++
++pub(crate) fn feed(app: &mut PhotocraftApp, ctx: &egui::Context) {
++    let snapshot = app.framework.dialogs.get::<SocialExportDialog>().map(|dialog| (dialog.document, dialog.revision, dialog.refresh_requested));
++    let Some((document, revision, refresh)) = snapshot else { return };
++    let source = app
++        .session
++        .documents()
++        .iter()
++        .find(|state| state.doc.id == document)
++        .map(|state| (state.doc.clone(), state.revision, source_location(app, state.path.as_deref(), state.source_path.as_deref())));
++    // A tagged document's profile changes with its revision. Re-parsing its ICC on every UI
++    // pass would otherwise delay interaction even while an unchanged preview is already ready.
++    let profile = source.as_ref().and_then(|(doc, latest, _)| {
++        (refresh || *latest != revision || doc.icc_profile.is_none()).then(|| crate::export_dialog::effective_source_profile(app, doc))
++    });
++    if let Some(dialog) = app.framework.dialogs.get_mut::<SocialExportDialog>() {
++        match source {
++            None => {
++                dialog.source_closed = true;
++                dialog.cancel_job();
++            }
++            Some((doc, latest, path)) if refresh => {
++                dialog.source = doc;
++                dialog.location = path;
++                dialog.revision = latest;
++                if let Some(profile) = profile {
++                    dialog.profile = profile;
++                }
++                dialog.stale = false;
++                dialog.refresh_requested = false;
++                dialog.changed();
++            }
++            Some((_, latest, path))
++                if latest != revision
++                    || path != dialog.location
++                    || profile.as_ref().is_some_and(|profile| profile.content_hash() != dialog.profile.content_hash()) =>
++            {
++                if !dialog.stale {
++                    announce(ctx, tl!("The document changed. Refresh the export preview."), Politeness::Polite);
++                }
++                dialog.stale = true;
++                dialog.cancel_job();
++            }
++            _ => {}
++        }
++        // Background work belongs to the real application tick, independently of whether
++        // the window host paints or measures this dialog during the current pass.
++        if !craft::ui::runtime::measure::active(ctx) {
++            dialog.poll(ctx);
++        }
++    }
++}
++
++pub(crate) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
++    feed(app, ctx);
++    if let Some((key, color)) = crate::dialogs::color_picker_ui::answer_for(app, dialog_id(COMMAND))
++        && let Some(dialog) = app.framework.dialogs.get_mut::<SocialExportDialog>()
++        && dialog.color_picking
++        && key == "matte"
++    {
++        dialog.color_picking = false;
++        dialog.settings.matte = color.to_rgb_array().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
++        dialog.changed();
++    }
++    let color = app.framework.dialogs.get_mut::<SocialExportDialog>().and_then(|dialog| {
++        let request = dialog.color_request.take()?;
++        dialog.color_picking = true;
++        Some(request)
++    });
++    if let Some(request) = color {
++        crate::dialogs::color_picker_ui::open_for_request(app, dialog_id(COMMAND), request);
++    }
++    let _ = app.framework.dialogs.take::<SocialExportDialog>();
++    let file_dialog_open = app.file_dialog_open();
++    let serial = app.framework.dialogs.open_serial(dialog_id(COMMAND));
++    let pending = app.framework.dialogs.get_mut::<SocialExportDialog>().and_then(|dialog| {
++        if dialog.picking && !file_dialog_open {
++            dialog.picking = false;
++        }
++        if !std::mem::take(&mut dialog.save_requested) || !dialog.ready() {
++            return None;
++        }
++        let result = dialog.result.clone()?;
++        let name = file_name(&dialog.source.name, &dialog.preset, result.format);
++        let remembered = Remembered { preset: dialog.preset.clone(), settings: dialog.settings.clone() };
++        dialog.picking = true;
++        Some((result, name, remembered, dialog.document, dialog.revision, dialog.location.clone(), dialog.profile.content_hash()))
++    });
++    let Some((result, suggested, remembered, document, revision, location, profile_hash)) = pending else { return };
++    let answer = move |app: &mut PhotocraftApp, path: String| {
++        // A native save picker may answer after the export dialog was closed or replaced.
++        // Its old answer must never write a file or report success into a newer export window.
++        if serial.is_none() || app.framework.dialogs.open_serial(dialog_id(COMMAND)) != serial {
++            return Err(crate::file_dialog::CANCELLED.to_owned());
++        }
++        let current = app.session.documents().iter().find(|state| state.doc.id == document).is_some_and(|state| {
++            state.revision == revision
++                && source_location(app, state.path.as_deref(), state.source_path.as_deref()) == location
++                && crate::export_dialog::effective_source_profile(app, &state.doc).content_hash() == profile_hash
++        });
++        let written = if current {
++            let scoped =
++                app.services.automation_write_root.as_ref().map_or(Ok(()), |base| social_export::validate_destination_in(&app.session, &path, &result, base));
++            scoped.and_then(|()| social_export::write_encoded(&app.session, &path, &result, true)).map_err(|error| error.to_string())
++        } else {
++            Err(tl!("The document changed while choosing a file. Refresh the preview and export again.").to_string())
++        };
++        let message = match &written {
++            Ok(_) => format!("{}: {} ({})", tl!("Exported"), path, byte_size(result.bytes.len())),
++            Err(error) => error.clone(),
++        };
++        if let Some(dialog) = app.framework.dialogs.get_mut::<SocialExportDialog>() {
++            dialog.picking = false;
++            match &written {
++                Ok(_) => {
++                    dialog.success = Some(message.clone());
++                    dialog.error = None;
++                }
++                Err(_) => {
++                    dialog.error = Some(message.clone());
++                    dialog.success = None;
++                }
++            }
++        }
++        if written.is_ok() {
++            set_saved_value(app.ctx(), &REMEMBER, remembered);
++            app.ui.status = message.clone();
++            app.ui.status_error = false;
++            announce(app.ctx(), message, Politeness::Polite);
++        } else {
++            announce(app.ctx(), message, Politeness::Assertive);
++        }
++        written
++    };
++    if let Err(error) = app.pick_export(&suggested, answer)
++        && let Some(dialog) = app.framework.dialogs.get_mut::<SocialExportDialog>()
++    {
++        dialog.picking = false;
++        if error != crate::file_dialog::CANCELLED {
++            dialog.error = Some(error.clone());
++            announce(ctx, error, Politeness::Assertive);
++        }
++    }
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct SourceLocation {
++    render: Option<std::path::PathBuf>,
++    origin: Option<std::path::PathBuf>,
++    save: Option<String>,
++}
++
++fn source_location(app: &PhotocraftApp, save: Option<&str>, origin: Option<&str>) -> SourceLocation {
++    let render = save
++        .or(origin)
++        .map(std::path::PathBuf::from)
++        .map(|path| if path.is_relative() { app.services.automation_write_root.as_ref().map_or(path.clone(), |base| base.join(&path)) } else { path });
++    SourceLocation { render, origin: origin.map(std::path::PathBuf::from), save: save.map(str::to_owned) }
++}
++
++fn action(ui: &mut egui::Ui, label: &str) -> bool {
++    Button::new(label.to_owned()).show(ui).clicked()
++}
++
++fn check(ui: &mut egui::Ui, label: &str, value: &mut bool) -> bool {
++    let before = *value;
++    Checkbox::new(Bind::bound(&mut *value)).label(label.to_owned()).show(ui);
++    before != *value
++}
++
++fn number(ui: &mut egui::Ui, label: &str, value: &mut f64, range: std::ops::RangeInclusive<f64>, unit: &str) {
++    let mut field = Some(*value);
++    Field::new(label.to_owned()).show(ui, |ui, _| {
++        NumberField::new(label.to_owned(), Bind::bound(&mut field)).range(range.clone()).step(1.0).fixed_decimals(0).unit(unit.to_owned()).show(ui);
++    });
++    if let Some(field) = field {
++        *value = field;
++    }
++}
++
++fn format_label(format: Format) -> &'static str {
++    match format {
++        Format::Png => "PNG",
++        Format::Jpeg => "JPEG",
++        Format::Webp => "WebP",
++    }
++}
++
++fn byte_size(bytes: usize) -> String {
++    if bytes >= 1_000_000 {
++        format!("{:.2} MB", bytes as f64 / 1_000_000.0)
++    } else if bytes >= 1000 {
++        format!("{:.1} KB", bytes as f64 / 1000.0)
++    } else {
++        format!("{bytes} B")
++    }
++}
++
++fn file_name(source: &str, preset: &str, format: Format) -> String {
++    let stem = source.rsplit_once('.').map_or(source, |(stem, _)| stem);
++    let stem = stem.chars().map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { '_' } else { c }).collect::<String>();
++    let stem = if stem.trim().is_empty() { "Untitled" } else { stem.trim() };
++    format!("{stem}-{preset}.{}", format.extension())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use craft::host::{Picked, ScriptedFiles};
++    use egui::accesskit::Role;
++    use egui_kittest::kittest::Queryable;
++
++    fn app() -> (Box<PhotocraftApp>, Arc<ScriptedFiles>) {
++        let files = Arc::new(ScriptedFiles::held());
++        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services { files: Some(files.clone()), ..Default::default() });
++        app.run("file.new", json!({"name":"Export test.psd","width":48,"height":32,"background":"transparent"})).unwrap();
++        app.run("layer.new.layer", json!({"name":"Original layer"})).unwrap();
++        app.run("edit.fill", json!({"color":"#4198C0"})).unwrap();
++        app.sync_views();
++        (app, files)
++    }
++
++    /// Complete an actual encode, without worker timing in tests of the save and stale-state paths.
++    fn ready(app: &mut PhotocraftApp) -> (DialogId, Arc<EncodedExport>) {
++        let id = open(app).unwrap();
++        let dialog = app.framework.dialogs.get_mut::<SocialExportDialog>().unwrap();
++        dialog.preset = "custom".into();
++        dialog.settings = Settings { format: Format::Png, mode: Mode::Lossless, ..Settings::default() };
++        let result = Arc::new(
++            social_export::encode_snapshot(
++                &dialog.source,
++                &dialog.settings,
++                &dialog.profile,
++                &Interrupt::NONE,
++                dialog.authorize,
++                dialog.location.render.as_deref(),
++            )
++            .unwrap(),
++        );
++        dialog.result = Some(result.clone());
++        (id, result)
++    }
++
++    #[test]
++    fn native_picker_saves_the_exact_preview_bytes_without_touching_the_document() {
++        let (mut app, files) = app();
++        let before = app.session.active().unwrap().doc.clone();
++        let revision = app.session.active().unwrap().revision;
++        let (id, encoded) = ready(&mut app);
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("export.png");
++        crate::dialogs::testing::confirm(&mut app, id).unwrap();
++        assert_eq!(files.open(), 1);
++        files.answer(Picked::Paths(vec![path.clone()])).unwrap();
++        app.poll_file_dialog();
++        assert_eq!(std::fs::read(path).unwrap(), encoded.bytes);
++        let after = app.session.active().unwrap();
++        assert!(Arc::ptr_eq(&before, &after.doc), "export never replaced or edited the source document");
++        assert_eq!(revision, after.revision);
++        assert!(after.path.is_none());
++        assert!(app.framework.dialogs.get::<SocialExportDialog>().unwrap().success.is_some());
++    }
++
++    #[test]
++    fn a_document_edit_while_the_picker_is_open_refuses_the_stale_export() {
++        let (mut app, files) = app();
++        let (id, _) = ready(&mut app);
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("stale.png");
++        crate::dialogs::testing::confirm(&mut app, id).unwrap();
++        app.session.execute("edit.fill", json!({"color":"#E36424"})).unwrap();
++        files.answer(Picked::Paths(vec![path.clone()])).unwrap();
++        app.poll_file_dialog();
++        assert!(!path.exists());
++        let ctx = app.ctx().clone();
++        feed(&mut app, &ctx);
++        let dialog = app.framework.dialogs.get::<SocialExportDialog>().unwrap();
++        assert!(dialog.stale);
++        assert!(!dialog.ready());
++        assert!(dialog.error.as_ref().is_some_and(|error| error.contains("changed")));
++        assert!(crate::dialogs::testing::confirm(&mut app, id).is_err());
++    }
++
++    #[test]
++    fn save_as_retargets_relative_assets_and_invalidates_a_same_revision_preview() {
++        let (mut app, _) = app();
++        let dir = tempfile::tempdir().unwrap();
++        let original = dir.path().join("original.png");
++        let first = dir.path().join("first/project.psd");
++        let second = dir.path().join("second/project.psd");
++        let state = app.session.active_mut().unwrap();
++        state.path = Some(first.to_string_lossy().into_owned());
++        state.source_path = Some(original.to_string_lossy().into_owned());
++        let (id, _) = ready(&mut app);
++        let revision = app.session.active().unwrap().revision;
++        // Save As can change only the runtime path, without editing a pixel or advancing revision.
++        app.session.active_mut().unwrap().path = Some(second.to_string_lossy().into_owned());
++        let ctx = app.ctx().clone();
++        feed(&mut app, &ctx);
++        assert_eq!(app.session.active().unwrap().revision, revision);
++        assert!(app.framework.dialogs.get::<SocialExportDialog>().unwrap().stale);
++        app.framework.dialogs.set_json_field(&ctx, id, "refresh", json!(true)).unwrap();
++        feed(&mut app, &ctx);
++        let dialog = app.framework.dialogs.get::<SocialExportDialog>().unwrap();
++        assert_eq!(dialog.location.render.as_deref(), Some(second.as_path()));
++        assert_eq!(dialog.location.origin.as_deref(), Some(original.as_path()));
++        assert!(!dialog.stale);
++    }
++
++    #[test]
++    fn cancelling_the_picker_preserves_the_ready_preview_for_retry() {
++        let (mut app, files) = app();
++        let (id, result) = ready(&mut app);
++        crate::dialogs::testing::confirm(&mut app, id).unwrap();
++        files.answer(Picked::Cancelled).unwrap();
++        app.poll_file_dialog();
++        let ctx = app.ctx().clone();
++        take(&mut app, &ctx);
++        let dialog = app.framework.dialogs.get::<SocialExportDialog>().unwrap();
++        assert!(dialog.ready());
++        assert!(Arc::ptr_eq(dialog.result.as_ref().unwrap(), &result));
++        crate::dialogs::testing::confirm(&mut app, id).unwrap();
++        assert_eq!(files.open(), 1);
++    }
++
++    #[test]
++    fn a_pending_transform_is_not_silently_omitted_from_the_export() {
++        let (mut app, _) = app();
++        let ctx = app.ctx().clone();
++        crate::menus::invoke(&mut app, &ctx, "edit.freeTransform", json!({})).unwrap();
++        assert!(app.ui.transform.is_some());
++        assert!(!crate::menus::is_enabled(&app, COMMAND));
++        assert!(open(&mut app).unwrap_err().contains("transform"));
++        assert!(app.ui.transform.is_some(), "export refuses instead of committing or discarding the user's transform");
++        crate::transform_tool::cancel(&mut app);
++        assert!(crate::menus::is_enabled(&app, COMMAND));
++    }
++
++    #[test]
++    fn a_late_picker_answer_cannot_save_after_the_export_window_was_replaced() {
++        let (mut app, files) = app();
++        let (id, _) = ready(&mut app);
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("cancelled.png");
++        crate::dialogs::testing::confirm(&mut app, id).unwrap();
++        crate::dialogs::testing::cancel(&mut app, id).unwrap();
++        open(&mut app).unwrap();
++        files.answer(Picked::Paths(vec![path.clone()])).unwrap();
++        app.poll_file_dialog();
++        assert!(!path.exists());
++        let replacement = app.framework.dialogs.get::<SocialExportDialog>().unwrap();
++        assert!(replacement.success.is_none() && replacement.error.is_none());
++    }
++
++    #[test]
++    fn a_superseded_worker_cannot_restore_an_old_preview() {
++        let (mut app, _) = app();
++        let (_, encoded) = ready(&mut app);
++        let dialog = app.framework.dialogs.get_mut::<SocialExportDialog>().unwrap();
++        let old_generation = dialog.generation;
++        dialog.settings.quality = 75;
++        dialog.changed();
++        dialog.paused = true;
++        // The old encode completed just as a newer settings revision arrived.
++        let stale = social_export::encode(
++            &dialog.source,
++            &Settings { format: Format::Png, mode: Mode::Lossless, ..Settings::default() },
++            &dialog.profile,
++            &Interrupt::NONE,
++        )
++        .unwrap();
++        assert_eq!(stale.bytes, encoded.bytes);
++        dialog.job = Some(Job {
++            generation: old_generation,
++            cancel: Arc::new(AtomicBool::new(false)),
++            progress: Arc::new(AtomicU32::new(0)),
++            result: Arc::new(Mutex::new(Some(Ok(stale)))),
++        });
++        let ctx = app.ctx().clone();
++        app.framework.dialogs.get_mut::<SocialExportDialog>().unwrap().poll(&ctx);
++        let dialog = app.framework.dialogs.get::<SocialExportDialog>().unwrap();
++        assert!(dialog.result.is_none());
++        assert!(dialog.job.is_none());
++    }
++
++    #[test]
++    fn keyboard_tab_reaches_controls_and_escape_closes_without_export() {
++        let (app, files) = app();
++        // Escape belongs to the application's WindowHost routing, which a dialog-only
++        // build_ui_state harness does not pump. Exercise the actual application key path.
++        let mut h = crate::input::shortcut_dispatch::tests::app_harness(app);
++        let ctx = h.ctx.clone();
++        crate::menus::invoke(h.state_mut(), &ctx, COMMAND, json!({})).unwrap();
++        h.state_mut().framework.dialogs.get_mut::<SocialExportDialog>().unwrap().paused = true;
++        h.run_steps(4);
++        assert!(h.query_all_by_role_and_label(Role::ComboBox, "Destination").next().is_some());
++        let mut focused = false;
++        for _ in 0..24 {
++            h.key_press(egui::Key::Tab);
++            h.run_steps(2);
++            if h.query_all_by_role(Role::CheckBox).any(|node| node.is_focused()) {
++                focused = true;
++                break;
++            }
++        }
++        assert!(focused, "Tab moves real keyboard focus into the export controls");
++        // Escape must reach the modal scope even with an inner native control focused.
++        assert!(h.query_all_by_role(Role::CheckBox).any(|node| node.is_focused()));
++        assert!(!egui::Popup::is_any_open(&h.ctx));
++        h.key_press(egui::Key::Escape);
++        h.run_steps(4);
++        assert!(h.state().framework.dialogs.get::<SocialExportDialog>().is_none());
++        assert_eq!(files.open(), 0);
++    }
++
++    #[test]
++    fn opening_the_native_dialog_builds_an_actual_background_preview() {
++        let (app, files) = app();
++        let mut h = crate::input::shortcut_dispatch::tests::app_harness(app);
++        let ctx = h.ctx.clone();
++        crate::menus::invoke(h.state_mut(), &ctx, COMMAND, json!({})).unwrap();
++        let deadline = Instant::now() + Duration::from_secs(5);
++        loop {
++            h.run_steps(2);
++            let dialog = h.state().framework.dialogs.get::<SocialExportDialog>().unwrap();
++            assert!(dialog.error.is_none(), "preview failed: {:?}", dialog.error);
++            if dialog.ready() {
++                let result = dialog.result.as_ref().unwrap();
++                assert!(!result.bytes.is_empty());
++                assert!(dialog.before.is_some() && dialog.after.is_some());
++                break;
++            }
++            assert!(Instant::now() < deadline, "an untouched export dialog must finish its initial preview: {:?}", dialog.json_fields());
++            std::thread::sleep(Duration::from_millis(10));
++        }
++        assert_eq!(files.open(), 0, "preparing the preview does not open an export picker");
++    }
++}
+diff --git a/docs/feature-names.md b/docs/feature-names.md
+index e44515c..74003fb 100644
+--- a/docs/feature-names.md
++++ b/docs/feature-names.md
+@@ -2,0 +3,2 @@
++The PluginCraft patch names its built-in image exporter **Export for Social & Web**. This describes its purpose and is available under **File → Export**. Platform names identify destinations in independently authored export presets; they do not imply endorsement or a guarantee that an upload service will preserve the exported bytes. The automation commands are `file.export.social` and `file.export.socialPresets`.
 +

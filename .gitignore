@@ -1,5 +1,6 @@
 .build/
 .DS_Store
+__pycache__/
 *.app/
 *.ccx
 *.pkg

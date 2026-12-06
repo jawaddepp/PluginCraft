@@ -16,6 +16,21 @@ If you've already updated PhotoCraft itself, quit it and click **Apply Patch** i
 
 Terminal, Xcode, and Rust are unnecessary for the graphical patcher. The patcher and modified app use local signatures. If macOS blocks either one and you trust the download, use **System Settings → Privacy & Security → Open Anyway** after the initial open attempt. Restoring puts the original Developer ID–signed app back in place. The release page includes `SHA256SUMS.txt`. [Apple’s first-open instructions](https://support.apple.com/en-us/102445)
 
+### Export for social media and the web
+
+In patched PhotoCraft 0.24.1, choose **File → Export → Export for Social & Web…**. This built-in tool exports the complete visible project, including groups and effects. It prepares a separate snapshot and keeps the document, its layers, selection, history, and saved path unchanged.
+
+1. Choose a destination and placement: Instagram, Facebook, Telegram, or Web. Check the pixel dimensions and choose padding, a centre crop, or fitting the complete image. Upscaling is off by default.
+2. Choose **Lossless** for PNG or lossless WebP, or **Smaller file** for a smaller JPEG or WebP. Check **Before compression** and **Exported image** to compare the prepared image with a decoded copy of the actual export. The displayed file size is the encoded file's byte count. Large comparison previews are labelled as reduced previews.
+3. Expand **Advanced settings** when you need transparency, a background colour, colour-profile options, or a target file size. A target that cannot be reached is reported explicitly. Lossless encoding preserves the prepared raster; resizing, cropping, colour conversion and conversion to a format's supported bit depth can still change the source image.
+4. Click **Export…** and choose a file. Preview work runs in the background and can be cancelled. If the source changes, refresh its snapshot before exporting.
+
+Social presets are export starting points. Upload clients and platforms can resize or recompress images after upload; no export setting guarantees that they will keep the bytes unchanged. Telegram's original-file option should be sent **as a file**, rather than as a photo, to avoid Telegram photo compression. [Telegram's quality options](https://telegram.org/faq#q-how-do-i-send-photos-in-full-quality)
+
+The Instagram feed presets follow its published photo proportions, while story and Facebook portrait presets use practical dimensions informed by Meta's image-ad guidance. Advertising placements and ordinary posts can have different requirements. The selected dimensions remain editable. [Instagram photos](https://help.instagram.com/1631821640426723), [Meta story guidance](https://www.facebook.com/business/ads-guide/update/image/instagram-story/outcome-engagement), [Meta feed guidance](https://www.facebook.com/business/ads-guide/update/image)
+
+The exporter uses PhotoCraft's native PNG, JPEG and WebP encoders. It does not require FFmpeg or a separate installation. Development checks can use FFmpeg independently to inspect and decode generated test exports; FFmpeg is not bundled with the patcher.
+
 ### Build a separate app from source
 
 1. Use macOS 13 or newer and install Xcode or the Xcode Command Line Tools with Swift 6. Run `xcode-select --install` if the tools are missing. Install Rust 1.95 or newer and confirm that `cargo --version` works in Terminal. [Install Rust](https://rustup.rs/)
