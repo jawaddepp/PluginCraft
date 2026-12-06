@@ -16,7 +16,7 @@ const BUSY = 'The Photoshop action workspace is unavailable or busy.';
 const copy = value => JSON.parse(JSON.stringify(value));
 const tick = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-function makeHost({ failStep, workerDelay = 1, deliveryDelay = 1, requestGate, deliveryGate } = {}) {
+function makeHost({ failStep, workerDelay = 1, deliveryDelay = 1, requestGate, deliveryGate, settingsForResult = () => ({ s: 1 }) } = {}) {
     const log = [];
     const notices = [];
     let workspace = null, owner = null, failure = null, inFlight = false, applyInFlight = false, generation = 0;
@@ -73,7 +73,9 @@ function makeHost({ failStep, workerDelay = 1, deliveryDelay = 1, requestGate, d
             await deliveryGate?.(params);
             await tick(deliveryDelay);
             applyInFlight = false; entry.out = 'delivered'; commits++;
-            return { editableLayer: { name: 'Result', generatorSettings: { s: 1 } } };
+            const settings = settingsForResult(log, params);
+            layer.actionProperties.generatorSettings = copy(settings);
+            return { editableLayer: { name: 'Result', generatorSettings: copy(settings) } };
         }
         entry.out = 'ok';
         if (params.command === 'begin') return { state };
@@ -127,6 +129,10 @@ async function apply(ps, ops, label, trace, options = {}) {
 }
 
 const steps = host => host.log.filter(e => e.command === 'step').map(e => `${e.owner}:${e.tag}`);
+const settingsForPreset = (log, params) => ({ s: log.filter(e => e.command === 'step' && e.owner === params.transaction).at(-1).tag });
+const readPreset = ps => ps.action.batchPlay([{ _obj: 'get',
+    _target: [{ _property: 'generatorSettings' }, { _ref: 'layer', _enum: 'ordinal', _value: 'targetEnum' }]
+}], { synchronousExecution: true })[0].generatorSettings.s;
 
 async function main() {
     const refuse = d => d._obj === 'transform' ? REFUSED : null;
@@ -292,9 +298,13 @@ async function main() {
         let entered, release;
         const ready = new Promise(resolve => { entered = resolve; });
         const held = new Promise(resolve => { release = resolve; });
-        const host = makeHost({ deliveryGate: async params => {
+        const host = makeHost({ settingsForResult: settingsForPreset, deliveryGate: async params => {
             if (params.transaction === 1) { entered(); await held; }
         } });
+        const selections = [];
+        await host.ps.action.addNotificationListener(['select'], () => { selections.push(readPreset(host.ps)); });
+        await tick(0);
+        selections.length = 0;
         const first = host.ps.core.executeAsModal(async () => { await host.ps.action.batchPlay([op('set', 0)]); });
         await ready;
         const refused = [];
@@ -309,10 +319,149 @@ async function main() {
         const results = await Promise.all(runs);
         assert.ok(results.some(Boolean), 'work within the bound is not discarded');
         assert.equal(host.commits, 1 + results.filter(Boolean).length);
+        await tick(0);
+        assert.deepEqual(selections, [readPreset(host.ps)], 'overflow cannot strand the last successful selection event');
         const before = host.commits;
         await host.ps.core.executeAsModal(async () => { await host.ps.action.batchPlay([op('set', 100)]); });
         assert.equal(host.commits, before + 1, 'a rejected turn cannot strand the queue');
+        assert.equal(selections.at(-1), 100);
         assert.deepEqual(host.notices, []);
+    }
+
+    // Selection observers often reload the just-committed settings into the UI. While later
+    // callbacks still need the user's new UI state, an earlier result must not overwrite it.
+    // The native phase also covers reserved calls not yet counted by waitingOperations.
+    for (const phase of ['native', 'delivery']) {
+        let entered, release;
+        const ready = new Promise(resolve => { entered = resolve; });
+        const held = new Promise(resolve => { release = resolve; });
+        const host = makeHost({ settingsForResult: settingsForPreset,
+            requestGate: phase === 'native' ? async params => {
+                if (params.transaction === 1 && params.command === 'step') { entered(); await held; }
+            } : undefined,
+            deliveryGate: phase === 'delivery' ? async params => {
+                if (params.transaction === 1) { entered(); await held; }
+            } : undefined });
+        let choice = 1;
+        const selections = [], requested = [];
+        await host.ps.action.addNotificationListener(['select'], () => {
+            choice = readPreset(host.ps); selections.push(choice);
+        });
+        await tick(0);
+        assert.deepEqual(selections, [1], 'a newly opened editable panel still observes its initial selection');
+        selections.length = 0;
+        const execute = () => host.ps.core.executeAsModal(async () => {
+            requested.push(choice);
+            await host.ps.action.batchPlay([op('set', choice)]);
+        });
+        const runs = [execute()];
+        await ready;
+        for (let i = 2; i <= 10; i++) { choice = i; runs.push(execute()); }
+        release();
+        await Promise.all(runs);
+        await tick(0);
+        assert.equal(requested.at(-1), 10, phase + ': the last queued callback must use the newest UI choice');
+        assert.equal(readPreset(host.ps), 10, phase + ': the committed result follows that choice');
+        assert.equal(choice, 10);
+        assert.equal(host.commits, 10);
+        assert.deepEqual(selections, [10], phase + ': queued results publish only their final selected settings');
+        choice = 12;
+        await execute();
+        assert.deepEqual(selections, [10, 12], 'a later standalone Apply still publishes its selection immediately');
+    }
+
+    // A later failure does not discard an earlier pending success. It publishes that last
+    // successful metadata once, and the next setting Apply works without reopening the panel.
+    for (const failsLast of [false, true]) {
+        let entered, release;
+        const ready = new Promise(resolve => { entered = resolve; });
+        const held = new Promise(resolve => { release = resolve; });
+        const host = makeHost({ settingsForResult: settingsForPreset, failStep: refuse,
+            deliveryGate: async params => { if (params.transaction === 1) { entered(); await held; } } });
+        const selections = [];
+        await host.ps.action.addNotificationListener(['select'], () => { selections.push(readPreset(host.ps)); });
+        await tick(0);
+        selections.length = 0;
+        const execute = value => host.ps.core.executeAsModal(async () => {
+            const failed = value === 5 || (failsLast && value === 10);
+            await host.ps.action.batchPlay([op(failed ? 'transform' : 'set', value)]);
+        }).then(() => true, error => { assert.equal(error.message, REFUSED); return false; });
+        const runs = [execute(1)];
+        await ready;
+        for (let i = 2; i <= 10; i++) runs.push(execute(i));
+        release();
+        const results = await Promise.all(runs);
+        await tick(0);
+        const latest = failsLast ? 9 : 10;
+        assert.deepEqual(selections, [latest]);
+        assert.equal(readPreset(host.ps), latest);
+        assert.equal(host.commits, results.filter(Boolean).length);
+        assert.deepEqual(host.notices, Array(failsLast ? 2 : 1).fill(REFUSED));
+        await execute(11);
+        assert.deepEqual(selections, [latest, 11]);
+        assert.equal(host.ps.core.isModal, false);
+    }
+
+    // Registration during a burst waits for its final state. Unregistering cancels a pending
+    // initial notification, and one listener's exception cannot silence another listener.
+    {
+        let entered, release;
+        const ready = new Promise(resolve => { entered = resolve; });
+        const held = new Promise(resolve => { release = resolve; });
+        const host = makeHost({ settingsForResult: settingsForPreset,
+            deliveryGate: async params => { if (params.transaction === 1) { entered(); await held; } } });
+        const first = [], added = [], removed = [];
+        const a = () => { first.push(readPreset(host.ps)); };
+        const b = () => { added.push(readPreset(host.ps)); };
+        const c = () => { removed.push(readPreset(host.ps)); };
+        await host.ps.action.addNotificationListener(['select'], a);
+        await tick(0);
+        const execute = value => host.ps.core.executeAsModal(async () => { await host.ps.action.batchPlay([op('set', value)]); });
+        const runs = [execute(2)];
+        await ready;
+        runs.push(execute(3));
+        await host.ps.action.addNotificationListener(['select'], () => { throw new Error('Own listener failure'); });
+        await host.ps.action.addNotificationListener(['select'], b);
+        await host.ps.action.addNotificationListener(['select'], c);
+        await tick(0);
+        assert.deepEqual(first, [1]);
+        assert.deepEqual(added, []);
+        await host.ps.action.removeNotificationListener(['select'], c);
+        release();
+        await Promise.all(runs);
+        await tick(0);
+        assert.deepEqual(first, [1, 3]);
+        assert.deepEqual(added, [3]);
+        assert.deepEqual(removed, []);
+        const standalone = [];
+        await host.ps.action.addNotificationListener(['select'], () => { standalone.push(readPreset(host.ps)); });
+        await tick(0);
+        assert.deepEqual(standalone, [3]);
+        assert.deepEqual(first, [1, 3], 'initial registration notifies only the newly registered listener');
+    }
+
+    // A listener can reserve a new Apply synchronously. Later listeners wait for that new
+    // result instead of receiving the older event after the UI has already requested a change.
+    {
+        const host = makeHost({ settingsForResult: settingsForPreset });
+        const first = [], second = [];
+        let reentry;
+        const execute = value => host.ps.core.executeAsModal(async () => { await host.ps.action.batchPlay([op('set', value)]); });
+        await host.ps.action.addNotificationListener(['select'], () => {
+            const value = readPreset(host.ps); first.push(value);
+            if (value === 2 && !reentry) reentry = execute(3);
+        });
+        await host.ps.action.addNotificationListener(['select'], () => { second.push(readPreset(host.ps)); });
+        await tick(0);
+        first.length = second.length = 0;
+        await execute(2);
+        await tick(0);
+        assert.ok(reentry, 'the first observer started its controlled follow-up Apply');
+        await reentry;
+        await tick(0);
+        assert.deepEqual(first, [2, 3]);
+        assert.deepEqual(second, [3], 'the unserved observer must see only the latest result');
+        assert.equal(host.commits, 2);
     }
 
     // Nested executeAsModal still runs inside the operation: awaited from its own code, and even

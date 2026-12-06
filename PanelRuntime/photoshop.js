@@ -49,11 +49,46 @@
     let records = new Map([[sourceID, newLayer(job.layerName || 'Active layer', 'pixel')]]);
 
     const notificationListeners = new Map();
+    const pendingSelectionListeners = new Set();
+    let selectionNoticeScheduled = false;
     function notifyEditableSelection(listener) {
         const events = notificationListeners.get(listener);
         if (!events?.has('select') && !events?.has('all')) return;
-        const descriptor = {_obj: 'select', _target: [{_ref: 'layer', _id: sourceID}], layerID: [sourceID]};
-        Promise.resolve().then(() => listener('select', descriptor)).catch(() => {});
+        pendingSelectionListeners.add(listener);
+        flushEditableSelection();
+    }
+
+    function flushEditableSelection() {
+        if (!pendingSelectionListeners.size || selectionNoticeScheduled) return;
+        selectionNoticeScheduled = true;
+        // Reservations precede the asynchronous nested/independent classification. Waiting on
+        // their last turn covers that interval too; waitingOperations alone does not yet count it.
+        const after = turns;
+        after.then(() => {
+            selectionNoticeScheduled = false;
+            // A callback can reserve another turn before this microtask runs. Never let an older
+            // successful result's selection event replace UI settings that turn has not used yet.
+            if (transaction || waitingOperations !== 0 || turns !== after) {
+                if (turns !== after) flushEditableSelection();
+                return;
+            }
+            const listeners = [...pendingSelectionListeners];
+            pendingSelectionListeners.clear();
+            for (const [index, listener] of listeners.entries()) {
+                // A preceding listener may itself start an Apply. Unserved listeners follow
+                // that turn rather than seeing metadata which it is about to replace.
+                if (transaction || waitingOperations !== 0 || turns !== after) {
+                    for (const pending of listeners.slice(index)) pendingSelectionListeners.add(pending);
+                    flushEditableSelection();
+                    return;
+                }
+                const events = notificationListeners.get(listener);
+                if (!events?.has('select') && !events?.has('all')) continue;
+                const descriptor = {_obj: 'select', _target: [{_ref: 'layer', _id: sourceID}], layerID: [sourceID]};
+                try { Promise.resolve(listener('select', descriptor)).catch(() => {}); }
+                catch (_) { /* One listener must not prevent delivery to the remaining listeners. */ }
+            }
+        });
     }
     let editableLayer = job.editableLayer;
     function setEditableLayer(metadata) {
@@ -1057,6 +1092,7 @@
             if (notifySelection) {
                 for (const listener of notificationListeners.keys()) notifyEditableSelection(listener);
             }
+            flushEditableSelection();
             for (const id of handles.keys()) {
                 if (!records.has(id)) handles.delete(id);
             }
@@ -1231,6 +1267,7 @@
             if (!registered) return;
             for (const event of events) registered.delete(event?.event ?? event);
             if (!registered.size) notificationListeners.delete(listener);
+            if (!registered.has('select') && !registered.has('all')) pendingSelectionListeners.delete(listener);
         },
         batchPlay(descriptors, options = {}) {
             if (!Array.isArray(descriptors)) throw new TypeError('Photoshop actions must be an array of descriptors.');
