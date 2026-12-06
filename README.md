@@ -144,6 +144,8 @@ For RGB, Grayscale, and Lab documents, the capture renders the visible layers on
 
 When an Apply or a placement cannot finish, the panel shows the reason with a **Dismiss** button, even if the plug-in ignores the error. Examples include an open PhotoCraft dialog or a changed document. The panel keeps its settings, so you can retry. The next operation clears the notice.
 
+Opaque captured images enter the private workspace as ordinary pixel layers, so grouping and moving the capture do not inherit a locked Background from image import. The original editor document is unchanged.
+
 Adjustment compatibility validates noninteractive Action Manager metadata, brightness legacy mode, monochrome and RGB channel-mixer rows, and RGB/composite levels. Unsupported fields and workspace restrictions report the action and field rather than a generic adjustment failure. Regression checks use original synthetic images and descriptors; they do not establish support for every vendor preset.
 
 Texturelabs Retratone 1.0.6 activated through its official Verify form inside PhotoCraft. Reopening the package after restarting PhotoCraft retained activation. The original Presets button opens a separate gallery under the main panel. With an 8-bit RGB source at native resolution, Apply creates an editable Smart Object and hides the source underneath it. Move the Scale slider to update the existing object. To resume editing, save as PSD, select the Smart Object after reopening the document, and open the original CCX again.

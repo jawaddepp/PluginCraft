@@ -7,10 +7,10 @@ index bef42fe..b49337a 100644
 +plugincraft = ["photocraft-ui-egui/plugincraft"]
 diff --git a/apps/photocraft/src/actionjson.rs b/apps/photocraft/src/actionjson.rs
 new file mode 100644
-index 0000000..35a45e7
+index 0000000..99d29a6
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson.rs
-@@ -0,0 +1,914 @@
+@@ -0,0 +1,950 @@
 +//! A disposable engine session. Only the host supplies exchange paths.
 +mod adjust;
 +mod assets;
@@ -417,6 +417,13 @@ index 0000000..35a45e7
 +                        return Err("source too large".into());
 +                    }
 +                    let v = photocraft_engine::file_cmds::open_bytes_as(&mut s, name, &bytes, Some(ext), None)?;
++                    // A PNG is a captured layer, not a newly opened editor document. Opaque
++                    // PNG import can create a locked Background, while the panel's virtual
++                    // source is an ordinary pixel layer. Keep those contracts identical before
++                    // a panel groups, moves or converts its source. The editor is untouched.
++                    if !native && s.active().is_some_and(|state| state.active_layer.is_some_and(|id| state.doc.is_background(id))) {
++                        s.execute("layer.new.layerFromBackground", json!({}))?;
++                    }
 +                    if native {
 +                        let state = s.active().ok_or("missing document")?;
 +                        let index = match req.get("sourceLayerIndex") {
@@ -536,7 +543,9 @@ index 0000000..35a45e7
 +                        let (name, size_key, bytes) = if req["preferLayeredResult"] == true || retain_source {
 +                            let encoded = photocraft_format::PcraftWriter::save_transfer(&state.doc, MAX_NATIVE_BYTES);
 +                            let bytes = if retain_source {
-+                                encoded.map_err(|e| format!("could not retain the filter's editable source within the 384 MiB limit: {e}. No result has been applied"))?
++                                encoded.map_err(|e| {
++                                    format!("could not retain the filter's editable source within the 384 MiB limit: {e}. No result has been applied")
++                                })?
 +                            } else {
 +                                encoded?
 +                            };
@@ -858,6 +867,33 @@ index 0000000..35a45e7
 +            assert_eq!(replies[2]["ok"], false, "{replies:?}");
 +            assert_eq!(std::fs::read_dir(refused.path()).unwrap().count(), 1, "only the source remains");
 +        }
++    }
++
++    #[test]
++    fn opaque_capture_starts_as_a_groupable_pixel_layer_without_changing_its_pixels() {
++        let dir = tempfile::tempdir().unwrap();
++        filled_png(dir.path(), 24, 16);
++        let input = std::fs::read(dir.path().join("source.png")).unwrap();
++        let mut imported = Session::new();
++        photocraft_engine::file_cmds::open_bytes_as(&mut imported, "source.png", &input, Some("png"), None).unwrap();
++        assert!(imported.active().unwrap().doc.background().is_some(), "the opaque import exercises the Background conversion");
++        let expected = photocraft_compose::flatten(&imported.active().unwrap().doc).to_rgba8().pixels;
++        let replies = exchange(
++            dir.path(),
++            &[
++                json!({"command":"begin","id":1,"sourceName":"Captured layer"}),
++                json!({"command":"step","id":2,"descriptor":{"_obj":"make","_target":[{"_ref":"layerSection"}],
++                "from":{"_ref":"layer","_enum":"ordinal","_value":"targetEnum"},"using":{"_obj":"layerSection","name":"Synthetic group"}}}),
++                json!({"command":"finish","id":3,"renderOnly":true}),
++            ],
++        );
++        assert!(replies.iter().all(|reply| reply["ok"] == true), "{replies:?}");
++        assert_eq!(replies[0]["result"]["state"]["layers"][0]["name"], "Captured layer");
++        let bytes = std::fs::read(dir.path().join("result.png")).unwrap();
++        let mut rendered = Session::new();
++        photocraft_engine::file_cmds::open_bytes_as(&mut rendered, "result.png", &bytes, Some("png"), None).unwrap();
++        assert_eq!(photocraft_compose::flatten(&rendered.active().unwrap().doc).to_rgba8().pixels, expected);
++        assert_eq!(std::fs::read(dir.path().join("source.png")).unwrap(), input);
 +    }
 +
 +    #[test]
