@@ -163,6 +163,83 @@ async function main() {
         assert.equal(host.ps.core.isModal, false);
     }
 
+    // A batch is a value at invocation, even when another native request holds the worker.
+    // Preparing the next preset by reusing descriptors must not edit this queued request.
+    {
+        let entered, release;
+        const ready = new Promise(resolve => { entered = resolve; });
+        const held = new Promise(resolve => { release = resolve; });
+        const received = [];
+        const host = makeHost({ requestGate: async params => {
+            if (params.command !== 'step') return;
+            received.push(copy(params.descriptor));
+            if (params.descriptor.tag === 0) { entered(); await held; }
+        } });
+        await host.ps.core.executeAsModal(async () => {
+            const first = host.ps.action.batchPlay([op('set', 0)]);
+            await ready;
+            const shared = [1, 2];
+            const descriptor = { ...op('set', 1),
+                _target: [{ _ref: 'property', _property: 'generatorSettings' }, op('set', 1)._target[0]],
+                to: { _obj: 'generatorSettings', preset: { name: 'Before', weights: shared, repeated: shared } } };
+            const descriptors = [descriptor];
+            const queued = host.ps.action.batchPlay(descriptors, {});
+            descriptor.tag = 99;
+            descriptor.to.preset.name = 'After';
+            shared[0] = 99;
+            descriptors.push(op('set', 2));
+            release();
+            await first;
+            await queued;
+        });
+        assert.deepEqual(received.map(d => d.tag), [0, 1], 'the descriptor array and each descriptor are captured at invocation');
+        assert.deepEqual(received[1].to.preset, { name: 'Before', weights: [1, 2], repeated: [1, 2] });
+        assert.equal(host.commits, 1);
+    }
+
+    for (const continueOnError of [false, true]) {
+        let entered, release;
+        const ready = new Promise(resolve => { entered = resolve; });
+        const held = new Promise(resolve => { release = resolve; });
+        const host = makeHost({ failStep: refuse, requestGate: async params => {
+            if (params.command === 'step' && params.descriptor.tag === 0) { entered(); await held; }
+        } });
+        let results;
+        await assert.rejects(host.ps.core.executeAsModal(async () => {
+            const first = host.ps.action.batchPlay([op('set', 0)]);
+            await ready;
+            const options = { continueOnError };
+            const queued = host.ps.action.batchPlay([op('transform', 1), op('set', 2)], options);
+            options.continueOnError = !continueOnError;
+            release();
+            await first;
+            results = await queued;
+        }), { message: REFUSED });
+        assert.equal(results.length, continueOnError ? 2 : 1, 'the invocation fixes the queued error policy');
+        assert.ok(results.every(result => result.message === REFUSED));
+        assert.deepEqual(host.notices, [REFUSED]);
+        assert.equal(host.commits, 0);
+    }
+
+    // A cyclic call is refused before it is admitted, so a caller that catches the input error
+    // can still perform a valid edit in the same modal scope.
+    {
+        const host = makeHost();
+        await host.ps.core.executeAsModal(async () => {
+            const descriptor = op('set', 0);
+            descriptor.to = descriptor;
+            assert.throws(() => host.ps.action.batchPlay([descriptor]), /must not contain cycles/);
+            const options = {};
+            options.self = options;
+            assert.throws(() => host.ps.action.batchPlay([op('set', 0)], options), /must not contain cycles/);
+            assert.equal(steps(host).length, 0, 'invalid inputs must not reach the native worker');
+            await host.ps.action.batchPlay([op('set', 1)]);
+        });
+        assert.deepEqual(steps(host).map(s => s.split(':')[1]), ['1']);
+        assert.equal(host.commits, 1);
+        assert.deepEqual(host.notices, []);
+    }
+
     // The first failure is the notice and the reason the Apply fails; a retry runs again.
     {
         const host = makeHost({ failStep: refuse });

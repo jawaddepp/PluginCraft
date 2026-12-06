@@ -1251,6 +1251,31 @@
         return results;
     }
 
+    function snapshotBatchValue(value) {
+        const active = new WeakSet();
+        const copies = new WeakMap();
+        function copy(value, depth) {
+            if (value == null || typeof value === 'string' || typeof value === 'boolean') return value;
+            if (typeof value === 'number' && Number.isFinite(value)) return value;
+            if (typeof value !== 'object') throw new TypeError('Photoshop action inputs must contain JSON values.');
+            if (depth > 64) throw new TypeError('The Photoshop descriptor is nested too deeply.');
+            if (active.has(value)) throw new TypeError('Photoshop action inputs must not contain cycles.');
+            if (copies.has(value)) return copies.get(value);
+            if (!Array.isArray(value) && Object.prototype.toString.call(value) !== '[object Object]') {
+                throw new TypeError('Photoshop action inputs must contain JSON objects and arrays.');
+            }
+            active.add(value);
+            const result = Array.isArray(value) ? new Array(value.length) : {};
+            copies.set(value, result);
+            for (const [key, child] of Object.entries(value)) {
+                Object.defineProperty(result, key, { value: copy(child, depth + 1), enumerable: true, writable: true, configurable: true });
+            }
+            active.delete(value);
+            return result;
+        }
+        return copy(value, 0);
+    }
+
     const action = Object.freeze({
         async addNotificationListener(events, listener) {
             if (!Array.isArray(events) || typeof listener !== 'function') return;
@@ -1271,6 +1296,10 @@
         },
         batchPlay(descriptors, options = {}) {
             if (!Array.isArray(descriptors)) throw new TypeError('Photoshop actions must be an array of descriptors.');
+            // The native command queue may wait behind another request. Capture each call's
+            // values now, rather than reading settings objects the caller may subsequently edit.
+            descriptors = descriptors.map(snapshotBatchValue);
+            options = snapshotBatchValue(options);
             if (options.synchronousExecution === true && descriptors.every(descriptor => descriptor?._obj === 'get')) {
                 const results = [];
                 for (const descriptor of descriptors) {

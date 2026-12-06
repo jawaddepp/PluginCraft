@@ -154,6 +154,8 @@ ActionJSON property reads return detached values. Preparing a preset by changing
 
 Selection refreshes wait until reserved modal operations finish. An intermediate Apply therefore cannot reload older settings over a newer preset choice while more Applies are waiting. Listeners receive the final committed selection, including when a later operation fails.
 
+Each `batchPlay` call also captures its descriptors and options immediately. Later changes to the caller's objects cannot change queued actions or their error policy. Cyclic or unsupported non-JSON values are refused before a native request starts.
+
 Texturelabs Retratone 1.0.6 activated through its official Verify form inside PhotoCraft. Reopening the package after restarting PhotoCraft retained activation. The original Presets button opens a separate gallery under the main panel. With an 8-bit RGB source at native resolution, Apply creates an editable Smart Object and hides the source underneath it. Move the Scale slider to update the existing object. To resume editing, save as PSD, select the Smart Object after reopening the document, and open the original CCX again.
 
 The patched editor runs supported Photoshop Smart Object, layer style, and imaging actions in a disposable native engine session. Its RGB8 workspace supports up to 16,777,216 pixels and 384 MiB per layered result. The guarded handoff uses a private PhotoCraft bundle and updates only the selected effect after the workspace completes. Retratone settings persist in PhotoCraft's PSD metadata.

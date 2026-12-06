@@ -49,6 +49,28 @@ async function main() {
         vertical: {_unit: 'pixelsUnit', _value: 210}});
     assert.deepEqual(metadata.resolution, {_unit: 'densityUnit', _value: 300});
     assert.deepEqual(metadata.targetLayersIDs, [{_ref: 'layer', _id: source.id}]);
+    // The virtual path also awaits between descriptors. Reusing a caller's mutable descriptor
+    // array or error options must not alter the batch that is already running.
+    const nextGet = {_obj: 'get', _target: [{_property: 'resolution'}, active('document')]};
+    const queuedGets = action.batchPlay([{_obj: 'get', _target: [active('layer')]}, nextGet]);
+    nextGet._target[0]._property = 'unavailableAfterCall';
+    const capturedGets = await queuedGets;
+    assert.deepEqual(JSON.parse(JSON.stringify(capturedGets[1].resolution)), {_unit: 'densityUnit', _value: 300});
+    for (const continueOnError of [false, true]) {
+        const options = {continueOnError};
+        const pending = action.batchPlay([{_obj: 'unknownAction'}, {_obj: 'get', _target: [active('document')]}], options);
+        options.continueOnError = !continueOnError;
+        assert.equal((await pending).length, continueOnError ? 2 : 1);
+    }
+    const immediate = action.batchPlay([{_obj: 'get', _target: [active('document')]}], {synchronousExecution: true});
+    assert.ok(Array.isArray(immediate), 'synchronous property gets must retain their immediate array return');
+    assert.equal(immediate[0].documentID, document.id);
+    const cyclic = {_obj: 'get', _target: [active('document')]};
+    cyclic.self = cyclic;
+    assert.throws(() => action.batchPlay([cyclic]), /must not contain cycles/);
+    assert.throws(() => action.batchPlay([{_obj: 'get', effect: () => {}}]), /must contain JSON values/);
+    assert.equal(commits.length, 0, 'invalid or read-only inputs must not commit document changes');
+    assert.equal(document.activeLayers[0], source);
     for (const target of [[], [active('layer'), {_ref: 'document', _id: 999}],
         [active('layer'), {_property: '__proto__'}], [{_ref: 'layer', _id: 999}],
         [{...active('layer'), _id: source.id}], [active('layer'), active('layer')]]) {
