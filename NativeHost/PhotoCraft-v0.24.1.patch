@@ -2578,10 +2578,10 @@ index 0000000..ee3edde
 +mod tests;
 diff --git a/apps/photocraft/src/actionjson/mapper/tests.rs b/apps/photocraft/src/actionjson/mapper/tests.rs
 new file mode 100644
-index 0000000..529e507
+index 0000000..af4e0e8
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/mapper/tests.rs
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,262 @@
 +use super::translate;
 +use photocraft_engine::{Session, doc::LayerContent, inspect};
 +use serde_json::{Value, json};
@@ -2725,6 +2725,71 @@ index 0000000..529e507
 +        let mut invalid = descriptor.clone();
 +        invalid[key] = value;
 +        assert!(translate(&invalid).is_err(), "{invalid}");
++    }
++}
++
++#[test]
++fn black_and_white_executes_with_fractional_tint_without_quantizing_its_pixels() {
++    use photocraft_doc::Adjustment;
++
++    let tint = [225.125_f64, 111.5, 3.75];
++    let weights = [53., 62., 19., 75., 11., 88.];
++    for use_tint in [false, true] {
++        let mut session = Session::new();
++        session.execute("file.new", json!({"width":4,"height":2,"depth":32,"background":"transparent"})).unwrap();
++        session
++            .edit("Own colour fixture", |doc, active| {
++                let bounds = doc.bounds();
++                let surface = doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap();
++                let format = surface.format();
++                let rgba = [
++                    [0.1, 0.2, 0.3, 1.],
++                    [0.9, 0.2, 0.1, 1.],
++                    [0.2, 0.8, 0.4, 1.],
++                    [0.1, 0.3, 0.9, 1.],
++                    [0.7, 0.6, 0.1, 1.],
++                    [0.2, 0.7, 0.8, 1.],
++                    [0.8, 0.2, 0.7, 1.],
++                    [0.5, 0.5, 0.5, 1.],
++                ];
++                let data = rgba.into_iter().flat_map(|p| photocraft_raster::from_rgba(&format, p)).collect::<Vec<_>>();
++                surface.write_region(bounds, &data);
++                Ok(())
++            })
++            .unwrap();
++        let state = session.active().unwrap();
++        let layer = state.active_layer.unwrap();
++        let bounds = state.doc.bounds();
++        let source = state.doc.layer(layer).unwrap().surface().unwrap().clone();
++        let original = (bounds.y0..bounds.y1).flat_map(|y| (bounds.x0..bounds.x1).map(move |x| (x, y))).map(|(x, y)| source.rgba(x, y)).collect::<Vec<_>>();
++        let mut expected = photocraft_compose::Buffer { rect: bounds, px: original.clone() };
++        let adjustment = Adjustment::BlackWhite { weights, tint: use_tint.then(|| tint.map(|v| (v / 255.) as f32)) };
++        let mode = state.doc.mode;
++        let sample = source.format().sample;
++        let transfer = photocraft_compose::adjust::Transfer::for_document(mode, sample);
++        photocraft_compose::adjust::apply_in(&adjustment, &mut expected, transfer, Some(sample), mode);
++        run(
++            &mut session,
++            json!({
++                "_obj":"blackAndWhite", "_isCommand":true,
++                "presetKind":{"_enum":"presetKindType","_value":"presetKindCustom"},
++                "red":53,"yellow":62,"grain":19,"cyan":75,"blue":11,"magenta":88,"useTint":use_tint,
++                "tintColor":{"_obj":"RGBColor","red":tint[0],"grain":tint[1],"blue":tint[2]}
++            }),
++        );
++        let surface = session.active().unwrap().doc.layer(layer).unwrap().surface().unwrap();
++        let result = (bounds.y0..bounds.y1).flat_map(|y| (bounds.x0..bounds.x1).map(move |x| (x, y))).map(|(x, y)| surface.rgba(x, y)).collect::<Vec<_>>();
++        assert_eq!(result, expected.px, "tint={use_tint}: the registered command must execute the translated values");
++        assert_ne!(result, original, "the fixture must exercise an adjustment");
++        if use_tint {
++            let mut rounded = photocraft_compose::Buffer { rect: bounds, px: original };
++            let adjustment = Adjustment::BlackWhite { weights, tint: Some(tint.map(|v| (v.round() / 255.) as f32)) };
++            photocraft_compose::adjust::apply_in(&adjustment, &mut rounded, transfer, Some(sample), mode);
++            assert!(
++                result.iter().flatten().zip(rounded.px.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-5),
++                "rounding the tint to hex would change float pixels"
++            );
++        }
 +    }
 +}
 +
@@ -3717,6 +3782,33 @@ index be3711c..31ef5f3 100644
 +    assert!(whole.iter().any(|a| *a > 0.0 && *a < 1.0), "the fixture has partial coverage");
 +    assert!(banded.iter().zip(&whole).all(|(a, b)| a.to_bits() == b.to_bits()), "banded alpha differs from the whole region's");
 +}
+diff --git a/crates/engine-core/src/cmd/adjust_cmds/tests.rs b/crates/engine-core/src/cmd/adjust_cmds/tests.rs
+index 04833b0..f666fa9 100644
+--- a/crates/engine-core/src/cmd/adjust_cmds/tests.rs
++++ b/crates/engine-core/src/cmd/adjust_cmds/tests.rs
+@@ -1223,0 +1224,22 @@ fn black_white_auto_spreads_the_greys() {
++#[test]
++fn registered_black_white_commands_accept_fractional_colours_and_reject_malformed_ones() {
++    let tint = [225.125_f64 / 255., 111.5 / 255., 3.75 / 255.];
++    for command in ["image.adjustments.blackWhite", "layer.newAdjustmentLayer.blackWhite"] {
++        let mut s = session(32, "rgb");
++        for bad in [json!(true), json!("#nothex"), json!([0.1, 0.2]), json!([0.1, "green", 0.3]), json!({"red":0.1})] {
++            let before = (s.active().unwrap().revision, pixels(&s));
++            assert!(s.execute(command, json!({"tint":true,"tintColor":bad})).is_err(), "{command}: {bad}");
++            assert_eq!((s.active().unwrap().revision, pixels(&s)), before, "invalid colours must not edit the document");
++        }
++        s.execute(command, json!({"tint":true,"tintColor":tint})).unwrap();
++        if command.starts_with("layer.") {
++            let state = s.active().unwrap();
++            let layer = state.doc.layer(state.active_layer.unwrap()).unwrap();
++            let LayerContent::Adjustment(Adjustment::BlackWhite { tint: Some(actual), .. }) = &layer.content else {
++                panic!("expected Black & White adjustment")
++            };
++            assert_eq!(*actual, tint.map(|v| v as f32));
++        }
++    }
++}
++
 diff --git a/crates/engine-core/src/cmd/file_cmds.rs b/crates/engine-core/src/cmd/file_cmds.rs
 index 07c8df0..278281e 100644
 --- a/crates/engine-core/src/cmd/file_cmds.rs
@@ -4396,6 +4488,13 @@ index 2bb946a..a2fc689 100644
 +    let patterns = unpack_patterns(doc, &mut layers, patterns);
 @@ -195,0 +284 @@ pub(super) fn convert_to_layers(s: &mut Session, p: &Value) -> Result<Value> {
 +        doc.patterns.extend(patterns);
+diff --git a/crates/engine-core/src/cmd/table/image/adjustments.rs b/crates/engine-core/src/cmd/table/image/adjustments.rs
+index a8637fb..644a194 100644
+--- a/crates/engine-core/src/cmd/table/image/adjustments.rs
++++ b/crates/engine-core/src/cmd/table/image/adjustments.rs
+@@ -36 +36 @@ pub fn specs() -> Vec<CommandSpec> {
+-            r##"{"reds":-200..300=40,"yellows":-200..300=60,"greens":-200..300=40,"cyans":-200..300=60,"blues":-200..300=20,"magentas":-200..300=80,"tint":bool=false,"tintColor":"#rrggbb"}"##,
++            r##"{"reds":-200..300=40,"yellows":-200..300=60,"greens":-200..300=40,"cyans":-200..300=60,"blues":-200..300=20,"magentas":-200..300=80,"tint":bool=false,"tintColor":color} (tintColor: \"#rrggbb\" or [r,g,b] in 0..1; fractional components retain their precision)"##,
 diff --git a/crates/engine-core/src/cmd/transform_cmds.rs b/crates/engine-core/src/cmd/transform_cmds.rs
 index a78e20d..2eb305c 100644
 --- a/crates/engine-core/src/cmd/transform_cmds.rs
@@ -6774,6 +6873,108 @@ index 50fed6c..5a44508 100644
 @@ -19,0 +20,2 @@ mod gpu;
 +#[cfg(target_os = "macos")]
 +mod plugincraft_dock;
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index 22f2278..58ec584 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -5,0 +6,3 @@ use super::{
++#[cfg(all(test, not(target_arch = "wasm32")))]
++mod history_paint_tests;
++
+@@ -8,0 +12 @@ impl PhotocraftApp {
++        let history_before = self.session.active().map(|state| (state.doc.id, state.revision));
+@@ -67,0 +72,7 @@ impl PhotocraftApp {
++        if matches!(id, "edit.undo" | "edit.redo") && result.is_ok() && history_before != self.session.active().map(|state| (state.doc.id, state.revision)) {
++            // Native menus and docked panels can deliver history while the covered window
++            // runs logic without UI passes. A repaint alone can be consumed by another logic
++            // tick; publish the restored pixels with one physical paint, even when occluded.
++            self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
++            self.ctx.request_repaint();
++        }
+diff --git a/crates/ui-egui/src/app/commands/history_paint_tests.rs b/crates/ui-egui/src/app/commands/history_paint_tests.rs
+new file mode 100644
+index 0000000..53e2638
+--- /dev/null
++++ b/crates/ui-egui/src/app/commands/history_paint_tests.rs
+@@ -0,0 +1,78 @@
++//! A history command arriving while the native window runs logic without painting must publish
++//! its restored pixels. Ordinary repaint requests can otherwise produce only another hidden
++//! logic tick, leaving the canvas and chrome on the previous history state until a zoom/input.
++
++use crate::{PhotocraftApp, Services};
++use eframe::App as _;
++use egui::{Context, RawInput, ViewportCommand, ViewportId};
++use photocraft_engine::Session;
++use serde_json::json;
++
++fn pixels(app: &PhotocraftApp) -> Vec<u8> {
++    photocraft_compose::flatten(&app.session.active().unwrap().doc).to_rgba8().pixels
++}
++
++fn requests_paint(output: &egui::LogicOutput) -> bool {
++    output.viewport_commands.get(&ViewportId::ROOT).is_some_and(|commands| commands.contains(&ViewportCommand::RequestPaintWhileHidden))
++}
++
++fn host_input() -> RawInput {
++    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
++    let mut raw = RawInput { viewport_id: ViewportId::ROOT, screen_rect: Some(rect), focused: false, ..Default::default() };
++    raw.viewports.insert(
++        ViewportId::ROOT,
++        egui::ViewportInfo { inner_rect: Some(rect), native_pixels_per_point: Some(1.0), minimized: Some(false), ..Default::default() },
++    );
++    raw
++}
++
++fn history_tick(
++    app: &mut PhotocraftApp,
++    ctx: &Context,
++    transport: &std::sync::mpsc::Sender<crate::ControlRequest>,
++    frame: &mut eframe::Frame,
++    command: &str,
++) -> (egui::LogicOutput, serde_json::Value) {
++    let (request, reply) = crate::ControlRequest::new("engine.execute", json!({"command":command,"params":{}}));
++    transport.send(request).unwrap();
++    let output = ctx.run_logic(&host_input(), |ctx| app.logic(ctx, frame));
++    (output, reply.try_recv().expect("the history command completes in the logic tick"))
++}
++
++#[test]
++fn hidden_logic_history_restores_pixels_and_requests_a_paint_without_input_or_capture() {
++    let mut app = PhotocraftApp::new(Session::new(), Services::default());
++    app.run("file.new", json!({"width":16,"height":12,"background":"#336699"})).unwrap();
++    let original = pixels(&app);
++    let layer = app.session.active().unwrap().active_layer;
++    app.run("edit.fill", json!({"color":"#cc8844"})).unwrap();
++    let edited = pixels(&app);
++    assert_ne!(edited, original, "the edit must visibly change our synthetic input");
++    assert_eq!(app.session.active().unwrap().active_layer, layer, "the history transition keeps the layer identity");
++
++    let ctx = app.ctx().clone();
++    let (transport, requests) = std::sync::mpsc::channel();
++    app = app.with_control(requests);
++    let mut frame = eframe::Frame::_new_kittest();
++    // No UI pass, screenshot or synthetic input forces a paint on the command's behalf.
++    let idle = ctx.run_logic(&host_input(), |ctx| app.logic(ctx, &mut frame));
++    assert!(!requests_paint(&idle), "an idle hidden window must not continually force a paint");
++
++    let (undo, reply) = history_tick(&mut app, &ctx, &transport, &mut frame, "edit.undo");
++    assert_eq!(reply["ok"], true, "{reply}");
++    assert_eq!(pixels(&app), original, "Undo restored the source pixels before it asks the host to paint them");
++    assert_eq!(app.session.active().unwrap().active_layer, layer);
++    assert!(requests_paint(&undo), "a successful Undo must publish its restored state even while the host runs only hidden logic");
++
++    let (redo, reply) = history_tick(&mut app, &ctx, &transport, &mut frame, "edit.redo");
++    assert_eq!(reply["ok"], true, "{reply}");
++    assert_eq!(pixels(&app), edited, "Redo restored the edited pixels before it asks the host to paint them");
++    assert_eq!(app.session.active().unwrap().active_layer, layer);
++    assert!(requests_paint(&redo), "a successful Redo must publish the restored result without requiring a zoom or another input");
++
++    let (exhausted, _) = history_tick(&mut app, &ctx, &transport, &mut frame, "edit.redo");
++    assert_eq!(pixels(&app), edited);
++    assert!(!requests_paint(&exhausted), "a refused or no-op Redo must not force a hidden paint");
++    let idle = ctx.run_logic(&host_input(), |ctx| app.logic(ctx, &mut frame));
++    assert!(!requests_paint(&idle), "the one-shot history wake must not keep a hidden window painting");
++}
 diff --git a/crates/ui-egui/src/app/frame.rs b/crates/ui-egui/src/app/frame.rs
 index 3a317ed..ca896c0 100644
 --- a/crates/ui-egui/src/app/frame.rs

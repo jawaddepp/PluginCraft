@@ -16,7 +16,7 @@ const BUSY = 'The Photoshop action workspace is unavailable or busy.';
 const copy = value => JSON.parse(JSON.stringify(value));
 const tick = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-function makeHost({ failStep, workerDelay = 1, deliveryDelay = 1 } = {}) {
+function makeHost({ failStep, workerDelay = 1, deliveryDelay = 1, requestGate, deliveryGate } = {}) {
     const log = [];
     const notices = [];
     let workspace = null, owner = null, failure = null, inFlight = false, applyInFlight = false, generation = 0;
@@ -50,6 +50,7 @@ function makeHost({ failStep, workerDelay = 1, deliveryDelay = 1 } = {}) {
         }
         inFlight = true;
         await tick(workerDelay);
+        await requestGate?.(params);
         let outcome = null;
         if (!current.alive) outcome = { message: CLOSED };
         else if (params.command === 'step') {
@@ -69,6 +70,7 @@ function makeHost({ failStep, workerDelay = 1, deliveryDelay = 1 } = {}) {
         }
         if (params.command === 'finish') {
             workspace = null; applyInFlight = true;
+            await deliveryGate?.(params);
             await tick(deliveryDelay);
             applyInFlight = false; entry.out = 'delivered'; commits++;
             return { editableLayer: { name: 'Result', generatorSettings: { s: 1 } } };
@@ -128,6 +130,32 @@ const steps = host => host.log.filter(e => e.command === 'step').map(e => `${e.o
 
 async function main() {
     const refuse = d => d._obj === 'transform' ? REFUSED : null;
+
+    // The public modal state remains true through awaits and nested scopes, and clears after
+    // either success or failure, so a UI can defer another change until its Apply has ended.
+    {
+        const host = makeHost();
+        assert.equal(host.ps.core.isModal, false);
+        await host.ps.core.executeAsModal(async () => {
+            assert.equal(host.ps.core.isModal, true);
+            await host.ps.action.batchPlay([op('newPlacedLayer', 0)]);
+            assert.equal(host.ps.core.isModal, true);
+            await host.ps.core.executeAsModal(async () => {
+                assert.equal(host.ps.core.isModal, true);
+            });
+            assert.equal(host.ps.core.isModal, true);
+        });
+        assert.equal(host.ps.core.isModal, false);
+        await assert.rejects(host.ps.core.executeAsModal(async () => {
+            assert.equal(host.ps.core.isModal, true);
+            throw new Error('Own controlled failure');
+        }), /Own controlled failure/);
+        assert.equal(host.ps.core.isModal, false);
+        await host.ps.core.executeAsModal(async () => {
+            assert.equal(host.ps.core.isModal, true);
+        });
+        assert.equal(host.ps.core.isModal, false);
+    }
 
     // The first failure is the notice and the reason the Apply fails; a retry runs again.
     {
@@ -222,13 +250,79 @@ async function main() {
         assert.deepEqual(owners, [...owners].sort((a, b) => a - b));
     }
 
+    // Eleven independent Applies arriving at a native await or during delivery keep their own
+    // workspaces and settle in call order. A failure in the middle must not discard later work.
+    // Explicit gates establish the arrival phase without depending on wall-clock timing.
+    for (const phase of ['native', 'delivery']) {
+        let entered, release;
+        const ready = new Promise(resolve => { entered = resolve; });
+        const held = new Promise(resolve => { release = resolve; });
+        const host = makeHost({ failStep: refuse,
+            requestGate: phase === 'native' ? async params => {
+                if (params.transaction === 1 && params.command === 'step' && params.descriptor.tag === 0) {
+                    entered(); await held;
+                }
+            } : undefined,
+            deliveryGate: phase === 'delivery' ? async params => {
+                if (params.transaction === 1) { entered(); await held; }
+            } : undefined });
+        const trace = [];
+        const runs = [apply(host.ps, playlist(5), 'apply0', trace)];
+        await ready;
+        for (let i = 1; i <= 10; i++) {
+            runs.push(apply(host.ps, playlist(3, i === 5 ? { 1: 'transform' } : {}), 'apply' + i, trace));
+        }
+        release();
+        await Promise.all(runs);
+        assert.deepEqual(trace.filter(t => t.includes('resolved') || t.includes('rejected')),
+            Array.from({ length: 11 }, (_, i) => i === 5 ? `apply5: rejected "${REFUSED}"` : `apply${i}: resolved`), phase);
+        assert.equal(host.commits, 10, phase);
+        assert.deepEqual(host.notices, [REFUSED], phase);
+        const owners = host.log.filter(e => e.command === 'begin').map(e => e.owner);
+        assert.equal(new Set(owners).size, 11, phase + ': each Apply owns its workspace');
+        const order = steps(host);
+        const grouped = owners.flatMap(owner => order.filter(step => step.startsWith(owner + ':')));
+        assert.deepEqual(order, grouped, phase + ': independent step streams must never interleave');
+        assert.ok(host.log.every(e => !e.out?.startsWith('ERR(sync')), phase + ': no busy or closed notice replaces the cause');
+    }
+
+    // The larger queue stays bounded. Capacity refusals have the documented modal-collision
+    // error number, settle their turns, and leave later Applies able to run after the burst.
+    {
+        let entered, release;
+        const ready = new Promise(resolve => { entered = resolve; });
+        const held = new Promise(resolve => { release = resolve; });
+        const host = makeHost({ deliveryGate: async params => {
+            if (params.transaction === 1) { entered(); await held; }
+        } });
+        const first = host.ps.core.executeAsModal(async () => { await host.ps.action.batchPlay([op('set', 0)]); });
+        await ready;
+        const refused = [];
+        const runs = Array.from({ length: 40 }, (_, i) => host.ps.core.executeAsModal(async () => {
+            await host.ps.action.batchPlay([op('set', i + 1)]);
+        }).then(() => true, error => { refused.push(error); return false; }));
+        await tick(0);
+        assert.ok(refused.length > 0, 'a large burst must meet a finite admission bound');
+        assert.ok(refused.every(error => error.number === 9), 'capacity refusals identify a modal collision');
+        release();
+        await first;
+        const results = await Promise.all(runs);
+        assert.ok(results.some(Boolean), 'work within the bound is not discarded');
+        assert.equal(host.commits, 1 + results.filter(Boolean).length);
+        const before = host.commits;
+        await host.ps.core.executeAsModal(async () => { await host.ps.action.batchPlay([op('set', 100)]); });
+        assert.equal(host.commits, before + 1, 'a rejected turn cannot strand the queue');
+        assert.deepEqual(host.notices, []);
+    }
+
     // Nested executeAsModal still runs inside the operation: awaited from its own code, and even
     // started while one of its own requests is pending (it joins once the operation waits on it).
     {
         const host = makeHost();
         await host.ps.core.executeAsModal(async () => {
             await host.ps.action.batchPlay([op('newPlacedLayer', 0)]);
-            await host.ps.core.executeAsModal(async () => { await host.ps.action.batchPlay([op('set', 1)]); });
+            await tick(0);
+            await host.ps.core.executeAsModal(async () => { await tick(0); await host.ps.action.batchPlay([op('set', 1)]); });
             const [, nested] = await Promise.all([
                 host.ps.action.batchPlay([op('set', 2)]),
                 host.ps.core.executeAsModal(async ({ hostControl }) => {

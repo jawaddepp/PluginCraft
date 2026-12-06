@@ -34,7 +34,9 @@
     // it is made (see `executeAsModal`).
     let turns = Promise.resolve();
     let waitingOperations = 0;
-    const maxWaitingOperations = 8;
+    // Leave room for a short burst of preset changes without retaining an unbounded queue of
+    // callbacks and their captured settings while the current Apply finishes.
+    const maxWaitingOperations = 32;
     const idleWaiters = [];
     // A call made while the running operation waits on PhotoCraft is another Apply, unless that
     // operation then stays idle this long (its own code awaiting the call): it joins it then.
@@ -903,6 +905,10 @@
     const joinable = modal => modal?.context && modal.workspace && !modal.finishing;
 
     const core = Object.freeze({
+        // Adobe's core.isModal reports the executing modal scope, including its nested scopes;
+        // reserving a future turn alone does not enter that state.
+        // https://developer.adobe.com/photoshop/uxp/2022/ps-reference/media/photoshopcore/#ismodal
+        get isModal() { return transaction != null; },
         async executeAsModal(fn, options = {}) {
             const previous = turns;
             let release;
@@ -921,7 +927,9 @@
                 // Another Apply (a burst of setting changes, or one made while the last result is
                 // delivered) waits for the earlier ones instead of mixing its steps into theirs or
                 // being dropped, so the latest settings are applied last.
-                if (waitingOperations >= maxWaitingOperations) throw new Error('A panel operation is already running.');
+                if (waitingOperations >= maxWaitingOperations) {
+                    throw Object.assign(new Error('Too many Apply operations are waiting. Let the current changes finish, then try again.'), { number: 9 });
+                }
                 waitingOperations++;
                 try { await previous; } finally { waitingOperations--; }
                 while (transaction) await whenIdle();
@@ -1136,9 +1144,14 @@
         } else {
             throw new Error('A Photoshop get action needs a layer or document reference.');
         }
-        if (property == null) return result;
-        if (Object.hasOwn(result, property)) return { [property]: result[property] };
-        throw new Error('The requested Photoshop property is unavailable in this panel.');
+        if (property != null) {
+            if (!Object.hasOwn(result, property)) throw new Error('The requested Photoshop property is unavailable in this panel.');
+            result = { [property]: result[property] };
+        }
+        // ActionJSON replies are values, not writable views onto the committed metadata or the
+        // native workspace snapshot. Preparing new settings must not change either before a set
+        // action succeeds, including when the subsequent Apply is refused and rolled back.
+        return JSON.parse(JSON.stringify(result));
     }
 
     async function playDescriptor(descriptor) {

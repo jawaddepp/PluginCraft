@@ -388,6 +388,59 @@ async function main() {
     assert.equal(reset.layerKind, 1);
     assert.equal(reset.generatorSettings, undefined);
     await compositePS.core.executeAsModal(() => compositePS.action.batchPlay([makeSmart]));
+
+    // Returned ActionJSON must not alias the last successful metadata. A client commonly edits
+    // a returned settings object to prepare its next Apply; even a fatal workspace failure must
+    // leave the committed source kind/settings intact, and another Apply must work in this panel.
+    const committedSettings = {amount: 30, channels: {red: [10, 20, 30], blue: {weight: 0.5}},
+        steps: [{name: 'Own synthetic step', samples: [1, 2]}]};
+    editableLayer = {name: 'Own editable rollback fixture', generatorSettings: copy(committedSettings)};
+    const detached = vm.createContext({...context, window: {...context.window},
+        pluginCraftConfig: {...context.pluginCraftConfig, editableLayer: copy(editableLayer)}});
+    for (const file of ['bootstrap.js', 'photoshop.js', 'uxp.js']) {
+        const path = require.resolve('../PanelRuntime/' + file);
+        vm.runInContext(fs.readFileSync(path, 'utf8'), detached, {filename: path});
+    }
+    const detachedPS = detached.require('photoshop');
+    const settingsGet = {_obj: 'get', _target: [{_property: 'generatorSettings'}, active('layer')]};
+    const layerGet = {_obj: 'get', _target: [active('layer')]};
+    const readSettings = () => detachedPS.action.batchPlay([settingsGet], {synchronousExecution: true})[0].generatorSettings;
+    const mutateSettings = value => {
+        value.amount = 99;
+        value.channels.red[0] = 99;
+        value.channels.blue.weight = 99;
+        value.steps[0].samples.push(99);
+        value.steps.push({name: 'Uncommitted step'});
+    };
+    mutateSettings(readSettings());
+    assert.deepEqual(copy(readSettings()), committedSettings, 'a property read must return detached nested objects and arrays');
+    const [wholeLayer] = detachedPS.action.batchPlay([layerGet], {synchronousExecution: true});
+    mutateSettings(wholeLayer.generatorSettings);
+    assert.deepEqual(copy(readSettings()), committedSettings, 'a complete layer descriptor must also be detached');
+
+    const beforeFailure = commits;
+    await assert.rejects(detachedPS.core.executeAsModal(async () => {
+        const [nativeSettings] = await detachedPS.action.batchPlay([settingsGet]);
+        mutateSettings(nativeSettings.generatorSettings);
+        assert.deepEqual(copy(readSettings()), committedSettings, 'native workspace property replies must not alias its cached snapshot');
+        const [nativeLayer] = await detachedPS.action.batchPlay([layerGet]);
+        mutateSettings(nativeLayer.generatorSettings);
+        assert.deepEqual(copy(readSettings()), committedSettings);
+        const [failure] = await detachedPS.action.batchPlay([{_obj: 'forceFailure'}]);
+        assert.equal(failure._obj, 'error');
+    }), /Unsupported operation/);
+    assert.equal(commits, beforeFailure, 'a refused operation is not delivered');
+    assert.equal(detachedPS.app.activeDocument.activeLayers[0].kind, constants.LayerKind.SMARTOBJECT);
+    assert.deepEqual(copy(readSettings()), committedSettings);
+
+    const nextSettings = {...copy(committedSettings), amount: 45};
+    await detachedPS.core.executeAsModal(async () => {
+        assert.deepEqual(copy(readSettings()), committedSettings, 'the retry opens the last successful source');
+        await detachedPS.action.batchPlay([makeSmart]);
+        editableLayer = {name: 'Own editable rollback fixture', generatorSettings: copy(nextSettings)};
+    });
+    assert.equal(commits, beforeFailure + 1, 'a setting Apply after the refusal succeeds without reopening the panel');
+    assert.deepEqual(copy(readSettings()), nextSettings, 'only the successful host result advances the cached settings');
     console.log('Native Photoshop modal routing, stable IDs, scoped PSD tokens, pixel transfers, and rollback passed.');
 }
 
