@@ -19,7 +19,6 @@ output=$4
 bsdiff=${BSDIFF:-bsdiff}
 bundle_name="PhotoCraft PluginCraft Patcher.app"
 manifest_version=1
-stock_version=0.23.1
 patcher_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$source_root/Info.plist")
 patcher_build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$source_root/Info.plist")
 
@@ -31,8 +30,12 @@ command -v "$bsdiff" >/dev/null 2>&1 ||
     fail 'The release builder needs bsdiff. Install it or set BSDIFF to its executable path.'
 [ -x "$stock_editor" ] && [ -x "$patched_editor" ] && [ -x "$patcher" ] ||
     fail 'Provide the stock app, the patched app, and the compiled patcher executable.'
+stock_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$stock_app/Contents/Info.plist")
+case "$stock_version" in
+    0.23.1|0.24.1) ;;
+    *) fail "PluginCraft has no in-place patch for PhotoCraft $stock_version." ;;
+esac
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$stock_app/Contents/Info.plist")" = ai.storyteller.photocraft ] &&
-[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$stock_app/Contents/Info.plist")" = "$stock_version" ] &&
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$stock_app/Contents/Info.plist")" = PhotoCraft ] ||
     fail "Use the official PhotoCraft $stock_version macOS application."
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$patched_app/Contents/Info.plist")" = org.plugincraft.photocraft ] &&

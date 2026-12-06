@@ -59,7 +59,8 @@ fi
 
 case "$version" in
     0.23.1) upstream_commit=45066c48292e92229ada3459a83453439514c83d ;;
-    *) fail "PluginCraft has no patch for PhotoCraft $version yet. The existing app can still be used. Supported source version: 0.23.1." ;;
+    0.24.1) upstream_commit=0cae043362c0c54a9d99f7d8e89ed1a6b84da5d9 ;;
+    *) fail "PluginCraft has no patch for PhotoCraft $version yet. Supported source versions are 0.23.1 and 0.24.1." ;;
 esac
 patch="$source_root/NativeHost/PhotoCraft-v$version.patch"
 [ -r "$patch" ] || fail "The PluginCraft source package is missing the patch for PhotoCraft $version."

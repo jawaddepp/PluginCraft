@@ -22,7 +22,12 @@ stop_paused() {
 trap 'stop_paused; rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 target="$work/PhotoCraft.app"
-backup_dir="$work/.PhotoCraft.app.plugincraft-backup"
+legacy_backup="$work/.PhotoCraft.app.plugincraft-backup"
+stock_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$original/Contents/Info.plist")
+backup_dir=$legacy_backup
+if [ "$stock_version" != 0.23.1 ]; then
+    backup_dir="${legacy_backup}-v$stock_version"
+fi
 backup="$backup_dir/PhotoCraft.app"
 
 wait_for_pause() {
@@ -42,6 +47,26 @@ wait_for_pause() {
     "$source_root/NativeHost/InPlacePatcher.swift" -o "$work/PatcherTest"
 /usr/bin/codesign --verify --deep --strict "$patcher"
 /usr/bin/ditto "$original" "$target"
+if [ "$backup_dir" != "$legacy_backup" ]; then
+    mkdir -m 700 "$legacy_backup"
+    (umask 077; touch "$legacy_backup/.plugincraft-transaction")
+    if [ -n "${PLUGINCRAFT_TEST_LEGACY_STOCK:-}" ]; then
+        /usr/bin/ditto "$PLUGINCRAFT_TEST_LEGACY_STOCK" "$legacy_backup/PhotoCraft.app"
+    else
+        mkdir "$legacy_backup/PhotoCraft.app"
+        printf '%s\n' 'Previous stock app' > "$legacy_backup/PhotoCraft.app/keep"
+    fi
+fi
+
+check_previous_backup() {
+    if [ "$backup_dir" = "$legacy_backup" ]; then return; fi
+    test -f "$legacy_backup/.plugincraft-transaction"
+    if [ -n "${PLUGINCRAFT_TEST_LEGACY_STOCK:-}" ]; then
+        diff -qr "$PLUGINCRAFT_TEST_LEGACY_STOCK" "$legacy_backup/PhotoCraft.app"
+    else
+        test "$(cat "$legacy_backup/PhotoCraft.app/keep")" = 'Previous stock app'
+    fi
+}
 mkdir "$work/IncompletePatch"
 cp "$resources/PatchManifest.json" "$work/IncompletePatch/"
 
@@ -89,6 +114,7 @@ test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$target/Contents
 /usr/bin/codesign --verify --deep --strict "$backup"
 cmp "$original/Contents/MacOS/photocraft-cli" "$target/Contents/MacOS/photocraft-cli"
 diff -qr "$original" "$backup"
+check_previous_backup
 python3 - "$target/Contents/MacOS/PluginCraftLaunch" "$work" <<'PY'
 import contextlib
 import errno
@@ -171,4 +197,8 @@ stop_paused
 test ! -e "$backup"
 diff -qr "$original" "$target"
 /usr/bin/codesign --verify --deep --strict "$target"
+check_previous_backup
 printf '%s\n' 'The in-place patch blocked concurrent transactions and recovered interrupted Apply and Restore without losing the signed original.'
+if [ "$backup_dir" != "$legacy_backup" ]; then
+    printf '%s\n' 'Apply and Restore preserved the previous PhotoCraft backup beside an upgraded app.'
+fi

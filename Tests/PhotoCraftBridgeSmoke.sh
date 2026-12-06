@@ -379,15 +379,15 @@ class WithheldReply(socketserver.StreamRequestHandler):
                 self.wfile.write(reply)
 
 
-def control(port, token, method, params=None):
+def control(port, token, method, params=None, *, expect_ok=True):
     # A connection per call keeps both the fixture and the bridge independent of idle timeouts.
     with socket.create_connection(("127.0.0.1", port), timeout=30) as conn, conn.makefile("rwb") as wire:
-        def request(name, arguments):
+        def request(name, arguments, *, expect_ok=True):
             wire.write(json.dumps({"id": name, "method": name, "params": arguments}).encode() + b"\n")
             wire.flush()
             reply = json.loads(wire.readline())
-            assert reply["id"] == name and reply["ok"], reply
-            return reply["result"]
+            assert reply["id"] == name and reply["ok"] == expect_ok, reply
+            return reply["result"] if expect_ok else reply["error"]
 
         nonce = secrets.token_hex(32)
         challenge = request("auth.challenge", {"clientNonce": nonce})
@@ -399,7 +399,7 @@ def control(port, token, method, params=None):
 
         assert hmac.compare_digest(challenge["serverProof"], proof("server"))
         request("auth", {"proof": proof("client")})
-        return request(method, params or {})
+        return request(method, params or {}, expect_ok=expect_ok)
 
 
 with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
@@ -1069,9 +1069,12 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
                 assert original["revision"] == before["revision"], original
                 result_index = state["session"]["active"]
                 assert state["session"]["documents"][result_index]["dirty"], state
-                control(port, token, "ui.menu.invoke", {"id": "file.close"})
-                assert any(dialog["id"] == "discard" for dialog in control(port, token, "ui.inspect")["dialogs"])
-                control(port, token, "ui.dialog.cancel", {"dialog": "discard"})
+                # Check the unsaved-work protection without depending on whether the
+                # desktop's close dialog has rendered during this automation session.
+                refused = control(port, token, "engine.execute", {
+                    "command": "file.close", "params": {"document": result_index, "save": "ask"},
+                }, expect_ok=False)
+                assert "unsaved changes" in str(refused), (name, refused)
                 assert document() == after
                 verified = "Verified-" + name + ".png"
                 control(port, token, "app.save", {"path": verified})

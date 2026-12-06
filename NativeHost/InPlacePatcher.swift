@@ -31,13 +31,18 @@ private struct InPlacePatch: Sendable {
         self.app = app.resolvingSymlinksInPath().standardizedFileURL
         self.resources = resources
         manifest = try JSONDecoder().decode(PatchManifest.self, from: Data(contentsOf: resources.appendingPathComponent("PatchManifest.json")))
-        guard manifest.formatVersion == 1, manifest.architecture == "arm64" else {
+        let versionParts = manifest.stockVersion.split(separator: ".", omittingEmptySubsequences: false)
+        guard manifest.formatVersion == 1, manifest.architecture == "arm64", versionParts.count == 3,
+              versionParts.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }) else {
             throw PatchFailure("This PluginCraft patch package is unsupported.")
         }
     }
 
     var backupFolder: URL {
-        app.deletingLastPathComponent().appendingPathComponent(".\(app.lastPathComponent).plugincraft-backup")
+        // Preserve the original location for older patchers. A newer official app can
+        // replace a patched bundle, leaving its previous signed backup beside it.
+        let versionSuffix = manifest.stockVersion == "0.23.1" ? "" : "-v\(manifest.stockVersion)"
+        return parent.appendingPathComponent(".\(app.lastPathComponent).plugincraft-backup\(versionSuffix)")
     }
 
     private var backupApp: URL { backupFolder.appendingPathComponent(app.lastPathComponent) }
@@ -124,6 +129,9 @@ private struct InPlacePatch: Sendable {
             try validateOriginal(app)
             try recoverInterruptedBackup()
             return
+        }
+        guard try info(at: app)["CFBundleShortVersionString"] as? String == manifest.stockVersion else {
+            throw PatchFailure("Use the PluginCraft patcher for this installed PhotoCraft version to restore it.")
         }
         guard let entries = try transactionEntries(backupFolder),
               entries.contains(app.lastPathComponent),

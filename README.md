@@ -4,13 +4,15 @@ PluginCraft runs supported Photoshop UXP commands and HTML panels directly from 
 
 ## Quick start on macOS
 
-1. Download the asset ending in `PhotoCraft-Patch-arm64.zip` from the [latest PluginCraft release](https://github.com/jawaddepp/PluginCraft/releases/latest) and unzip it on an Apple silicon Mac with macOS 13 or newer. The patcher supports the official PhotoCraft 0.23.1 macOS build.
+1. Download the patcher ZIP for the exact official PhotoCraft version installed on your Mac. Use the [latest PluginCraft release](https://github.com/jawaddepp/PluginCraft/releases/latest) for PhotoCraft 0.24.1 or [PluginCraft v0.4.13](https://github.com/jawaddepp/PluginCraft/releases/tag/v0.4.13) for PhotoCraft 0.23.1. Unzip the download on an Apple silicon Mac with macOS 13 or newer.
 2. Save your work and quit **PhotoCraft**. Open **PhotoCraft PluginCraft Patcher** and click **Apply Patch**. The patcher uses the installed `/Applications/PhotoCraft.app` by default. Use **Choose App…** to select another copy in a folder you can write to.
 3. Open **PhotoCraft** at its usual location. Its icon, bundle ID, and settings are preserved. If **Allow Agent Control** is disabled in PhotoCraft under **Preferences → Integrations**, enable it and relaunch PhotoCraft to use PluginCraft.
 
 The patcher includes a binary delta and the PluginCraft files. It verifies the official app and keeps the original bundle in a hidden backup folder next to it. To undo the patch, quit PhotoCraft, open the patcher again, select the same app, and click **Restore**. Restore before applying an official PhotoCraft update. Patching a newer PhotoCraft build requires a matching patch.
 
-To update an existing PluginCraft installation, quit PhotoCraft and open the new patcher. Click **Restore** and **Done**. Open the new patcher again and click **Apply Patch** to install the update.
+To update PluginCraft on the same PhotoCraft version, quit PhotoCraft and open the new patcher. Click **Restore** and **Done**. Open the new patcher again and click **Apply Patch** to install the update.
+
+If you've already updated PhotoCraft itself, quit it and click **Apply Patch** in the patcher for the new version. PhotoCraft 0.24.1 uses its own backup folder and preserves the earlier PhotoCraft 0.23.1 backup.
 
 Terminal, Xcode, and Rust are unnecessary for the graphical patcher. The patcher and modified app use local signatures. If macOS blocks either one and you trust the download, use **System Settings → Privacy & Security → Open Anyway** after the initial open attempt. Restoring puts the original Developer ID–signed app back in place. The release page includes `SHA256SUMS.txt`. [Apple’s first-open instructions](https://support.apple.com/en-us/102445)
 
@@ -20,14 +22,14 @@ Terminal, Xcode, and Rust are unnecessary for the graphical patcher. The patcher
 2. Download and extract the PluginCraft source ZIP from [GitHub Releases](https://github.com/jawaddepp/PluginCraft/releases/latest), then open Terminal in the extracted folder. To get the source with Git, run:
 
    ```sh
-   git clone --branch v0.4.13 --depth 1 https://github.com/jawaddepp/PluginCraft.git
+   git clone --depth 1 https://github.com/jawaddepp/PluginCraft.git
    cd PluginCraft
    ```
 
 3. Build and launch. The first build needs internet access and can take several minutes.
 
    ```sh
-   ./install-native.sh --version 0.23.1
+   ./install-native.sh --version 0.24.1
    open "$HOME/Applications/PhotoCraft with PluginCraft.app"
    ```
 
@@ -46,15 +48,15 @@ For automatic subject selection on an opaque image, Rim Light uses Apple Vision 
 
 ### Check source-build compatibility
 
-Run `./install-native.sh --check` to compare your official PhotoCraft version with the supported patch. Pass `--app "/path/to/PhotoCraft.app"` to check a different official copy. The explicit `--version 0.23.1` install command works even if you have a newer official app or have yet to install one.
+Run `./install-native.sh --check` to compare your official PhotoCraft version with the supported patches. Pass `--app "/path/to/PhotoCraft.app"` to check a different official copy. Use `--version 0.23.1` or `--version 0.24.1` to build either supported version directly.
 
 To update a separate source-built app, save your work, quit **PhotoCraft with PluginCraft**, and run the installer from the newer PluginCraft source.
 
 ### Build from a local PhotoCraft checkout
 
 ```sh
-git clone --depth 1 --branch v0.23.1 https://github.com/storytold/photocraft.git ../PhotoCraft-PluginCraft
-git -C ../PhotoCraft-PluginCraft apply --unidiff-zero "$PWD/NativeHost/PhotoCraft-v0.23.1.patch"
+git clone --depth 1 --branch v0.24.1 https://github.com/storytold/photocraft.git ../PhotoCraft-PluginCraft
+git -C ../PhotoCraft-PluginCraft apply --unidiff-zero "$PWD/NativeHost/PhotoCraft-v0.24.1.patch"
 ./build-native.sh ../PhotoCraft-PluginCraft
 open '.build/PhotoCraft with PluginCraft.app'
 ```
