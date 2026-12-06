@@ -2882,6 +2882,27 @@ index 70cb79c..3dbc52b 100644
 @@ -618,0 +623,2 @@ pub fn native(
 +        automation_write_new: automation.write_new,
 +        automation_write_root: automation.write_root,
+diff --git a/crates/algo/src/resample.rs b/crates/algo/src/resample.rs
+index 11e990a..a41cacb 100644
+--- a/crates/algo/src/resample.rs
++++ b/crates/algo/src/resample.rs
+@@ -391,0 +392,16 @@ pub fn resize_surface_with_interrupt(
++/// Canvas-edge-preserving resize with cancellation between passes and output bands.
++/// As with Image Size, samples at the canvas boundary repeat instead of fading into transparency.
++pub fn resize_surface_in_canvas_with_interrupt(
++    s: &Surface,
++    sx: f64,
++    sy: f64,
++    filter: Resample,
++    canvas: Rect,
++    ctl: &photocraft_raster::Interrupt,
++) -> Result<Surface, photocraft_raster::Cancelled> {
++    ctl.check()?;
++    let out = resize_controlled(s, sx, sy, filter, Some(canvas), READ_BUDGET, ctl);
++    ctl.check()?;
++    Ok(out)
++}
++
 diff --git a/crates/automation/src/headless.rs b/crates/automation/src/headless.rs
 index a2a435d..9477064 100644
 --- a/crates/automation/src/headless.rs
@@ -4032,10 +4053,10 @@ index 67fc681..9db9713 100644
 +                0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => return Some((be16(at + 7)?, be16(at + 5)?)),
 diff --git a/crates/engine-core/src/social_export.rs b/crates/engine-core/src/social_export.rs
 new file mode 100644
-index 0000000..3698989
+index 0000000..31520c7
 --- /dev/null
 +++ b/crates/engine-core/src/social_export.rs
-@@ -0,0 +1,847 @@
+@@ -0,0 +1,849 @@
 +//! Full-document web and social exports. Settings affect a private, flattened copy only.
 +//! The preview is decoded from the exact encoded bytes subsequently written by the UI.
 +//!
@@ -4052,7 +4073,7 @@ index 0000000..3698989
 +use std::path::{Path, PathBuf};
 +
 +use craft_cms::{Builtin, Intent, Profile, Transform};
-+use photocraft_algo::resample::{Resample, crop_surface, resize_surface_with_interrupt, translate_surface};
++use photocraft_algo::resample::{Resample, crop_surface, resize_surface_in_canvas_with_interrupt, translate_surface};
 +use photocraft_codecs::{ChannelLayout, SampleType as CodecSample};
 +use photocraft_color::{ColorMode, SampleType};
 +use photocraft_doc::{Document, Layer, LayerContent};
@@ -4499,11 +4520,12 @@ index 0000000..3698989
 +    ctl.progress(0.35);
 +    let src = copy.layers.first().and_then(Layer::surface).ok_or_else(|| bad("The export raster could not be prepared."))?;
 +    let mut surface = if geom.scaled != doc.size {
-+        resize_surface_with_interrupt(
++        resize_surface_in_canvas_with_interrupt(
 +            src,
 +            f64::from(geom.scaled.width) / f64::from(doc.size.width),
 +            f64::from(geom.scaled.height) / f64::from(doc.size.height),
 +            Resample::Bicubic,
++            doc.bounds(),
 +            ctl,
 +        )
 +        .map_err(|_| EngineError::Cancelled)?
@@ -4566,9 +4588,10 @@ index 0000000..3698989
 +    if copy.size != Size::new(width, height) {
 +        let sx = f64::from(width) / f64::from(copy.size.width);
 +        let sy = f64::from(height) / f64::from(copy.size.height);
++        let canvas = copy.bounds();
 +        for layer in &mut copy.layers {
 +            if let LayerContent::Raster(ref mut s) = layer.content {
-+                *s = resize_surface_with_interrupt(s, sx, sy, Resample::Bilinear, ctl).map_err(|_| EngineError::Cancelled)?;
++                *s = resize_surface_in_canvas_with_interrupt(s, sx, sy, Resample::Bilinear, canvas, ctl).map_err(|_| EngineError::Cancelled)?;
 +            }
 +        }
 +        copy.size = Size::new(width, height);
@@ -4617,7 +4640,7 @@ index 0000000..3698989
 +    if let Some(target) = st.max_bytes.filter(|_| st.mode == Mode::Optimized && st.format != Format::Png)
 +        && out.bytes.len() as u64 > target
 +    {
-+        let minimum = quality.min(40);
++        let minimum = 1;
 +        let mut low = minimum;
 +        let mut high = quality.saturating_sub(1);
 +        let mut best = None;
@@ -4885,10 +4908,10 @@ index 0000000..3698989
 +mod tests;
 diff --git a/crates/engine-core/src/social_export/tests.rs b/crates/engine-core/src/social_export/tests.rs
 new file mode 100644
-index 0000000..589f8b1
+index 0000000..386364b
 --- /dev/null
 +++ b/crates/engine-core/src/social_export/tests.rs
-@@ -0,0 +1,386 @@
+@@ -0,0 +1,443 @@
 +// All fixtures are generated here from our own small raster surfaces; no third-party assets.
 +use super::*;
 +use photocraft_color::PixelFormat;
@@ -5017,6 +5040,41 @@ index 0000000..589f8b1
 +}
 +
 +#[test]
++fn a_size_target_searches_below_the_maximum_quality_including_below_forty() {
++    let mut doc = document(128, 96);
++    let surface = doc.layers[0].surface_mut().unwrap();
++    let mut value = 0x719ab41du32;
++    for y in 0..96 {
++        for x in 0..128 {
++            let mut rgba = [0.0, 0.0, 0.0, 1.0];
++            for channel in &mut rgba[..3] {
++                value ^= value << 13;
++                value ^= value >> 17;
++                value ^= value << 5;
++                *channel = (value & 255) as f32 / 255.0;
++            }
++            surface.fill_rect(Rect::from_xywh(x, y, 1, 1), &rgba);
++        }
++    }
++    for format in [Format::Jpeg, Format::Webp] {
++        let mut settings = Settings { format, quality: 20, ..Settings::default() };
++        let lower = run(&doc, &settings);
++        settings.quality = 30;
++        let upper = run(&doc, &settings);
++        assert!(lower.bytes.len() < upper.bytes.len(), "the fixture distinguishes the two quality settings");
++        let target = ((lower.bytes.len() + upper.bytes.len()) / 2) as u64;
++        for maximum in [30, 90] {
++            settings.quality = maximum;
++            settings.max_bytes = Some(target);
++            let actual = run(&doc, &settings);
++            assert!(actual.target_met, "a lower permitted quality can reach the target: {:?}", actual.report());
++            assert!(actual.bytes.len() as u64 <= target);
++            assert!(actual.quality < maximum);
++        }
++    }
++}
++
++#[test]
 +fn lossless_webp_matches_prepared_pixels_and_jpeg_never_claims_lossless() {
 +    let doc = document(9, 7);
 +    let mut st = lossless();
@@ -5025,6 +5083,28 @@ index 0000000..589f8b1
 +    assert_eq!(output.before_rgba, output.after_rgba);
 +    st.format = Format::Jpeg;
 +    assert!(st.validate().is_err());
++}
++
++#[test]
++fn resized_exports_and_reduced_previews_keep_the_canvas_edges_opaque_or_translucent() {
++    for alpha in [0.5f32, 1.0] {
++        for (size, target) in [(Size::new(83, 61), Some(Size::new(57, 41))), (Size::new(2100, 6), None)] {
++            let mut doc = document(size.width, size.height);
++            let bounds = doc.bounds();
++            doc.layers[0].surface_mut().unwrap().fill_rect(bounds, &[0.2, 0.4, 0.6, alpha]);
++            let mut settings = lossless();
++            settings.width = target.map(|s| s.width);
++            settings.height = target.map(|s| s.height);
++            let output = run(&doc, &settings);
++            let expected_alpha = (alpha * 255.0).round() as u8;
++            for pixels in [&output.before_rgba, &output.after_rgba] {
++                assert!(pixels.chunks_exact(4).all(|p| p[3] == expected_alpha), "resizing must not fade the canvas perimeter");
++                assert!(pixels.chunks_exact(4).all(|p| p[..3].iter().zip([51u8, 102, 153]).all(|(a, b)| a.abs_diff(b) <= 1)));
++            }
++            let decoded = photocraft_codecs::decode(&output.bytes).unwrap().convert(ChannelLayout::Rgba, CodecSample::U8);
++            assert!(decoded.data().chunks_exact(4).all(|p| p[3] == expected_alpha));
++        }
++    }
 +}
 +
 +#[test]
@@ -6445,7 +6525,7 @@ index 8341195..41e1758 100644
 @@ -56,0 +57 @@ mod params;
 +mod plugincraft;
 diff --git a/crates/ui-egui/src/control/dispatch.rs b/crates/ui-egui/src/control/dispatch.rs
-index 6ea6d9e..e89045d 100644
+index 6ea6d9e..80f541e 100644
 --- a/crates/ui-egui/src/control/dispatch.rs
 +++ b/crates/ui-egui/src/control/dispatch.rs
 @@ -6,0 +7 @@ use super::params::{
@@ -6469,11 +6549,14 @@ index 6ea6d9e..e89045d 100644
 +            return run_waiting(app, wait, |app| crate::menus::invoke(app, ctx, id, params));
 +        }
 +    }
-@@ -209,0 +225,38 @@ fn execute_command(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRe
+@@ -209,0 +225,41 @@ fn execute_command(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRe
 +fn export_social(app: &mut PhotocraftApp, params: &Value) -> Reply {
 +    if app.ui.transform.is_some() {
 +        return err(tl!("Apply or cancel the current transform before exporting."));
 +    }
++    // Match native menu and ordinary engine.execute dispatch: finish the visible paragraph
++    // box edit before capturing its pixels, rather than exporting its previous geometry.
++    crate::type_box_preview::end_drag(app);
 +    let mut run = || -> Result<Value, String> {
 +        photocraft_engine::social_export::settings_from_params(params).map_err(|error| error.to_string())?;
 +        let path = params.get("path").and_then(Value::as_str);
@@ -6508,7 +6591,7 @@ index 6ea6d9e..e89045d 100644
 +    }
 +}
 +
-@@ -1407,8 +1460,22 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+@@ -1407,8 +1463,22 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
 -        "app.open" => match str_param(p, "path") {
 -            Some(path) => match p.get("approveHighMemory") {
 -                None | Some(Value::Null) => app_open(app, path, false),
@@ -6539,12 +6622,12 @@ index 6ea6d9e..e89045d 100644
 +            };
 +            if guard.is_some() { plugincraft::reply_state(app, ctx, outcome) } else { outcome }
 +        }
-@@ -1416,0 +1484,4 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+@@ -1416,0 +1487,4 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
 +                let guard = match Guard::read(ctx, p) {
 +                    Ok(guard) => guard,
 +                    Err(error) => return Some(err(error)),
 +                };
-@@ -1419,2 +1490,7 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+@@ -1419,2 +1493,7 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
 -                    // Saving bypasses `menus::invoke`: a Type box drag in progress applies its box first.
 -                    crate::type_box_preview::end_drag(app);
 +                    if let Some(guard) = guard {
@@ -6554,12 +6637,12 @@ index 6ea6d9e..e89045d 100644
 +                        // Direct saves bypass `menus::invoke`, where the box would be applied first.
 +                        crate::type_box_preview::end_drag(app);
 +                    }
-@@ -1437,2 +1513,2 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+@@ -1437,2 +1516,2 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
 -fn app_open(app: &mut PhotocraftApp, path: &str, approved: bool) -> Reply {
 -    if let Some(outcome) = open_pcraft_directory(app, path) {
 +fn app_open(app: &mut PhotocraftApp, path: &str, approved: bool, record_recent: bool) -> Reply {
 +    if let Some(outcome) = open_pcraft_directory(app, path, record_recent) {
-@@ -1450,6 +1526,8 @@ fn app_open(app: &mut PhotocraftApp, path: &str, approved: bool) -> Reply {
+@@ -1450,6 +1529,8 @@ fn app_open(app: &mut PhotocraftApp, path: &str, approved: bool) -> Reply {
 -            let recent = automation_location(app, path);
 -            app.opened_from_listed(path, recent.as_deref());
 -            if let Some(state) = app.session.active_mut()
@@ -6574,15 +6657,15 @@ index 6ea6d9e..e89045d 100644
 +                if state.path.is_some() {
 +                    state.path = save_path;
 +                }
-@@ -1472 +1550 @@ fn automation_location(app: &PhotocraftApp, path: &str) -> Option<String> {
+@@ -1472 +1553 @@ fn automation_location(app: &PhotocraftApp, path: &str) -> Option<String> {
 -fn open_pcraft_directory(app: &mut PhotocraftApp, path: &str) -> Option<Reply> {
 +fn open_pcraft_directory(app: &mut PhotocraftApp, path: &str, record_recent: bool) -> Option<Reply> {
-@@ -1479,0 +1558,4 @@ fn open_pcraft_directory(app: &mut PhotocraftApp, path: &str) -> Option<Reply> {
+@@ -1479,0 +1561,4 @@ fn open_pcraft_directory(app: &mut PhotocraftApp, path: &str) -> Option<Reply> {
 +            let origin = automation_location(app, path);
 +            if let Some(state) = app.session.active_mut() {
 +                state.source_path = origin.clone();
 +            }
-@@ -1482 +1564 @@ fn open_pcraft_directory(app: &mut PhotocraftApp, path: &str) -> Option<Reply> {
+@@ -1482 +1567 @@ fn open_pcraft_directory(app: &mut PhotocraftApp, path: &str) -> Option<Reply> {
 -            if let Some(recent) = automation_location(app, path) {
 +            if record_recent && let Some(recent) = origin {
 diff --git a/crates/ui-egui/src/control/inspect.rs b/crates/ui-egui/src/control/inspect.rs
@@ -7022,7 +7105,7 @@ index 0000000..beb0ed8
 +    outcome
 +}
 diff --git a/crates/ui-egui/src/control/tests.rs b/crates/ui-egui/src/control/tests.rs
-index 0c58434..775145b 100644
+index 0c58434..5e0ca53 100644
 --- a/crates/ui-egui/src/control/tests.rs
 +++ b/crates/ui-egui/src/control/tests.rs
 @@ -53,0 +54,327 @@ fn top_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) -> Value {
@@ -7370,6 +7453,61 @@ index 0c58434..775145b 100644
 +    assert_eq!(app.session.active().unwrap().revision, before);
 +}
 +
+@@ -2396,0 +2740,54 @@ fn the_unsaved_changes_prompt_is_listed_as_discard_and_answered_by_that_id() {
++
++#[cfg(feature = "plugincraft")]
++#[test]
++fn social_export_commits_a_live_type_box_before_capturing_its_pixels() {
++    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
++    let written = captured.clone();
++    let services = crate::Services {
++        automation_write_new: Some(Box::new(move |_, bytes| {
++            *written.lock().unwrap() = bytes.to_vec();
++            Ok(())
++        })),
++        ..Default::default()
++    };
++    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), services);
++    let ctx = app.ctx().clone();
++    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
++    app.ui.tool = Tool::Type;
++    app.background_jobs = true;
++    let layer = app
++        .run(
++            "type.create",
++            json!({"text": "Visible paragraph wraps into several lines when its box is narrowed.", "size": 32, "x": 300, "y": 420, "box": [300, 300, 240, 180]}),
++        )
++        .unwrap()["layer"]
++        .as_u64()
++        .unwrap();
++    app.run("type.edit", json!({"layer": layer, "transform": [1.0, 0.0, 0.0, 1.0, 300.0, 300.0]})).unwrap();
++    crate::type_tool::edit_active(&mut app, &ctx).unwrap();
++    let params = json!({"settings": {"format": "png", "mode": "lossless"}});
++    let before = photocraft_engine::social_export::encode_for_session(&app.session, &params).unwrap();
++    let layer = photocraft_doc::LayerId(layer);
++    let session = app.ui.text_edit.as_ref().unwrap().session.clone();
++    crate::type_box_preview::begin(&mut app, layer, session);
++    assert!(crate::type_box_preview::want(&mut app, layer, [300.0, 300.0, 90.0, 260.0]));
++    assert!(crate::type_box_preview::holds_drag(&app));
++    let reply = call(
++        &mut app,
++        &ctx,
++        "engine.execute",
++        json!({"command": "file.export.social", "params": {"path": "Live-typebox.png", "settings": params["settings"]}}),
++    );
++    assert_eq!(reply["ok"], true, "{reply}");
++    let observed = captured.lock().unwrap().clone();
++    crate::type_box_preview::end_drag(&mut app);
++    let committed = photocraft_engine::social_export::encode_for_session(&app.session, &params).unwrap();
++    assert!(before.bytes != committed.bytes, "the narrower paragraph box must visibly reflow the fixture");
++    assert!(
++        observed == committed.bytes,
++        "Export must include the live box's pixels: captured the old box = {}, exported bytes = {}, committed bytes = {}",
++        observed == before.bytes,
++        observed.len(),
++        committed.bytes.len()
++    );
++}
 diff --git a/crates/ui-egui/src/dialogs.rs b/crates/ui-egui/src/dialogs.rs
 index 90b792e..aee8e2e 100644
 --- a/crates/ui-egui/src/dialogs.rs

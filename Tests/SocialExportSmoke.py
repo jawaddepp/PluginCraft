@@ -277,6 +277,14 @@ print([pixels[offset], pixels[offset+1], pixels[offset+2], pixels[offset+3]])
             assert (enlarged["width"], enlarged["height"]) == (160, 80), enlarged
             self.record("Fit, centered crop and transparent padding retain geometry; enlargement requires explicit opt-in")
 
+            opaque_webp = self.export("Opaque-resized.webp", {"format": "webp", "mode": "optimized", "width": 57, "height": 29})
+            for name, width, height in [("Fit.png", fit["width"], fit["height"]),
+                                        ("Explicit-upscale.png", enlarged["width"], enlarged["height"]),
+                                        ("Opaque-resized.webp", opaque_webp["width"], opaque_webp["height"])]:
+                pixels = self.decode(name, width, height)
+                assert all(pixels[i] == 255 for i in range(3, len(pixels), 4)), "Resizing introduced a translucent canvas border"
+            self.record("Opaque images keep opaque canvas borders after reduction and enlargement, including lossy WebP")
+
             analyzed = self.export(settings={"format": "png", "mode": "lossless"})
             assert analyzed["bytes"] == png["bytes"], (analyzed, png)
             target = self.export("Target.png", {"format": "png", "mode": "lossless", "maxBytes": 1})
@@ -340,8 +348,18 @@ print([pixels[offset], pixels[offset+1], pixels[offset+2], pixels[offset+3]])
             assert adjusted["targetMet"] and adjusted["bytes"] <= target and 40 <= adjusted["quality"] < 95, adjusted
             self.export("Detail-effective.jpg", {"format": "jpeg", "quality": adjusted["quality"]})
             assert (self.exchange / "Detail-effective.jpg").read_bytes() == (self.exchange / "Detail-target.jpg").read_bytes(), "Effective quality metadata does not reproduce the exported JPEG"
-            self.command("file.close", {"save": "discard"})
             self.record("Byte-budget search reports its effective quality and writes the exact JPEG that quality produces", effectiveQuality=adjusted["quality"], bytes=adjusted["bytes"], target=target)
+            for format, extension in [("jpeg", "jpg"), ("webp", "webp")]:
+                lower = self.export(f"Lower-quality.{extension}", {"format": format, "quality": 20})
+                upper = self.export(f"Upper-quality.{extension}", {"format": format, "quality": 30})
+                assert lower["bytes"] < upper["bytes"], (lower, upper)
+                budget = (lower["bytes"] + upper["bytes"]) // 2
+                for maximum_quality in (30, 90):
+                    adjusted = self.export(f"Lower-target-{maximum_quality}.{extension}",
+                                           {"format": format, "quality": maximum_quality, "maxBytes": budget})
+                    assert adjusted["targetMet"] and adjusted["bytes"] <= budget and adjusted["quality"] < maximum_quality, adjusted
+            self.command("file.close", {"save": "discard"})
+            self.record("JPEG and WebP size targets can lower quality below both the selected maximum and forty")
 
             for mode, depth in modes:
                 self.call("app.open", {"path": f"Mode-{mode}-{depth}.psd"})
