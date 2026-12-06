@@ -234,6 +234,34 @@
     });
     Object.defineProperty(globalThis, 'pluginCraftJob', { value: job });
 
+    if (config.editorShortcuts) {
+        const editsText = node => {
+            if (node?.isContentEditable) return true;
+            if (node?.readOnly || node?.disabled) return false;
+            const tag = node?.tagName?.toLowerCase();
+            if (['textarea', 'sp-textfield', 'sp-number-field'].includes(tag)) return true;
+            if (tag === 'input') return !['button', 'submit', 'reset', 'checkbox', 'radio', 'range', 'color', 'file', 'hidden', 'image'].includes(node.type);
+            return ['textbox', 'searchbox', 'spinbutton'].includes(node?.getAttribute?.('role'));
+        };
+        globalThis.document?.addEventListener('keydown', event => {
+            if (!event.isTrusted || !event.metaKey || event.ctrlKey || event.altKey || event.isComposing ||
+                event.defaultPrevented || event.key?.toLowerCase() !== 'z') return;
+            if (event.composedPath().some(editsText)) {
+                // Use WebKit's editing history, not the editor's image history. The native
+                // menu can otherwise take this shortcut while a panel text field has focus.
+                if (typeof document.execCommand === 'function') {
+                    event.preventDefault();
+                    event.stopImmediatePropagation();
+                    document.execCommand(event.shiftKey ? 'redo' : 'undo');
+                }
+                return;
+            }
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            request('editorHistory', {redo: event.shiftKey}).catch(() => {});
+        }, true);
+    }
+
     const requests = networkQueue(4);
     let nextNetworkID = 0;
     window.fetch = async (resource, init) => {

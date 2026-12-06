@@ -999,6 +999,17 @@
                     setEditableLayer(outcome.editableLayer);
                     transaction.notifySelection = true;
                 }
+                else if (outcome?.capturedSource === true) {
+                    // A rendered operation that no longer ends in a Smart Object has no
+                    // editable source to reopen. Keep the virtual document in step with the
+                    // host's original capture instead of retaining obsolete generator settings.
+                    editableLayer = null;
+                    records = new Map([[sourceID, newLayer(job.layerName || 'Active layer', 'pixel')]]);
+                    roots = [sourceID];
+                    selection = [sourceID];
+                    pixelSelection = null;
+                    transaction.notifySelection = true;
+                }
                 else if (outcome?.releasedLayers === true) committed = true;
                 else if (outcome !== true && outcome?.placedAsset !== true) throw new Error('PhotoCraft did not apply the native workspace result.');
                 transaction.workspaceFinished = true;

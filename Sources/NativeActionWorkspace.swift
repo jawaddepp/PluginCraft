@@ -167,19 +167,22 @@ final class NativeActionWorkspace: @unchecked Sendable {
                     answer.renderedFile = file
                 }
                 if case .boolean(true) = fields["renderOnly"] {
-                    // The host delivers only pixels, so the worker must not spend time or space on layers.
-                    guard answer.renderedFile != nil,
-                          ["resultLayerIndex", "releasedLayerIndices", "psdBytes", "nativeBytes"].allSatisfy({ value[$0] == nil }) else {
+                    // Keep a private native source only when requested. The rendered result is
+                    // still mandatory, and a PSD/released-layer transfer is never accepted here.
+                    let retainsSource = fields["retainEditableSource"] == .boolean(true)
+                    guard answer.renderedFile != nil, value["psdBytes"] == nil, value["releasedLayerIndices"] == nil,
+                          (value["resultLayerIndex"] == nil) == (value["nativeBytes"] == nil),
+                          retainsSource || ["resultLayerIndex", "nativeBytes"].allSatisfy({ value[$0] == nil }) else {
                         throw WorkspaceFailure("The Photoshop worker returned an unexpected layered result.")
                     }
-                    stop()
-                    return answer
                 }
                 if value["resultLayerIndex"] != nil || value["releasedLayerIndices"] != nil {
                     let layeredFile: URL
                     let size: JSONValue?
                     if let nativeBytes = value["nativeBytes"] {
-                        guard case .boolean(true) = fields["preferLayeredResult"], value["psdBytes"] == nil else {
+                        let nativeRequested = fields["preferLayeredResult"] == .boolean(true) ||
+                            fields["renderOnly"] == .boolean(true) && fields["retainEditableSource"] == .boolean(true)
+                        guard nativeRequested, value["psdBytes"] == nil else {
                             throw WorkspaceFailure("The Photoshop worker returned an unexpected native document.")
                         }
                         layeredFile = directory.appendingPathComponent("result.pcraft")

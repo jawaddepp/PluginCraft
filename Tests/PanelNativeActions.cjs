@@ -28,6 +28,7 @@ async function main() {
     let releaseLayers = false;
     let placedAsset = false;
     let placementError;
+    let capturedSource = false;
     const unsupportedNotices = [];
     let activePreviews = 0;
     let peakPreviews = 0;
@@ -154,6 +155,7 @@ async function main() {
             commits++;
             assert.equal(params.releaseLayers, releaseLayers ? true : undefined);
             if (placedAsset) return {placedAsset: true};
+            if (capturedSource) return {capturedSource: true};
             return releaseLayers ? {releasedLayers: true} : editableLayer ? {editableLayer} : true;
         case 'abort':
             assert.equal(open, true);
@@ -355,6 +357,37 @@ async function main() {
     assert.equal(requests.at(-1).command, 'abort');
     assert.ok(!unsupportedNotices.includes('placeEvent'));
     assert.equal(commits, 6);
+    // A rendered composite still keeps its private editable source between Applies. If an
+    // operation ends with pixels instead, the host explicitly resets the virtual selection;
+    // neither a stale Smart Object kind nor its generator settings may survive that reset.
+    const composite = vm.createContext({...context, window: {...context.window}});
+    for (const file of ['bootstrap.js', 'photoshop.js', 'uxp.js']) {
+        const path = require.resolve('../PanelRuntime/' + file);
+        vm.runInContext(fs.readFileSync(path, 'utf8'), composite, {filename: path});
+    }
+    const compositePS = composite.require('photoshop');
+    let observedKind;
+    await compositePS.action.addNotificationListener(['select'], () => {
+        observedKind = compositePS.app.activeDocument.activeLayers[0].kind;
+    });
+    editableLayer = {name: 'Private rendered effect', generatorSettings: {amount: 23}};
+    await compositePS.core.executeAsModal(() => compositePS.action.batchPlay([makeSmart]));
+    assert.equal(observedKind, constants.LayerKind.SMARTOBJECT);
+    await compositePS.core.executeAsModal(async () => {
+        const [metadata] = await compositePS.action.batchPlay([settings]);
+        assert.deepEqual(copy(metadata.generatorSettings), {amount: 23});
+        releaseLayers = true;
+        await compositePS.action.batchPlay([{_obj: 'placedLayerConvertToLayers'}]);
+        releaseLayers = false;
+        capturedSource = true;
+    });
+    editableLayer = undefined;
+    capturedSource = false;
+    assert.equal(observedKind, constants.LayerKind.PIXEL);
+    const [reset] = compositePS.action.batchPlay([{_obj: 'get', _target: [active('layer')]}], {synchronousExecution: true});
+    assert.equal(reset.layerKind, 1);
+    assert.equal(reset.generatorSettings, undefined);
+    await compositePS.core.executeAsModal(() => compositePS.action.batchPlay([makeSmart]));
     console.log('Native Photoshop modal routing, stable IDs, scoped PSD tokens, pixel transfers, and rollback passed.');
 }
 

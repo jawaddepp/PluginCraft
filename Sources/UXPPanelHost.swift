@@ -264,6 +264,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             let persistentApply: Bool
             let nativeActions: Bool
             let directPlacement: Bool
+            let editorShortcuts: Bool
             let editableLayer: NativeActionWorkspace.EditableLayer?
             let assetDownloadURL: String?
         }
@@ -274,7 +275,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                                    manifestVersion: panel.manifestVersion, panels: panel.entrypoints,
                                    assets: paths, modules: localModules(paths), webStorage: (try? readWebStorage()) ?? [],
                                    permissions: panel.permissions, persistentApply: apply != nil,
-                                   nativeActions: actionExecutable != nil, directPlacement: placeAsset != nil, editableLayer: editableLayer,
+                                   nativeActions: actionExecutable != nil, directPlacement: placeAsset != nil,
+                                   editorShortcuts: editorWindowNumber != nil, editableLayer: editableLayer,
                                    assetDownloadURL: PanelNetworkPolicy.assetDownloadURL(packageID: panel.id))
         let json = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
         controller.addUserScript(WKUserScript(source: "globalThis.pluginCraftConfig = \(json);", injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -814,8 +816,10 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                 guard pixelUpload == nil else { throw PanelError("There is an incomplete Photoshop pixel write.") }
                 if command == "finish" {
                     if usesComposite {
-                        // A composite Apply opens a separate RGB document from the rendered pixels.
+                        // Deliver rendered pixels but retain the virtual Smart Object source so
+                        // the next Apply sees the same layer kind and settings as this one.
                         fields["renderOnly"] = .boolean(true)
+                        fields["retainEditableSource"] = .boolean(true)
                     } else {
                         fields["preferLayeredResult"] = .boolean(supportsEditable)
                         if parameters["releaseLayers"] as? Bool == true {
@@ -968,6 +972,12 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
 
     private func handle(_ operation: String, parameters p: [String: Any]) throws -> Any {
         switch operation {
+        case "editorHistory":
+            guard let redo = p["redo"] as? Bool, let editorWindowNumber,
+                  NSApp.keyWindow?.windowNumber == editorWindowNumber, desiredVisibility,
+                  !applyInFlight, !actionInFlight, actionWorkspace == nil, commitBuffer == nil,
+                  let menu = NSApp.mainMenu else { return false }
+            return Self.invokeHistoryShortcut(in: menu, redo: redo)
         case "remoteWebView": return try remoteWebViews?.handle(p) ?? false
         case "actionWorkspacePixels": return try workspacePixels(p)
         case "stackedPanelLayout":
@@ -1124,6 +1134,26 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         default: throw PanelError("Unsupported UXP panel operation.")
         }
         return true
+    }
+
+    /// Use the editor's registered menu handler. Its enabled flag may still describe the
+    /// preceding frame after Undo; the command dispatcher validates the current history.
+    private static func invokeHistoryShortcut(in menu: NSMenu, redo: Bool) -> Bool {
+        menu.update()
+        let modifiers: NSEvent.ModifierFlags = redo ? [.command, .shift] : .command
+        for (index, item) in menu.items.enumerated() {
+            if item.keyEquivalent.lowercased() == "z",
+               item.keyEquivalentModifierMask.intersection([.command, .shift, .control, .option]) == modifiers {
+                if let action = item.action, let target = item.target as? NSObject, target.responds(to: action) {
+                    return NSApp.sendAction(action, to: target, from: item)
+                }
+                guard item.isEnabled else { return false }
+                menu.performActionForItem(at: index)
+                return true
+            }
+            if let submenu = item.submenu, invokeHistoryShortcut(in: submenu, redo: redo) { return true }
+        }
+        return false
     }
 
     private func readPanelData(at path: URL, limit: Int) throws -> Data? {

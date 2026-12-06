@@ -135,7 +135,7 @@ struct PhotoCraftBridge {
         /// The panel's help text for a visible-composite capture. Keep it in sync with the README.
         static func compositeHelp(reason: String) -> String {
             "PluginCraft is using the visible composite because \(reason). Apply opens the filtered snapshot as a separate RGB document " +
-                "and leaves the original layers unchanged. Applying again replaces that document unless you have edited or saved it. " +
+                "and leaves the original layers unchanged. Each Apply adds an Undo step in that result. An edited or saved result stays open when the next result is created. " +
                 "Downloaded assets are placed in the original document."
         }
         private let format: FilterDocumentFormat
@@ -152,6 +152,7 @@ struct PhotoCraftBridge {
         private var nativeSource: NativeActionWorkspace.Source?
         // The separate RGB document from the latest composite Apply, as PluginCraft left it.
         private var compositeResult: PhotoCraftTab?
+        private var compositeResultLayer: UInt64?
         fileprivate var initialPSD: URL { folder.appendingPathComponent("initial.psd") }
 
         fileprivate init(bridge: PhotoCraftBridge, folder: URL, original: PhotoCraftTab, layerID: UInt64?,
@@ -241,6 +242,33 @@ struct PhotoCraftBridge {
         }
 
         func applyNative(_ answer: NativeActionWorkspace.Answer) throws -> JSONValue {
+            if usesComposite {
+                guard let rendered = answer.renderedFile else { throw BridgeFailure("The Photoshop action returned no image.") }
+                let retained: NativeActionWorkspace.Source?
+                if let source = answer.editableResult?.source {
+                    let staged = folder.appendingPathComponent("composite-editable-\(UUID().uuidString).\(source.file.pathExtension)")
+                    try FileManager.default.moveItem(at: source.file, to: staged)
+                    retained = NativeActionWorkspace.Source(file: staged, layerIndex: source.layerIndex)
+                } else {
+                    retained = nil
+                }
+                var committed = false
+                defer { if !committed, let retained { try? FileManager.default.removeItem(at: retained.file) } }
+                try FileManager.default.copyItem(at: rendered, to: output)
+                defer { try? FileManager.default.removeItem(at: output) }
+                try apply()
+                applyLock.withLock {
+                    if let nativeSource { try? FileManager.default.removeItem(at: nativeSource.file) }
+                    nativeSource = retained
+                }
+                committed = true
+                if let editable = answer.editableResult?.layer {
+                    var metadata: [String: JSONValue] = ["name": .string(editable.name)]
+                    metadata["generatorSettings"] = editable.generatorSettings
+                    return .object(["editableLayer": .object(metadata)])
+                }
+                return .object(["capturedSource": .boolean(true)])
+            }
             if !usesComposite, let editable = answer.editableResult, let index = editable.source.layerIndex, supportsEditable {
                 try applyLayered(file: editable.source.file, indices: [index], editable: editable.layer)
                 let settings = editable.layer.generatorSettings
@@ -339,7 +367,12 @@ struct PhotoCraftBridge {
             let control = try PhotoCraftControl(port: bridge.port, tokenFile: bridge.tokenFile,
                                                 allowsLegacyControl: bridge.allowsLegacyControl)
             try control.requireIdleActions()
-            if usesComposite { return try applyComposite(using: control) }
+            if usesComposite {
+                try applyComposite(using: control)
+                if let nativeSource { try? FileManager.default.removeItem(at: nativeSource.file) }
+                nativeSource = nil
+                return
+            }
             let current = try bridge.verifiedTarget(baseline, layerID: layerID, lastResult: lastResult,
                                                     input: input, exactSource: exactSource, region: region, using: control)
             let target = try current.requireActive()
@@ -421,9 +454,8 @@ struct PhotoCraftBridge {
             lastResult = copiedLayer
         }
 
-        /// Opens the filtered composite as a separate RGB document. The original document only
-        /// needs to be unchanged, so a stale result is refused before any tab changes, and the
-        /// tab the user is viewing stays active until the new result opens.
+        /// Keeps an unfiltered RGB history baseline, so every Apply can be
+        /// undone without changing the source document or discarding earlier result history.
         private func applyComposite(using control: PhotoCraftControl) throws {
             let current = try control.snapshot()
             guard !current.hasDialog else {
@@ -450,18 +482,61 @@ struct PhotoCraftBridge {
             let workingResult = processingSize == target.size ? result :
                 try control.resizeScratch(result, layer: resultLayer, to: target.size)
             scratchResult = workingResult
-            let delivered = try control.guardedCommand("image.duplicate", ["name": resultName, "pluginCraftUnsaved": true],
-                                                       documents: [target], active: workingResult, layer: resultLayer,
-                                                       commitID: UUID())
-            let finished = try control.state(after: delivered)
-            guard let created = finished.active, created.name == resultName, created.dirty,
-                  created.openStamp != workingResult.openStamp, created.path == nil, created.size == target.size else {
-                throw BridgeFailure("PhotoCraft could not confirm the separate RGB result document.")
+            let resultTarget: PhotoCraftTab
+            let resultTargetLayer: UInt64
+            var baselineScratch: PhotoCraftTab?
+            var uncommittedResult: PhotoCraftTab?
+            defer {
+                control.closeScratch(baselineScratch)
+                control.closeScratch(uncommittedResult)
             }
-            // Replace the previous result only while it is exactly as PluginCraft left it.
-            let previous = compositeResult
+            if let previous = compositeResult, let layer = compositeResultLayer,
+               let reusable = ready.tabs.first(where: { $0.identifiesOriginalVersion(as: previous) && $0.revision == previous.revision && $0.dirty == previous.dirty }) {
+                resultTarget = reusable
+                resultTargetLayer = layer
+            } else {
+                // Start the result's history on the captured input, never on the already-filtered
+                // output. Resizing this one RGB layer also covers reduced/non-RGB captures.
+                let opened = try control.openScratch(input, documents: [target], active: workingResult, layer: resultLayer)
+                let state = try control.state(after: opened)
+                let inputPath = opened["path"] as? String ?? input.resolvingSymlinksInPath().path
+                guard let baseline = state.active, baseline.path == inputPath, baseline.size == processingSize,
+                      let baselineLayer = state.activeLayer else {
+                    throw BridgeFailure("PhotoCraft could not open the unfiltered result baseline.")
+                }
+                baselineScratch = baseline
+                let sized = processingSize == target.size ? baseline :
+                    try control.resizeScratch(baseline, layer: baselineLayer, to: target.size)
+                baselineScratch = sized
+                let delivered = try control.guardedCommand("image.duplicate", ["name": resultName, "pluginCraftUnsaved": true],
+                                                           documents: [target], active: sized, layer: baselineLayer,
+                                                           commitID: UUID())
+                let finished = try control.state(after: delivered)
+                guard let created = finished.active, created.name == resultName, created.dirty,
+                      created.openStamp != sized.openStamp, created.path == nil, created.size == target.size,
+                      let createdLayer = finished.activeLayer else {
+                    throw BridgeFailure("PhotoCraft could not confirm the separate RGB result document.")
+                }
+                uncommittedResult = created
+                resultTarget = created
+                resultTargetLayer = createdLayer
+            }
+            let active = try control.snapshot()
+            let shownResult = try active.requireActive()
+            if !shownResult.identifiesOriginalVersion(as: workingResult) {
+                _ = try control.guardedCommand("document.activate", ["document": workingResult.index],
+                                                documents: [target, resultTarget, workingResult], active: shownResult)
+            }
+            let (copied, after) = try control.copyLayer(resultLayer, from: workingResult, to: resultTarget, name: resultName,
+                                                        replacing: resultTargetLayer, guardedDocuments: [target], commitID: UUID())
+            guard let created = after.active, created.identifiesSameDocument(as: resultTarget),
+                  created.revision > resultTarget.revision, after.activeLayer == copied, copied == resultTargetLayer,
+                  after.topLevelLayers.count == 1, after.topLevelLayers[0]["kind"] as? String == "Pixel" else {
+                throw BridgeFailure("PhotoCraft could not confirm the undoable composite result.")
+            }
             compositeResult = created
-            control.closeScratch(previous)
+            compositeResultLayer = copied
+            uncommittedResult = nil
         }
     }
 
@@ -1217,17 +1292,17 @@ private final class PhotoCraftControl {
 
     func copyLayer(_ id: UInt64, from source: PhotoCraftTab, to destination: PhotoCraftTab, name: String,
                    offset: [Int]? = nil, hiding: [UInt64] = [], replacing: UInt64? = nil,
-                   sourceSelection: UInt64? = nil, commitID: UUID? = nil) throws -> (UInt64, PhotoCraftSnapshot) {
+                   sourceSelection: UInt64? = nil, guardedDocuments: [PhotoCraftTab] = [], commitID: UUID? = nil) throws -> (UInt64, PhotoCraftSnapshot) {
         let (copied, state) = try copyLayers([id], from: source, to: destination, name: name,
                                              offset: offset, hiding: hiding, replacing: replacing,
-                                             sourceSelection: sourceSelection, commitID: commitID)
+                                             sourceSelection: sourceSelection, guardedDocuments: guardedDocuments, commitID: commitID)
         guard let result = copied.first else { throw BridgeFailure("PhotoCraft did not copy the filter layer.") }
         return (result, state)
     }
 
     func copyLayers(_ ids: [UInt64], from source: PhotoCraftTab, to destination: PhotoCraftTab, name: String? = nil,
                     offset: [Int]? = nil, hiding: [UInt64] = [], replacing: UInt64? = nil, releasing: UInt64? = nil,
-                    sourceSelection: UInt64? = nil, commitID: UUID? = nil) throws -> ([UInt64], PhotoCraftSnapshot) {
+                    sourceSelection: UInt64? = nil, guardedDocuments: [PhotoCraftTab] = [], commitID: UUID? = nil) throws -> ([UInt64], PhotoCraftSnapshot) {
         var params: [String: Any] = [
             "source": source.index, "document": destination.index, "layers": ids,
         ]
@@ -1236,14 +1311,14 @@ private final class PhotoCraftControl {
         if supportsGuards == nil { _ = try snapshot() }
         if supportsGuards == true && !hiding.isEmpty { params["pluginCraftHideLayers"] = hiding }
         if let replacing {
-            guard supportsGuards == true else { throw BridgeFailure("Editing a Smart Object requires the matching PhotoCraft patch.") }
+            guard supportsGuards == true else { throw BridgeFailure("Updating a plug-in result requires the matching PhotoCraft patch.") }
             params["pluginCraftReplaceLayer"] = replacing
         }
         if let releasing {
             guard supportsGuards == true else { throw BridgeFailure("Releasing Smart Object layers requires the matching PhotoCraft patch.") }
             params["pluginCraftReleaseLayer"] = releasing
         }
-        let copied = try guardedCommand("layer.copyToDocument", params, documents: [destination], active: source,
+        let copied = try guardedCommand("layer.copyToDocument", params, documents: [destination] + guardedDocuments, active: source,
                                         layer: sourceSelection ?? ids.first, commitID: commitID)
         guard let layers = copied["layers"] as? [UInt64], layers.count == ids.count, let result = layers.last else {
             throw BridgeFailure("PhotoCraft could not verify the copied filter layers.")

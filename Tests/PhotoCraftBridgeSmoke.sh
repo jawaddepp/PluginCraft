@@ -40,27 +40,40 @@ if let timeout = ProcessInfo.processInfo.environment["PLUGINCRAFT_TEST_REPLY_TIM
 }
 
 /// Runs a Smart Object conversion in a composite workspace, as a Photoshop panel's Apply does.
-/// The render-only finish must deliver the pixels without writing a layered document.
-func compositeWorkerApply(_ session: PhotoCraftBridge.LayerSession, executable: URL, conversions: Int = 1) throws -> JSONValue {
-    let worker = try NativeActionWorkspace(executable: executable, source: session.actionSource())
+/// The render-only finish keeps a private editable source without writing a discarded PSD.
+func compositeWorkerApply(_ session: PhotoCraftBridge.LayerSession, executable: URL, conversions: Int = 1, invert: Bool = false) throws -> JSONValue {
+    let source = session.actionSource()
+    let worker = try NativeActionWorkspace(executable: executable, source: source)
     _ = try worker.perform([:], command: "begin")
+    if source.layerIndex != nil {
+        _ = try worker.perform(["descriptor": .object(["_obj": .string("placedLayerConvertToLayers")])], command: "step")
+    }
+    if invert {
+        _ = try worker.perform(["descriptor": .object(["_obj": .string("invert")])], command: "step")
+    }
     for _ in 0..<conversions {
         _ = try worker.perform(["descriptor": .object(["_obj": .string("newPlacedLayer")])], command: "step")
     }
     // Benchmarks compare the earlier finish, which also wrote a discarded PSD.
     let legacy = ProcessInfo.processInfo.environment["PLUGINCRAFT_BENCH_LEGACY_FINISH"] == "1"
     let started = Date()
-    let result = try worker.perform(legacy ? ["preferLayeredResult": .boolean(false)] : ["renderOnly": .boolean(true)], command: "finish")
+    let result = try worker.perform(legacy ? ["preferLayeredResult": .boolean(false)] : ["renderOnly": .boolean(true), "retainEditableSource": .boolean(true)], command: "finish")
     let finish = Date().timeIntervalSince(started)
-    guard let rendered = result.renderedFile, legacy || (result.editableResult == nil && result.releasedResult == nil) else {
-        preconditionFailure("A render-only finish returned layers.")
+    guard let rendered = result.renderedFile, legacy || (result.editableResult != nil && result.releasedResult == nil) else {
+        preconditionFailure("The composite finish did not retain its editable workspace.")
     }
     let written = try FileManager.default.contentsOfDirectory(atPath: rendered.deletingLastPathComponent().path)
-    precondition(legacy || (!written.contains("result.psd") && !written.contains("result.pcraft")), "\(written)")
+    precondition(legacy || (!written.contains("result.psd") && written.contains("result.pcraft")), "\(written)")
     let delivered = Date()
     let value = try session.applyNative(result)
     FileHandle.standardError.write(Data(String(format: "timing finish=%.3f deliver=%.3f\n", finish, Date().timeIntervalSince(delivered)).utf8))
     return value
+}
+
+func requireCompositeResult(_ value: JSONValue) {
+    if case .boolean(true) = value { return }
+    if case .object(let outcome) = value, outcome["editableLayer"] != nil || outcome["capturedSource"] != nil { return }
+    preconditionFailure("Expected a separate RGB result.")
 }
 
 func placeAsset(_ session: PhotoCraftBridge.LayerSession, file: URL) throws -> JSONValue {
@@ -114,9 +127,7 @@ do {
             FileHandle.standardOutput.write(Data((sample + "\n").utf8))
             if args.count > 5 {
                 guard readLine() == "apply" else { exit(3) }
-                guard case .boolean(true) = try compositeWorkerApply(session, executable: URL(fileURLWithPath: args[5])) else {
-                    preconditionFailure("Expected a separate RGB result.")
-                }
+                requireCompositeResult(try compositeWorkerApply(session, executable: URL(fileURLWithPath: args[5])))
             }
         } else if args.count > 4, args[4] == "--composite-capture" {
             // Prepare only, for capture timing and interrupted-handoff cleanup.
@@ -139,11 +150,10 @@ do {
                 let words = line.split(separator: " ", maxSplits: 1).map(String.init)
                 do {
                     switch words.first {
-                    case "apply":
+                    case "apply", "apply-invert":
                         let conversions = words.count > 1 ? Int(words[1])! : 1
-                        guard case .boolean(true) = try compositeWorkerApply(session, executable: executable, conversions: conversions) else {
-                            preconditionFailure()
-                        }
+                        requireCompositeResult(try compositeWorkerApply(session, executable: executable, conversions: conversions,
+                                                                       invert: words.first == "apply-invert"))
                     case "digest":
                         say(try digest(session.input))
                         continue
@@ -863,7 +873,7 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
         command("select.rect", {"x": 2, "y": 2, "width": 8, "height": 8})
         help_text = composite_label()
         assert "because the canvas has an active selection" in help_text and "separate RGB document" in help_text, help_text
-        assert "replaces that document unless you have edited or saved it" in help_text, help_text
+        assert "Each Apply adds an Undo step" in help_text and "edited or saved result stays open" in help_text, help_text
         command("select.deselect")
         command("select.editInQuickMaskMode", {"on": True})
         assert "because Quick Mask is on" in composite_label()
@@ -908,6 +918,14 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
                 state = control(port, token, "ui.inspect")
                 return state["document"] if state["session"]["active"] == original_tab else None
 
+            def result_sample(label):
+                before = document()
+                filename = "Composite-history-" + label + ".png"
+                # app.save to PNG is the scoped flat-export copy path, not Save As.
+                control(port, token, "app.save", {"path": filename})
+                assert document() == before, "A flat PNG export changed the result document."
+                return subprocess.check_output([runner, "--sample-center", exchange / filename], text=True).strip()
+
             try:
                 assert select.select([run.stdout], [], [], 60)[0], run.stderr.read()
                 capture = run.stdout.readline().strip()
@@ -918,6 +936,13 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
                 active = control(port, token, "ui.inspect")
                 assert active["document"]["name"] == "Composite Session — Composite Test" and active["document"]["path"] is None
                 assert (active["document"]["mode"], active["document"]["depth"], len(active["document"]["layers"])) == ("Rgb", 8, 1)
+                assert active["document"]["canUndo"], active
+                command("edit.undo")
+                baseline_result = document()
+                assert len(baseline_result["layers"]) == 1 and baseline_result["layers"][0]["visible"]
+                assert baseline_result["canRedo"], baseline_result
+                command("edit.redo")
+                assert len(document()["layers"]) == 1
                 control(port, token, "app.save", {"path": "Composite-session-result.png"})
                 saved = subprocess.check_output([runner, "--sample-center", exchange / "Composite-session-result.png"], text=True).strip()
                 assert saved == capture, (saved, capture)
@@ -930,16 +955,35 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
                 command("file.close", {"save": "discard"})
                 command("document.activate", {"document": original_tab})
                 assert document() == original
-                step("apply")
-                step("apply")
+                step("apply-invert")
+                inverse = ",".join(str(255 - int(value)) if index < 3 else value
+                                   for index, value in enumerate(capture.split(",")))
+                assert result_sample("first") == inverse
+                initial_result_id = document()["activeLayer"]
+                step("apply-invert")
                 assert len(results()) == 1 and len(session_rows()) == rows + 1, session_rows()
+                repeated = document()
+                assert len(repeated["layers"]) == 1 and repeated["canUndo"], repeated
+                assert repeated["activeLayer"] == initial_result_id and result_sample("second") == capture
+                result_state = control(port, token, "ui.inspect")
+                result_open_stamp = result_state["pluginCraftOpenStamps"][result_state["session"]["active"]]
+                command("edit.undo")
+                assert len(document()["layers"]) == 1 and result_sample("undo-once") == inverse
+                command("edit.undo")
+                assert len(document()["layers"]) == 1 and not document()["canUndo"] and result_sample("undo-twice") == capture
+                command("edit.redo")
+                assert result_sample("redo-once") == inverse
+                command("edit.redo")
+                assert document()["layers"] == repeated["layers"] and result_sample("redo-twice") == capture
+                result_state = control(port, token, "ui.inspect")
+                assert result_state["pluginCraftOpenStamps"][result_state["session"]["active"]] == result_open_stamp
                 command("image.adjustments.invert")
                 edited = document()
                 step("commit")
                 assert len(results()) == 2 and len(session_rows()) == rows + 2, session_rows()
                 command("document.activate", {"document": original_tab})
                 assert document() == original
-                print("Repeated composite Apply kept one untouched result, kept an edited one, and matched the captured pixels exactly.")
+                print("Repeated composite Apply kept one result and its Undo/Redo history, kept an edited one, and matched the captured pixels exactly.")
 
                 step("apply")
                 assert len(results()) == 2

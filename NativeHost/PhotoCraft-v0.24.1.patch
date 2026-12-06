@@ -7,10 +7,10 @@ index bef42fe..b49337a 100644
 +plugincraft = ["photocraft-ui-egui/plugincraft"]
 diff --git a/apps/photocraft/src/actionjson.rs b/apps/photocraft/src/actionjson.rs
 new file mode 100644
-index 0000000..1ff3d4b
+index 0000000..35a45e7
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson.rs
-@@ -0,0 +1,860 @@
+@@ -0,0 +1,914 @@
 +//! A disposable engine session. Only the host supplies exchange paths.
 +mod adjust;
 +mod assets;
@@ -488,9 +488,14 @@ index 0000000..1ff3d4b
 +                    if s.active_index() != Some(0) || s.active().map(|d| d.doc.size) != root_size {
 +                        return Err("root document must be active at original size".into());
 +                    }
-+                    // A host that delivers only pixels (a separate document from a visible
-+                    // composite) needs no layered transfer, however large its layer tree is.
++                    // A composite is delivered as pixels. A panel that keeps editing its Smart
++                    // Object also needs a private native source for the next operation; no PSD
++                    // compatibility render is needed for that source.
 +                    let render_only = req["renderOnly"] == true;
++                    let retain_source = req["retainEditableSource"] == true;
++                    if req.get("retainEditableSource").is_some_and(|v| !v.is_boolean()) || (retain_source && !render_only) {
++                        return Err("retaining an editable source requires a rendered result".into());
++                    }
 +                    if render_only && (req["preferLayeredResult"] == true || req["releaseLayers"] == true) {
 +                        return Err("a render-only result has no layers".into());
 +                    }
@@ -500,7 +505,7 @@ index 0000000..1ff3d4b
 +                        .layers
 +                        .iter()
 +                        .position(|l| Some(l.id) == state.active_layer && matches!(l.content, LayerContent::Smart(_)))
-+                        .filter(|_| !render_only);
++                        .filter(|_| !render_only || retain_source);
 +                    let released = source_siblings.as_ref().filter(|_| req["releaseLayers"] == true).map(|siblings| {
 +                        state.doc.layers.iter().enumerate().filter_map(|(index, layer)| (!siblings.contains(&layer.id)).then_some(index)).collect::<Vec<_>>()
 +                    });
@@ -528,8 +533,14 @@ index 0000000..1ff3d4b
 +                    if layered {
 +                        // Native bundles retain the layer tree and embedded Smart Objects
 +                        // without rendering a compatibility composite or encoding a thumbnail.
-+                        let (name, size_key, bytes) = if req["preferLayeredResult"] == true {
-+                            ("result.pcraft", "nativeBytes", photocraft_format::PcraftWriter::save_transfer(&state.doc, MAX_NATIVE_BYTES)?)
++                        let (name, size_key, bytes) = if req["preferLayeredResult"] == true || retain_source {
++                            let encoded = photocraft_format::PcraftWriter::save_transfer(&state.doc, MAX_NATIVE_BYTES);
++                            let bytes = if retain_source {
++                                encoded.map_err(|e| format!("could not retain the filter's editable source within the 384 MiB limit: {e}. No result has been applied"))?
++                            } else {
++                                encoded?
++                            };
++                            ("result.pcraft", "nativeBytes", bytes)
 +                        } else {
 +                            ("result.psd", "psdBytes", photocraft_io::export(&state.doc, "psd", &options)?.bytes)
 +                        };
@@ -850,6 +861,49 @@ index 0000000..1ff3d4b
 +    }
 +
 +    #[test]
++    fn rendered_apply_retains_a_private_smart_source_for_the_next_operation() {
++        let dir = tempfile::tempdir().unwrap();
++        let expected = source_png(dir.path());
++        let settings = json!({"_obj":"generatorSettings","fixture":{"amount":27}});
++        let target = json!([{"_ref":"property","_property":"generatorSettings"},{"_ref":"layer","_enum":"ordinal","_value":"targetEnum"}]);
++        let replies = exchange(
++            dir.path(),
++            &[
++                json!({"command":"begin","id":1}),
++                json!({"command":"step","id":2,"descriptor":{"_obj":"newPlacedLayer"}}),
++                json!({"command":"step","id":3,"descriptor":{"_obj":"set","_target":target,"to":settings}}),
++                json!({"command":"finish","id":4,"renderOnly":true,"retainEditableSource":true}),
++            ],
++        );
++        assert!(replies.iter().all(|reply| reply["ok"] == true), "{replies:?}");
++        let value = &replies[3]["result"]["value"];
++        assert!(value["bytes"].as_u64().is_some_and(|n| n > 0));
++        assert!(value["nativeBytes"].as_u64().is_some_and(|n| n > 0));
++        assert!(!dir.path().join("result.psd").exists());
++
++        // A second Apply starts from the same editable object, rather than the captured PNG.
++        // Releasing that object must succeed and preserve the original pixels and settings.
++        let next = tempfile::tempdir().unwrap();
++        std::fs::copy(dir.path().join("result.pcraft"), next.path().join("source.pcraft")).unwrap();
++        let replies = exchange(
++            next.path(),
++            &[
++                json!({"command":"begin","id":1,"sourceLayerIndex":value["resultLayerIndex"]}),
++                json!({"command":"step","id":2,"descriptor":{"_obj":"get","_target":target}}),
++                json!({"command":"step","id":3,"descriptor":{"_obj":"placedLayerConvertToLayers"}}),
++                json!({"command":"finish","id":4,"renderOnly":true,"retainEditableSource":true}),
++            ],
++        );
++        assert!(replies.iter().all(|reply| reply["ok"] == true), "{replies:?}");
++        assert_eq!(replies[1]["result"]["value"]["generatorSettings"], settings);
++        assert!(replies[3]["result"]["value"].get("nativeBytes").is_none());
++        let bytes = std::fs::read(next.path().join("result.png")).unwrap();
++        let mut decoded = Session::new();
++        photocraft_engine::file_cmds::open_bytes_as(&mut decoded, "result.png", &bytes, Some("png"), None).unwrap();
++        assert_eq!(photocraft_compose::flatten(&decoded.active().unwrap().doc).to_rgba8().pixels, expected);
++    }
++
++    #[test]
 +    fn native_result_retains_nested_editable_layers_and_settings() {
 +        let mut session = Session::new();
 +        session.execute("file.new", json!({"width":8,"height":8,"background":"white"})).unwrap();
@@ -873,94 +927,138 @@ index 0000000..1ff3d4b
 +}
 diff --git a/apps/photocraft/src/actionjson/adjust.rs b/apps/photocraft/src/actionjson/adjust.rs
 new file mode 100644
-index 0000000..9a6ab7b
+index 0000000..c75fdb5
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/adjust.rs
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,482 @@
 +//! Native commands for Photoshop pixel adjustments and layer translation.
 +use photocraft_engine::{EngineError, Result, Session};
 +use serde_json::{Value, json};
 +
-+fn invalid() -> EngineError {
-+    EngineError::BadParams { cmd: "plugincraft.adjust".into(), msg: "unsupported adjustment descriptor".into() }
++fn invalid(context: &str, reason: &str) -> EngineError {
++    EngineError::BadParams { cmd: "plugincraft.adjust".into(), msg: format!("{context}: {reason}") }
 +}
 +
-+fn fields(v: &Value, keys: &[&str]) -> Result<()> {
-+    v.as_object().filter(|o| o.keys().all(|k| keys.contains(&k.as_str()))).map(|_| ()).ok_or_else(invalid)
-+}
-+
-+fn number(v: &Value) -> Result<f64> {
-+    v.as_f64().ok_or_else(invalid)
-+}
-+
-+fn unit(v: &Value, name: &str) -> Result<f64> {
-+    fields(v, &["_value", "_unit"])?;
-+    if v["_unit"] != name {
-+        return Err(invalid());
++fn fields(v: &Value, keys: &[&str], context: &str) -> Result<()> {
++    let object = v.as_object().ok_or_else(|| invalid(context, "expected an object"))?;
++    if let Some(key) = object.keys().find(|k| !keys.contains(&k.as_str())) {
++        return Err(invalid(context, &format!("unsupported field `{key}`")));
 +    }
-+    number(&v["_value"])
++    Ok(())
 +}
 +
-+fn preset(d: &Value) -> Result<()> {
-+    if d["presetKind"] == json!({"_enum":"presetKindType","_value":"presetKindCustom"}) { Ok(()) } else { Err(invalid()) }
++/// Execution metadata is not an adjustment parameter. Keep the same noninteractive policy as
++/// the other native actions, while checking nested parameter objects independently.
++fn action_fields(v: &Value, keys: &[&str], context: &str) -> Result<()> {
++    let object = v.as_object().ok_or_else(|| invalid(context, "expected an action object"))?;
++    for (key, value) in object {
++        match key.as_str() {
++            "_obj" => {}
++            "_isCommand" if value.is_boolean() => {}
++            "_isCommand" => return Err(invalid(context, "`_isCommand` must be boolean")),
++            "_options" if *value == json!({"dialogOptions":"dontDisplay"}) => {}
++            "_options" => return Err(invalid(context, "only `_options: {dialogOptions: dontDisplay}` is supported")),
++            key if keys.contains(&key) => {}
++            key => return Err(invalid(context, &format!("unsupported field `{key}`"))),
++        }
++    }
++    Ok(())
++}
++
++fn number(v: &Value, context: &str) -> Result<f64> {
++    v.as_f64().filter(|n| n.is_finite()).ok_or_else(|| invalid(context, "expected a finite number"))
++}
++
++fn unit(v: &Value, name: &str, context: &str) -> Result<f64> {
++    fields(v, &["_value", "_unit"], context)?;
++    if v["_unit"] != name {
++        return Err(invalid(context, &format!("expected `{name}` units")));
++    }
++    number(&v["_value"], context)
++}
++
++fn preset(d: &Value, context: &str) -> Result<()> {
++    if d["presetKind"] == json!({"_enum":"presetKindType","_value":"presetKindCustom"}) {
++        Ok(())
++    } else {
++        Err(invalid(context, "expected an explicit custom preset"))
++    }
 +}
 +
 +fn levels(d: &Value) -> Result<Value> {
-+    fields(d, &["_obj", "_isCommand", "presetKind", "adjustment"])?;
-+    preset(d)?;
++    action_fields(d, &["presetKind", "adjustment"], "levels")?;
++    preset(d, "levels.presetKind")?;
 +    let mut params = json!({});
 +    let mut seen = std::collections::HashSet::new();
-+    for a in d["adjustment"].as_array().filter(|v| !v.is_empty()).ok_or_else(invalid)? {
-+        fields(a, &["_obj", "channel", "input", "gamma", "output"])?;
-+        let channel = a["channel"]["_value"].as_str().ok_or_else(invalid)?;
-+        if a["_obj"] != "levelsAdjustment" || a["channel"] != json!({"_ref":"channel","_enum":"channel","_value":channel}) || !seen.insert(channel) {
-+            return Err(invalid());
++    for a in d["adjustment"].as_array().filter(|v| !v.is_empty()).ok_or_else(|| invalid("levels.adjustment", "expected a nonempty array"))? {
++        fields(a, &["_obj", "channel", "input", "gamma", "output"], "levels.adjustment")?;
++        let channel = a["channel"]["_value"].as_str().ok_or_else(|| invalid("levels.channel", "expected a channel reference"))?;
++        if a["_obj"] != "levelsAdjustment" || a["channel"] != json!({"_ref":"channel","_enum":"channel","_value":channel}) {
++            return Err(invalid("levels.channel", "expected an RGB or composite channel reference"));
++        }
++        let channel = if channel == "grain" { "green" } else { channel };
++        if !seen.insert(channel) {
++            return Err(invalid("levels.channel", "duplicate channel (green and grain name the same channel)"));
 +        }
 +        let p = match channel {
 +            "composite" => &mut params,
-+            "red" | "blue" => &mut params[channel],
-+            "grain" | "green" => &mut params["green"],
-+            _ => return Err(invalid()),
++            "red" | "green" | "blue" => &mut params[channel],
++            _ => return Err(invalid("levels.channel", "only RGB and composite channels are supported")),
 +        };
 +        for (field, black, white) in [("input", "inBlack", "inWhite"), ("output", "outBlack", "outWhite")] {
 +            if let Some(pair) = a.get(field) {
-+                let pair = pair.as_array().filter(|v| v.len() == 2).ok_or_else(invalid)?;
-+                p[black] = json!(number(&pair[0])?);
-+                p[white] = json!(number(&pair[1])?);
++                let context = format!("levels.{channel}.{field}");
++                let pair = pair.as_array().filter(|v| v.len() == 2).ok_or_else(|| invalid(&context, "expected two numeric endpoints"))?;
++                p[black] = json!(number(&pair[0], &context)?);
++                p[white] = json!(number(&pair[1], &context)?);
 +            }
 +        }
 +        if let Some(gamma) = a.get("gamma") {
-+            p["gamma"] = json!(number(gamma)?);
++            p["gamma"] = json!(number(gamma, &format!("levels.{channel}.gamma"))?);
 +        }
 +    }
 +    Ok(params)
 +}
 +
 +fn offset_with_background(session: &mut Session, descriptor: &Value) -> Result<Value> {
-+    fields(descriptor, &["_obj", "_isCommand", "horizontal", "vertical", "fill"])?;
++    action_fields(descriptor, &["horizontal", "vertical", "fill"], "offset")?;
 +    if descriptor["fill"] != json!({"_enum":"fillMode","_value":"background"}) {
-+        return Err(invalid());
++        return Err(invalid("offset.fill", "only background fill is supported"));
 +    }
-+    let amount = |key: &str| -> Result<i64> { descriptor[key].as_i64().filter(|value| i32::try_from(*value).is_ok()).ok_or_else(invalid) };
++    let amount = |key: &str| -> Result<i64> {
++        descriptor[key]
++            .as_i64()
++            .filter(|value| i32::try_from(*value).is_ok())
++            .ok_or_else(|| invalid(&format!("offset.{key}"), "expected a signed 32-bit integer"))
++    };
 +    let dx = amount("horizontal")?;
 +    let dy = amount("vertical")?;
 +    let state = session.active().ok_or(EngineError::NoDocument)?;
-+    if state.doc.selection.is_some() || state.doc.mode != photocraft_color::ColorMode::Rgb || state.doc.depth != photocraft_color::SampleType::U8 {
-+        return Err(invalid());
++    if state.doc.selection.is_some() {
++        return Err(invalid("offset", "background fill does not support a pixel selection"));
 +    }
-+    let id = state.active_layer.ok_or_else(invalid)?;
++    if state.doc.mode != photocraft_color::ColorMode::Rgb || state.doc.depth != photocraft_color::SampleType::U8 {
++        return Err(invalid("offset", "background fill requires an 8-bit RGB workspace"));
++    }
++    let id = state.active_layer.ok_or_else(|| invalid("offset", "no active pixel layer"))?;
 +    let background = session.tools.background;
 +    session.edit("Offset", |doc, _| {
 +        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
 +        if layer.locks.pixels || layer.locks.transparency {
-+            return Err(invalid());
++            return Err(invalid("offset", "the active layer has locked pixels or transparency"));
 +        }
-+        let pixels = layer.surface_mut().ok_or_else(invalid)?;
++        let pixels = layer.surface_mut().ok_or_else(|| invalid("offset", "the active layer is not a pixel layer"))?;
 +        let bounds = pixels.content_bounds();
 +        let (width, height) = (i64::from(bounds.width()), i64::from(bounds.height()));
 +        let channels = pixels.channels();
-+        if width == 0 || height == 0 || width * height > 16_777_216 || !matches!(channels, 3 | 4) {
-+            return Err(invalid());
++        if width == 0 || height == 0 {
++            return Err(invalid("offset", "the active pixel layer is empty"));
++        }
++        if width.checked_mul(height).is_none_or(|area| area > 16_777_216) {
++            return Err(invalid("offset", &format!("the {width} × {height} px layer exceeds the background-fill limit of 16,777,216 pixels")));
++        }
++        if !matches!(channels, 3 | 4) {
++            return Err(invalid("offset", "background fill requires RGB or RGBA pixels"));
 +        }
 +        let original = pixels.read_region(bounds);
 +        let mut shifted = Vec::with_capacity(original.len());
@@ -969,7 +1067,9 @@ index 0000000..9a6ab7b
 +                let (sx, sy) = (x - dx, y - dy);
 +                if (0..width).contains(&sx) && (0..height).contains(&sy) {
 +                    let start = (sy * width + sx) as usize * channels;
-+                    shifted.extend_from_slice(original.get(start..start + channels).ok_or_else(invalid)?);
++                    shifted.extend_from_slice(
++                        original.get(start..start + channels).ok_or_else(|| invalid("offset", "pixel storage does not match layer bounds"))?,
++                    );
 +                } else {
 +                    shifted.extend_from_slice(&background[..channels]);
 +                }
@@ -981,66 +1081,337 @@ index 0000000..9a6ab7b
 +    Ok(json!({"layer":id.0}))
 +}
 +
++/// A matrix row stores source RGB coefficients and a constant, all in percent. Missing source
++/// fields are zero, as in the engine's recorded-action adapter; an output row itself stays
++/// absent when the descriptor does not supply it, preserving the engine's identity defaults.
++fn mixer_row(value: &Value, context: &str) -> Result<Value> {
++    fields(value, &["_obj", "red", "green", "grain", "blue", "constant"], context)?;
++    if value["_obj"] != "channelMatrix" || value.as_object().is_none_or(|o| o.len() < 2) {
++        return Err(invalid(context, "expected a channelMatrix with at least one coefficient"));
++    }
++    if value.get("green").is_some() && value.get("grain").is_some() {
++        return Err(invalid(context, "green and grain cannot both specify the green coefficient"));
++    }
++    let mut row = [0.; 4];
++    for (i, key) in [(0, "red"), (1, "green"), (1, "grain"), (2, "blue"), (3, "constant")] {
++        if let Some(v) = value.get(key) {
++            row[i] = unit(v, "percentUnit", &format!("{context}.{key}"))?;
++        }
++    }
++    Ok(json!(row))
++}
++
++fn channel_mixer(d: &Value) -> Result<Value> {
++    action_fields(d, &["presetKind", "monochromatic", "gray", "red", "green", "grain", "blue"], "channelMixer")?;
++    preset(d, "channelMixer.presetKind")?;
++    let monochrome = d["monochromatic"].as_bool().ok_or_else(|| invalid("channelMixer.monochromatic", "expected a boolean"))?;
++    if d.get("green").is_some() && d.get("grain").is_some() {
++        return Err(invalid("channelMixer", "green and grain cannot both specify the green output"));
++    }
++    let mut params = json!({"monochrome":monochrome});
++    let mut has_row = false;
++    for key in ["gray", "red", "green", "grain", "blue"] {
++        if let Some(row) = d.get(key) {
++            params[if key == "grain" { "green" } else { key }] = mixer_row(row, &format!("channelMixer.{key}"))?;
++            has_row = true;
++        }
++    }
++    if !has_row {
++        return Err(invalid("channelMixer", "expected at least one explicit output row"));
++    }
++    Ok(params)
++}
++
++fn interpolation(v: &Value) -> Result<&'static str> {
++    fields(v, &["_enum", "_value"], "transform.interpolation")?;
++    if v["_enum"] != "interpolationType" {
++        return Err(invalid("transform.interpolation", "expected an interpolationType enumeration"));
++    }
++    match v["_value"].as_str() {
++        Some("nearestNeighbor") => Ok("nearest"),
++        Some("bilinear") => Ok("bilinear"),
++        Some("bicubic") => Ok("bicubic"),
++        Some("bicubicAutomatic") => Ok("bicubicAutomatic"),
++        Some("bicubicSharper") => Ok("bicubicSharper"),
++        Some("bicubicSmoother") => Ok("bicubicSmoother"),
++        _ => Err(invalid("transform.interpolation", "unsupported interpolation method")),
++    }
++}
++
 +pub(super) fn execute(session: &mut Session, d: &Value) -> Result<Value> {
 +    let (cmd, params) = match d["_obj"].as_str() {
 +        Some("posterization") => {
-+            fields(d, &["_obj", "_isCommand", "levels"])?;
-+            ("image.adjustments.posterize", json!({"levels":d["levels"].as_i64().ok_or_else(invalid)?}))
++            action_fields(d, &["levels"], "posterization")?;
++            let levels = d["levels"].as_i64().ok_or_else(|| invalid("posterization.levels", "expected an integer"))?;
++            ("image.adjustments.posterize", json!({"levels":levels}))
 +        }
 +        Some("brightnessEvent") => {
-+            fields(d, &["_obj", "_isCommand", "brightness", "center"])?;
-+            ("image.adjustments.brightnessContrast", json!({"brightness":number(&d["brightness"])?,"contrast":number(&d["center"])?,"legacy":false}))
++            action_fields(d, &["brightness", "center", "useLegacy"], "brightnessEvent")?;
++            let legacy = match d.get("useLegacy") {
++                None => false,
++                Some(value) => value.as_bool().ok_or_else(|| invalid("brightnessEvent.useLegacy", "expected a boolean"))?,
++            };
++            (
++                "image.adjustments.brightnessContrast",
++                json!({"brightness":number(&d["brightness"], "brightnessEvent.brightness")?,
++                "contrast":number(&d["center"], "brightnessEvent.center")?,"legacy":legacy}),
++            )
 +        }
 +        Some("levels") => ("image.adjustments.levels", levels(d)?),
 +        Some("offset") => return offset_with_background(session, d),
-+        Some("channelMixer") => {
-+            fields(d, &["_obj", "_isCommand", "presetKind", "monochromatic", "gray"])?;
-+            preset(d)?;
-+            let gray = &d["gray"];
-+            fields(gray, &["_obj", "red", "green", "grain", "blue"])?;
-+            if d["monochromatic"] != true || gray["_obj"] != "channelMatrix" || gray.as_object().is_none_or(|members| members.len() != 2) {
-+                return Err(invalid());
-+            }
-+            let mut row = [0.; 4];
-+            for (i, key) in [(0, "red"), (1, "grain"), (1, "green"), (2, "blue")] {
-+                if let Some(v) = gray.get(key) {
-+                    row[i] = unit(v, "percentUnit")?;
-+                }
-+            }
-+            ("image.adjustments.channelMixer", json!({"monochrome":true,"gray":row}))
-+        }
++        Some("channelMixer") => ("image.adjustments.channelMixer", channel_mixer(d)?),
 +        Some("transform") => {
 +            let target = json!([{"_ref":"layer","_enum":"ordinal","_value":"targetEnum"}]);
 +            let center = json!({"_enum":"quadCenterState","_value":"QCSAverage"});
 +            if d.get("angle").is_some() {
-+                fields(d, &["_obj", "_isCommand", "_target", "freeTransformCenterState", "angle", "linked", "interfaceIconFrameDimmed"])?;
-+                if d["_target"] != target
-+                    || d["freeTransformCenterState"] != center
-+                    || d.get("linked").is_some_and(|linked| !linked.is_boolean())
-+                    || d["interfaceIconFrameDimmed"] != json!({"_enum":"interpolationType","_value":"bicubicSharper"})
-+                {
-+                    return Err(invalid());
++                action_fields(d, &["_target", "freeTransformCenterState", "angle", "linked", "interfaceIconFrameDimmed"], "transform")?;
++                if d["_target"] != target || d["freeTransformCenterState"] != center || d.get("linked").is_some_and(|linked| !linked.is_boolean()) {
++                    return Err(invalid("transform", "expected the active layer, average center and optional boolean linked flag"));
 +                }
-+                let rotate = unit(&d["angle"], "angleUnit")?;
-+                return session.execute("edit.transform", json!({"rotate":rotate,"reference":"center","interpolation":"bicubicSharper"}));
++                let rotate = unit(&d["angle"], "angleUnit", "transform.angle")?;
++                let interpolation = interpolation(&d["interfaceIconFrameDimmed"])?;
++                return session.execute("edit.transform", json!({"rotate":rotate,"reference":"center","interpolation":interpolation}));
 +            }
-+            fields(d, &["_obj", "_isCommand", "_target", "freeTransformCenterState", "offset", "interfaceIconFrameDimmed"])?;
++            action_fields(d, &["_target", "freeTransformCenterState", "offset", "interfaceIconFrameDimmed"], "transform")?;
 +            if d["_target"] != target
 +                || d["freeTransformCenterState"] != center
 +                || d["interfaceIconFrameDimmed"] != json!({"_enum":"interpolationType","_value":"nearestNeighbor"})
 +            {
-+                return Err(invalid());
++                return Err(invalid("transform", "translation requires the active layer, average center and nearest-neighbor interpolation"));
 +            }
 +            let offset = &d["offset"];
-+            fields(offset, &["_obj", "horizontal", "vertical"])?;
++            fields(offset, &["_obj", "horizontal", "vertical"], "transform.offset")?;
 +            if offset["_obj"] != "offset" {
-+                return Err(invalid());
++                return Err(invalid("transform.offset", "expected an offset object"));
 +            }
-+            ("edit.transform", json!({"dx":unit(&offset["horizontal"],"pixelsUnit")?,"dy":unit(&offset["vertical"],"pixelsUnit")?,"interpolation":"nearest"}))
++            (
++                "edit.transform",
++                json!({"dx":unit(&offset["horizontal"],"pixelsUnit","transform.offset.horizontal")?,
++                "dy":unit(&offset["vertical"],"pixelsUnit","transform.offset.vertical")?,"interpolation":"nearest"}),
++            )
 +        }
-+        _ => return Err(invalid()),
++        _ => return Err(invalid("adjustment", "unsupported action")),
 +    };
 +    session.execute(cmd, params)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // Original synthetic RGBA swatches: unequal colour channels, midtones and varying alpha
++    // make coefficient, legacy-method and channel-routing mistakes visible in rendered pixels.
++    fn source() -> Session {
++        let mut session = Session::new();
++        session.execute("file.new", json!({"width":8,"height":4,"background":"transparent"})).unwrap();
++        let id = session.active().unwrap().active_layer.unwrap();
++        let samples: Vec<f32> = (0..32).flat_map(|i| [31 + i * 5, 211 - i * 4, 54 + i * 3, 95 + i * 5]).map(|v| v as f32 / 255.).collect();
++        session
++            .edit("Synthetic swatches", |doc, _| {
++                let bounds = doc.bounds();
++                doc.layer_mut(id).unwrap().surface_mut().unwrap().write_region(bounds, &samples);
++                Ok(())
++            })
++            .unwrap();
++        session
++    }
++
++    fn pixels(session: &Session) -> Vec<u8> {
++        photocraft_compose::flatten(&session.active().unwrap().doc).to_rgba8().pixels
++    }
++
++    fn pct(value: f64) -> Value {
++        json!({"_unit":"percentUnit","_value":value})
++    }
++
++    fn custom() -> Value {
++        json!({"_enum":"presetKindType","_value":"presetKindCustom"})
++    }
++
++    fn mono() -> Value {
++        json!({"_obj":"channelMixer","presetKind":custom(),"monochromatic":true,
++            "gray":{"_obj":"channelMatrix","red":pct(40.),"grain":pct(40.),"blue":pct(20.),"constant":pct(12.)}})
++    }
++
++    fn level(channel: &str) -> Value {
++        json!({"_obj":"levelsAdjustment","channel":{"_ref":"channel","_enum":"channel","_value":channel},
++            "input":[12,241],"gamma":1.3,"output":[9,230]})
++    }
++
++    fn levels_descriptor() -> Value {
++        json!({"_obj":"levels","presetKind":custom(),"adjustment":[level("composite"),level("red"),level("grain")]})
++    }
++
++    fn rotation(method: &str) -> Value {
++        json!({"_obj":"transform","_target":[{"_ref":"layer","_enum":"ordinal","_value":"targetEnum"}],
++            "freeTransformCenterState":{"_enum":"quadCenterState","_value":"QCSAverage"},
++            "angle":{"_unit":"angleUnit","_value":17.},"linked":true,
++            "interfaceIconFrameDimmed":{"_enum":"interpolationType","_value":method}})
++    }
++
++    fn offset() -> Value {
++        json!({"_obj":"offset","horizontal":1,"vertical":-1,"fill":{"_enum":"fillMode","_value":"background"}})
++    }
++
++    fn equivalent(descriptor: &Value, command: &str, params: Value) -> Vec<u8> {
++        let mut adapter = source();
++        let before = pixels(&adapter);
++        let mut native = source();
++        execute(&mut adapter, descriptor).unwrap();
++        native.execute(command, params).unwrap();
++        let actual = pixels(&adapter);
++        assert_eq!(actual, pixels(&native), "{descriptor}");
++        assert_ne!(actual, before, "the synthetic adjustment must exercise nonidentity pixels");
++        actual
++    }
++
++    #[test]
++    fn channel_mixer_preserves_all_source_coefficients_constants_and_output_rows() {
++        let before = pixels(&source());
++        let actual = equivalent(&mono(), "image.adjustments.channelMixer", json!({"monochrome":true,"gray":[40.,40.,20.,12.]}));
++        for (after, before) in actual.chunks_exact(4).zip(before.chunks_exact(4)) {
++            assert_eq!(after[0], after[1]);
++            assert_eq!(after[1], after[2]);
++            assert_eq!(after[3], before[3], "the mixer must preserve alpha");
++        }
++
++        let rgb = json!({"_obj":"channelMixer","presetKind":custom(),"monochromatic":false,
++            "red":{"_obj":"channelMatrix","green":pct(100.),"constant":pct(5.)},
++            "grain":{"_obj":"channelMatrix","blue":pct(100.),"constant":pct(-5.)},
++            "blue":{"_obj":"channelMatrix","red":pct(100.)}});
++        equivalent(&rgb, "image.adjustments.channelMixer", json!({"monochrome":false,"red":[0.,100.,0.,5.],"green":[0.,0.,100.,-5.],"blue":[100.,0.,0.,0.]}));
++
++        let mut sparse = mono();
++        sparse["gray"] = json!({"_obj":"channelMatrix","red":pct(100.)});
++        let mut explicit = sparse.clone();
++        explicit["gray"]["green"] = pct(0.);
++        explicit["gray"]["blue"] = pct(0.);
++        explicit["gray"]["constant"] = pct(0.);
++        let mut a = source();
++        let mut b = source();
++        execute(&mut a, &sparse).unwrap();
++        execute(&mut b, &explicit).unwrap();
++        assert_eq!(pixels(&a), pixels(&b), "explicit zero coefficients must not change a row");
++    }
++
++    #[test]
++    fn brightness_legacy_is_an_explicit_effect_parameter_and_absence_keeps_modern_method() {
++        let descriptor = json!({"_obj":"brightnessEvent","brightness":15,"center":0});
++        let modern = equivalent(&descriptor, "image.adjustments.brightnessContrast", json!({"brightness":15,"contrast":0,"legacy":false}));
++        let mut legacy_descriptor = descriptor.clone();
++        legacy_descriptor["useLegacy"] = json!(true);
++        let legacy = equivalent(&legacy_descriptor, "image.adjustments.brightnessContrast", json!({"brightness":15,"contrast":0,"legacy":true}));
++        assert_ne!(modern, legacy, "discarding useLegacy would render the wrong adjustment");
++        let mut explicit_modern = source();
++        legacy_descriptor["useLegacy"] = json!(false);
++        execute(&mut explicit_modern, &legacy_descriptor).unwrap();
++        assert_eq!(modern, pixels(&explicit_modern));
++    }
++
++    #[test]
++    fn levels_maps_composite_and_component_records_without_depending_on_record_order() {
++        let descriptor = levels_descriptor();
++        let channel = json!({"inBlack":12,"inWhite":241,"gamma":1.3,"outBlack":9,"outWhite":230});
++        let mut native = channel.clone();
++        native["red"] = channel.clone();
++        native["green"] = channel;
++        let expected = equivalent(&descriptor, "image.adjustments.levels", native);
++        let mut reordered = descriptor;
++        reordered["adjustment"].as_array_mut().unwrap().reverse();
++        let mut session = source();
++        execute(&mut session, &reordered).unwrap();
++        assert_eq!(expected, pixels(&session));
++    }
++
++    #[test]
++    fn noninteractive_execution_metadata_does_not_change_adjustment_pixels() {
++        for descriptor in [
++            json!({"_obj":"posterization","levels":6}),
++            json!({"_obj":"brightnessEvent","brightness":15,"center":0}),
++            levels_descriptor(),
++            mono(),
++            offset(),
++            rotation("bicubicSharper"),
++        ] {
++            let mut with_metadata = descriptor.clone();
++            with_metadata["_options"] = json!({"dialogOptions":"dontDisplay"});
++            with_metadata["_isCommand"] = json!(false);
++            let mut plain = source();
++            let mut annotated = source();
++            execute(&mut plain, &descriptor).unwrap();
++            execute(&mut annotated, &with_metadata).unwrap();
++            assert_eq!(pixels(&plain), pixels(&annotated), "{descriptor}");
++        }
++    }
++
++    #[test]
++    fn standalone_rotation_honors_each_native_interpolation_method() {
++        for (action, engine) in [
++            ("nearestNeighbor", "nearest"),
++            ("bilinear", "bilinear"),
++            ("bicubic", "bicubic"),
++            ("bicubicAutomatic", "bicubicAutomatic"),
++            ("bicubicSharper", "bicubicSharper"),
++            ("bicubicSmoother", "bicubicSmoother"),
++        ] {
++            equivalent(&rotation(action), "edit.transform", json!({"rotate":17.,"reference":"center","interpolation":engine}));
++        }
++    }
++
++    fn rejected(session: &mut Session, descriptor: &Value, context: &str) {
++        let before = pixels(session);
++        let original = session.active().unwrap().doc.clone();
++        let active = session.active().unwrap().active_layer;
++        let error = execute(session, descriptor).unwrap_err().to_string();
++        assert!(error.contains(context), "{error}");
++        assert_eq!(pixels(session), before, "a rejected descriptor must not edit pixels");
++        assert!(std::sync::Arc::ptr_eq(&original, &session.active().unwrap().doc), "a rejected descriptor must not create a document revision");
++        assert_eq!(session.active().unwrap().active_layer, active);
++    }
++
++    #[test]
++    fn ambiguous_aliases_unknown_effects_bad_units_and_metadata_refuse_without_an_edit() {
++        let mut duplicate = mono();
++        duplicate["gray"]["green"] = pct(40.);
++        rejected(&mut source(), &duplicate, "channelMixer.gray");
++        let mut bad = mono();
++        bad["gray"]["constant"] = json!({"_unit":"pixelsUnit","_value":2});
++        rejected(&mut source(), &bad, "channelMixer.gray.constant");
++        let mut duplicate_outputs = mono();
++        duplicate_outputs["grain"] = json!({"_obj":"channelMatrix","red":pct(100.)});
++        duplicate_outputs["green"] = duplicate_outputs["grain"].clone();
++        rejected(&mut source(), &duplicate_outputs, "channelMixer");
++        let mut duplicate_levels = levels_descriptor();
++        duplicate_levels["adjustment"].as_array_mut().unwrap().push(level("green"));
++        rejected(&mut source(), &duplicate_levels, "levels.channel");
++        let mut bad_pair = levels_descriptor();
++        bad_pair["adjustment"][0]["input"] = json!([12]);
++        rejected(&mut source(), &bad_pair, "levels.composite.input");
++        for (key, value, context) in [
++            ("useLegacy", json!(1), "brightnessEvent.useLegacy"),
++            ("_isCommand", json!("true"), "brightnessEvent"),
++            ("_options", json!({"dialogOptions":"display"}), "brightnessEvent"),
++            ("_options", json!({"dialogOptions":"dontDisplay","unknown":true}), "brightnessEvent"),
++            ("unimplementedEffect", json!(true), "brightnessEvent"),
++        ] {
++            let mut descriptor = json!({"_obj":"brightnessEvent","brightness":15,"center":0});
++            descriptor[key] = value;
++            rejected(&mut source(), &descriptor, context);
++        }
++        let mut compound = rotation("bicubicSharper");
++        compound["offset"] = json!({"_obj":"offset","horizontal":{"_unit":"pixelsUnit","_value":1},"vertical":{"_unit":"pixelsUnit","_value":2}});
++        rejected(&mut source(), &compound, "transform");
++    }
++
++    #[test]
++    fn offset_names_engine_state_refusals_and_keeps_the_original_revision() {
++        let mut session = source();
++        session.execute("select.all", json!({})).unwrap();
++        rejected(&mut session, &offset(), "pixel selection");
++        session.execute("select.deselect", json!({})).unwrap();
++        session.execute("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
++        rejected(&mut session, &offset(), "not a pixel layer");
++    }
 +}
 diff --git a/apps/photocraft/src/actionjson/assets.rs b/apps/photocraft/src/actionjson/assets.rs
 new file mode 100644
@@ -3490,7 +3861,7 @@ index 155013c..86e533d 100644
 +    assert!(!doc(&s).layers[0].locks.transparency);
 +}
 diff --git a/crates/engine-core/src/cmd/layer_copy_cmds.rs b/crates/engine-core/src/cmd/layer_copy_cmds.rs
-index 436192d..2e3481a 100644
+index 436192d..d526b18 100644
 --- a/crates/engine-core/src/cmd/layer_copy_cmds.rs
 +++ b/crates/engine-core/src/cmd/layer_copy_cmds.rs
 @@ -15 +15 @@ use std::sync::Arc;
@@ -3532,19 +3903,19 @@ index 436192d..2e3481a 100644
 +
 +#[derive(Clone, Copy)]
 +enum PluginCraftReplacement {
-+    SmartObject(LayerId),
++    Layer(LayerId),
 +    ReleasedLayers(LayerId),
 +}
 +
 +impl Session {
-+    /// Replace a guarded Smart Object at its existing stack position.
++    /// Replace a guarded raster or Smart Object with the same content kind, at its existing stack position.
 +    pub fn replace_plugincraft_result(&mut self, params: &Value, target: LayerId) -> Result<Value> {
 +        if let Some(authorize) = self.authorize {
 +            authorize(CMD, params)?;
 +        }
 +        self.precheck(CMD, params)?;
 +        let before = self.active_layer_stamp();
-+        let result = copy_layers_to_document(self, params, None, Some(PluginCraftReplacement::SmartObject(target)));
++        let result = copy_layers_to_document(self, params, None, Some(PluginCraftReplacement::Layer(target)));
 +        self.note_layer_change(before);
 +        result
 +    }
@@ -3583,12 +3954,15 @@ index 436192d..2e3481a 100644
 +
 +fn copy_layers_to_document(s: &mut Session, p: &Value, guarded_hide: Option<&[LayerId]>, replace: Option<PluginCraftReplacement>) -> Result<Value> {
 +    let hide = guarded_hide.unwrap_or_default();
-@@ -258,0 +344,23 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
-+    if let Some(PluginCraftReplacement::SmartObject(target)) = replace {
+@@ -258,0 +344,26 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
++    if let Some(PluginCraftReplacement::Layer(target)) = replace {
 +        let [id] = ids.as_slice() else { return Err(bad("expected one editable result")) };
-+        let smart = |doc: &Document, id| doc.layer(id).is_some_and(|l| matches!(l.content, LayerContent::Smart(_)));
-+        if selection_only || !smart(&sdoc, *id) || !smart(&ddoc, target) {
-+            return Err(bad("replacement requires two Smart Objects"));
++        let same_kind = matches!(
++            (sdoc.layer(*id).map(|l| &l.content), ddoc.layer(target).map(|l| &l.content)),
++            (Some(LayerContent::Smart(_)), Some(LayerContent::Smart(_))) | (Some(LayerContent::Raster(_)), Some(LayerContent::Raster(_)))
++        );
++        if selection_only || !same_kind {
++            return Err(bad("replacement requires two pixel layers or two Smart Objects"));
 +        }
 +    }
 +    if let Some(PluginCraftReplacement::ReleasedLayers(target)) = replace
@@ -3607,35 +3981,36 @@ index 436192d..2e3481a 100644
 +    {
 +        return Err(bad("PluginCraft needs one raster or Smart Object result and top-level destination pixel layers"));
 +    }
-@@ -292,0 +401 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -292,0 +404 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
 +    crate::smart_cmds::embed_psd_smart_sources(&sdoc.metadata, &mut copies.layers);
-@@ -305,0 +415,3 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -305,0 +418,3 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
 +    if !hide.is_empty() && matches_plugincraft_hdr_draft(&copies, &ddoc) {
 +        copies.icc_profile.clone_from(&ddoc.icc_profile);
 +    }
-@@ -319,0 +432,3 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -319,0 +435,3 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
 +    if (replace.is_some() || guarded_hide.is_some()) && sdoc.patterns.iter().any(|p| ddoc.patterns.iter().any(|d| d.id == p.id && d != p)) {
 +        return Err(bad("PluginCraft result conflicts with a destination pattern"));
 +    }
-@@ -323,2 +438,6 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -323,2 +441,7 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
 -    // One layer or several, the step is "Duplicate Layer" (#14611).
 -    let label = "Duplicate Layer";
 +    let label = match replace {
-+        Some(PluginCraftReplacement::SmartObject(_)) => "Update Smart Object",
++        Some(PluginCraftReplacement::Layer(target)) if matches!(ddoc.layer(target).map(|l| &l.content), Some(LayerContent::Raster(_))) => "Apply Plug-in",
++        Some(PluginCraftReplacement::Layer(_)) => "Update Smart Object",
 +        Some(PluginCraftReplacement::ReleasedLayers(_)) => "Release Smart Object Layers",
 +        // One layer or several, the step is "Duplicate Layer" (#14611).
 +        None => "Duplicate Layer",
 +    };
-@@ -325,0 +445,6 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -325,0 +449,6 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
 +        // The result and visibility changes commit together. If adapting or inserting the result
 +        // fails, the original content and visibility survive.
 +        for id in hide {
 +            let layer = doc.layer_mut(*id).ok_or(EngineError::NoLayer(*id))?;
 +            layer.visible = false;
 +        }
-@@ -328 +453,26 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -328 +457,26 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
 -        let mut above = *active;
-+        if let Some(PluginCraftReplacement::SmartObject(target)) = replace {
++        if let Some(PluginCraftReplacement::Layer(target)) = replace {
 +            let incoming = copies.layers.pop().ok_or_else(|| bad("missing editable result"))?;
 +            let existing = doc.layer_mut(target).ok_or(EngineError::NoLayer(target))?;
 +            // The guarded workspace uses destination coordinates. A new render may
@@ -3661,10 +4036,10 @@ index 436192d..2e3481a 100644
 +        // A destination selection can change without editing the document. Keep the result at
 +        // the replaced layer's stack location even if a different layer is now selected there.
 +        let mut above = hide.last().copied().or(*active);
-@@ -403,0 +554 @@ pub(crate) fn duplicate_to_new_document(s: &mut Session, p: &Value) -> Result<Va
+@@ -403,0 +558 @@ pub(crate) fn duplicate_to_new_document(s: &mut Session, p: &Value) -> Result<Va
 +    crate::smart_cmds::embed_psd_smart_sources(&sdoc.metadata, &mut nd.layers);
 diff --git a/crates/engine-core/src/cmd/layer_copy_cmds/tests.rs b/crates/engine-core/src/cmd/layer_copy_cmds/tests.rs
-index ebb5d0a..82400a0 100644
+index ebb5d0a..b848d8e 100644
 --- a/crates/engine-core/src/cmd/layer_copy_cmds/tests.rs
 +++ b/crates/engine-core/src/cmd/layer_copy_cmds/tests.rs
 @@ -0,0 +1,2 @@
@@ -3673,7 +4048,54 @@ index ebb5d0a..82400a0 100644
 @@ -2 +4 @@ use photocraft_color::{ColorMode, SampleType};
 -use photocraft_doc::{Document, LayerContent, LayerId};
 +use photocraft_doc::{Document, LayerContent, LayerId, SmartContentsId, SmartSource};
-@@ -15,0 +18,63 @@ fn copied(r: &Value) -> LayerId {
+@@ -15,0 +18,110 @@ fn copied(r: &Value) -> LayerId {
++#[test]
++fn replacing_a_rendered_plugin_result_preserves_identity_and_each_undo_step() {
++    let mut s = crate::session();
++    let mut ids = Vec::new();
++    for color in [[0.15, 0.3, 0.45, 1.], [0.8, 0.4, 0.2, 1.], [0.2, 0.6, 0.4, 1.]] {
++        s.execute("file.new", json!({"width": 8, "height": 6, "background": "transparent"})).unwrap();
++        let id = s.active().unwrap().active_layer.unwrap();
++        s.edit("Synthetic fill", |doc, _| {
++            let bounds = doc.bounds();
++            doc.layer_mut(id).unwrap().surface_mut().unwrap().fill_rect(bounds, &color);
++            Ok(())
++        })
++        .unwrap();
++        ids.push(id);
++    }
++    let pixels = |s: &Session, index| photocraft_compose::flatten(doc(s, index)).to_rgba8().pixels;
++    let expected: Vec<_> = (0..3).map(|i| pixels(&s, i)).collect();
++    let source_before = [s.documents()[1].doc.clone(), s.documents()[2].doc.clone()];
++    let history = s.documents()[0].history.past_len();
++    for i in 1..3 {
++        let reply = s.replace_plugincraft_result(&json!({"source": i, "document": 0, "layers": [ids[i].0]}), ids[0]).unwrap();
++        assert_eq!(copied(&reply), ids[0]);
++        assert_eq!(doc(&s, 0).layers.len(), 1);
++        assert_eq!(pixels(&s, 0), expected[i]);
++    }
++    assert_eq!(s.documents()[0].history.past_len(), history + 2);
++    for i in [1, 0] {
++        assert!(s.undo());
++        assert_eq!(pixels(&s, 0), expected[i]);
++        assert_eq!(s.active().unwrap().active_layer, Some(ids[0]));
++    }
++    for expected in &expected[1..] {
++        assert!(s.redo());
++        assert_eq!(&pixels(&s, 0), expected);
++    }
++    for (index, before) in source_before.iter().enumerate() {
++        assert!(Arc::ptr_eq(&s.documents()[index + 1].doc, before));
++    }
++    s.set_active(1);
++    s.execute("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
++    let smart = s.active().unwrap().active_layer.unwrap();
++    let before = s.documents()[0].doc.clone();
++    assert!(s.replace_plugincraft_result(&json!({"source": 1, "document": 0, "layers": [smart.0]}), ids[0]).is_err());
++    assert!(Arc::ptr_eq(&s.documents()[0].doc, &before));
++    assert_eq!(s.documents()[0].history.past_len(), history + 2);
++}
++
 +#[test]
 +fn copying_a_psd_group_keeps_shared_smart_contents_editable() {
 +    let mut s = crate::session();
