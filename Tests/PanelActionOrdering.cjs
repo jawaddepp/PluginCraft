@@ -16,7 +16,7 @@ const BUSY = 'The Photoshop action workspace is unavailable or busy.';
 const copy = value => JSON.parse(JSON.stringify(value));
 const tick = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-function makeHost({ failStep, workerDelay = 1, deliveryDelay = 1, requestGate, deliveryGate, settingsForResult = () => ({ s: 1 }) } = {}) {
+function makeHost({ stateAfterStep, failStep, workerDelay = 1, deliveryDelay = 1, requestGate, deliveryGate, settingsForResult = () => ({ s: 1 }) } = {}) {
     const log = [];
     const notices = [];
     let workspace = null, owner = null, failure = null, inFlight = false, applyInFlight = false, generation = 0;
@@ -26,6 +26,7 @@ function makeHost({ failStep, workerDelay = 1, deliveryDelay = 1, requestGate, d
     const state = { documentId: 41, name: 'Doc', width: 2, height: 2, resolution: 72, layers: [layer], activeLayer: 7, selectedLayers: [7] };
     async function actionWorkspace(params) {
         const entry = { command: params.command, obj: params.descriptor?._obj, tag: params.descriptor?.tag, owner: params.transaction };
+        if (params.descriptor) entry.descriptor = copy(params.descriptor);
         log.push(entry);
         if (params.transaction != null && owner != null && params.transaction !== owner && params.command !== 'begin') {
             entry.out = 'stale';
@@ -79,7 +80,7 @@ function makeHost({ failStep, workerDelay = 1, deliveryDelay = 1, requestGate, d
         }
         entry.out = 'ok';
         if (params.command === 'begin') return { state };
-        return { result: params.descriptor._obj === 'get' ? { ok: 1 } : {}, state };
+        return { result: params.descriptor._obj === 'get' ? { ok: 1 } : {}, state: stateAfterStep?.(params, state, layer) ?? state };
     }
     async function postMessage(message) {
         const { operation, params } = copy(message);
@@ -102,7 +103,8 @@ function makeHost({ failStep, workerDelay = 1, deliveryDelay = 1, requestGate, d
         const path = require.resolve('../PanelRuntime/' + file);
         vm.runInContext(fs.readFileSync(path, 'utf8'), context, { filename: path });
     }
-    return { ps: context.require('photoshop'), log, notices, get commits() { return commits; } };
+    return { context, ps: context.require('photoshop'), log, notices,
+        setInputEvent(event) { context.window.event = event; }, get commits() { return commits; } };
 }
 
 const op = (name, tag) => ({ _obj: name, _target: [{ _ref: 'layer', _enum: 'ordinal', _value: 'targetEnum' }], tag });
@@ -133,9 +135,71 @@ const settingsForPreset = (log, params) => ({ s: log.filter(e => e.command === '
 const readPreset = ps => ps.action.batchPlay([{ _obj: 'get',
     _target: [{ _property: 'generatorSettings' }, { _ref: 'layer', _enum: 'ordinal', _value: 'targetEnum' }]
 }], { synchronousExecution: true })[0].generatorSettings.s;
+const childState = (tag, state, layer) => ({ ...state, documentId: tag + 55, name: 'Temporary ' + tag,
+    activeLayer: tag + 81, selectedLayers: [tag + 81],
+    layers: [{ ...layer, id: tag + 81, name: 'Layer ' + tag, actionProperties: { generatorSettings: { s: 0 } } }] });
+
+async function checkOwnedControlOrigins() {
+    const host = makeHost({ stateAfterStep: (p, state, layer) => p.descriptor.tag === 100 ? childState(100, state, layer) : state });
+    const { context, ps } = host;
+    // This is an event-policy unit fixture using our actual widget constructors, not a claim
+    // that these model events are physical browser input. The offscreen probe checks WebKit.
+    class TestEvent {
+        constructor(type, options = {}) { Object.assign(this, {type, isTrusted: false, eventPhase: 0, currentTarget: null}, options); }
+        stopPropagation() {}
+    }
+    class Element {
+        listeners = new Map();
+        attrs = new Map();
+        addEventListener(type, listener) { this.listeners.set(type, listener); }
+        dispatchEvent(event) {
+            event.currentTarget = this; event.eventPhase = 2;
+            const previous = context.window.event;
+            context.window.event = event;
+            try { this.listeners.get(event.type)?.(event); }
+            finally { context.window.event = previous; event.currentTarget = null; event.eventPhase = 0; }
+        }
+        attachShadow() {
+            const children = new Map();
+            this.shadowRoot = {append(...elements) { for (const element of elements) { children.set(element.localName, element); element.getRootNode = () => this; } },
+                querySelector(type) { if (!children.has(type)) { const element = new Element(); element.localName = type; this.append(element); } return children.get(type); }};
+            return this.shadowRoot;
+        }
+        toggleAttribute(key, value) { if (value) this.attrs.set(key, ''); else this.attrs.delete(key); }
+        setAttribute(key, value) { this.attrs.set(key, value); }
+    }
+    context.Event = TestEvent;
+    context.HTMLElement = Element;
+    const classes = new Map();
+    context.customElements = {get: name => classes.get(name), define: (name, constructor) => classes.set(name, constructor)};
+    context.document = {createElement(name) { const element = new Element(); element.localName = name; return element; }};
+    for (const name of ['spectrum-textfield', 'spectrum-controls']) {
+        const path = require.resolve('../PanelRuntime/' + name + '.js');
+        vm.runInContext(fs.readFileSync(path, 'utf8'), context, {filename: path});
+    }
+    let entered, release;
+    const ready = new Promise(resolve => { entered = resolve; });
+    const held = new Promise(resolve => { release = resolve; });
+    const running = ps.core.executeAsModal(async () => { await ps.action.batchPlay([op('set', 100)]); entered(); await held; });
+    await ready;
+    for (const name of ['sp-checkbox', 'sp-textfield']) {
+        const widget = new (classes.get(name))(); widget.localName = name;
+        const input = widget.shadowRoot.querySelector('input');
+        const observed = [];
+        let forwarded;
+        widget.addEventListener('change', event => { forwarded = event; observed.push([event.isTrusted, ps.app.activeDocument.name, readPreset(ps)]); });
+        input.dispatchEvent(new TestEvent('change', {isTrusted: true, bubbles: true, composed: false}));
+        widget.dispatchEvent(forwarded);
+        input.dispatchEvent(new TestEvent('change', {bubbles: true, composed: false}));
+        assert.deepEqual(observed, [[false, 'Doc', 1], [false, 'Temporary 100', 0], [false, 'Temporary 100', 0]],
+            'only our forwarding of a currently dispatching genuine source retains input ownership');
+    }
+    release(); await running;
+}
 
 async function main() {
     const refuse = d => d._obj === 'transform' ? REFUSED : null;
+    await checkOwnedControlOrigins();
 
     // The public modal state remains true through awaits and nested scopes, and clears after
     // either success or failure, so a UI can defer another change until its Apply has ended.
@@ -161,6 +225,223 @@ async function main() {
             assert.equal(host.ps.core.isModal, true);
         });
         assert.equal(host.ps.core.isModal, false);
+    }
+
+    // A new input can read settings before it requests a modal scope. It sees the last committed
+    // document, not another operation's temporary contents; rejected writes cannot poison A.
+    {
+        const host = makeHost({ stateAfterStep: (p, state, layer) => p.descriptor.tag === 100 ? childState(100, state, layer) : state });
+        let entered, release;
+        const ready = new Promise(resolve => { entered = resolve; });
+        const held = new Promise(resolve => { release = resolve; });
+        const first = host.ps.core.executeAsModal(async () => {
+            await host.ps.action.batchPlay([op('set', 100)]);
+            assert.equal(host.ps.app.activeDocument.name, 'Temporary 100');
+            assert.equal(readPreset(host.ps), 0);
+            entered(); await held;
+            await host.ps.action.batchPlay([op('set', 101)]);
+        });
+        await ready;
+        host.setInputEvent({ type: 'click', isTrusted: true });
+        const captured = [host.ps.app.activeDocument.name, readPreset(host.ps)];
+        assert.deepEqual(captured, ['Doc', 1]);
+        assert.equal(host.ps.app.documents.length, 1);
+        assert.equal(host.ps.app.activeDocument.activeLayers[0].kind, 'smartObject');
+        const pendingRead = host.ps.action.batchPlay([{ _obj: 'get',
+            _target: [{ _property: 'generatorSettings' }, { _ref: 'layer', _enum: 'ordinal', _value: 'targetEnum' }] }]);
+        const selectionRead = host.ps.imaging.getSelection();
+        const maskRead = host.ps.imaging.getLayerMask({ layerID: 2 }).catch(error => error.message);
+        const pixelRead = host.ps.imaging.getPixels().catch(error => error.message);
+        const refusedWrite = host.ps.action.batchPlay([op('unknownAction', 9)]).catch(error => error.number);
+        const second = host.ps.core.executeAsModal(() => host.ps.action.batchPlay([op('set', captured[1])]));
+        host.setInputEvent(null);
+        assert.deepEqual(copy((await pendingRead)[0].generatorSettings), { s: 1 });
+        assert.equal(await selectionRead, null);
+        assert.match(await maskRead, /no pixel mask/);
+        assert.match(await pixelRead, /separate modal/);
+        assert.equal(await refusedWrite, 9);
+        release();
+        await Promise.all([first, second]);
+        assert.equal(host.commits, 2);
+        assert.deepEqual(steps(host), ['1:100', '1:101', '2:1']);
+        assert.deepEqual(host.notices, []);
+    }
+
+    // Only the main document and captured source have panel-stable IDs. A handle retained from
+    // A cannot alias B's new contents or enqueue a mutation that aborts B's valid operation.
+    {
+        const host = makeHost({ stateAfterStep: (p, state, layer) => [100, 200].includes(p.descriptor.tag) ? childState(p.descriptor.tag, state, layer) : state });
+        const main = host.ps.app.activeDocument, source = main.activeLayers[0];
+        let oldDocument, oldLayer;
+        const ids = [];
+        for (const tag of [100, 200]) await host.ps.core.executeAsModal(async () => {
+            assert.equal(host.ps.app.activeDocument, main);
+            assert.equal(main.activeLayers[0], source);
+            await host.ps.action.batchPlay([op('set', tag)]);
+            const doc = host.ps.app.activeDocument, layer = doc.activeLayers[0];
+            ids.push([doc.id, layer.id]);
+            if (tag === 100) { oldDocument = doc; oldLayer = layer; }
+            else {
+                assert.throws(() => oldDocument.name, /closed/);
+                assert.throws(() => oldDocument.mode, /closed/);
+                assert.throws(() => oldDocument.activeHistoryState, /closed/);
+                assert.throws(() => oldLayer.kind, /unavailable/);
+                assert.throws(() => { oldLayer.opacity = 50; }, /unavailable/);
+                await assert.rejects(oldLayer.delete(), /unavailable/);
+                await assert.rejects(oldDocument.close(), /first/);
+                assert.equal(host.log.some(row => row.obj === 'delete'), false, 'expired DOM writes never reach the worker');
+            }
+            await host.ps.action.batchPlay([op('set', tag + 1)]);
+        });
+        assert.deepEqual([main.id, source.id], [1, 2]);
+        assert.notEqual(ids[0][0], ids[1][0]);
+        assert.notEqual(ids[0][1], ids[1][1]);
+        const selected = main.activeLayers.map(layer => layer.id);
+        assert.throws(() => { main.activeLayers = [oldLayer]; }, /unavailable/);
+        assert.deepEqual(main.activeLayers.map(layer => layer.id), selected, 'a stale argument cannot clear the virtual selection');
+        main.activeLayers = [];
+        assert.equal(main.activeLayers.length, 0, 'an explicitly empty virtual selection remains supported');
+        main.activeLayers = [source];
+        assert.equal(host.commits, 2);
+        assert.deepEqual(host.notices, []);
+    }
+
+    // Retained history controls must not restore an ended operation's snapshot over a newer
+    // successful result, nor may they suspend history while an operation is delivering.
+    {
+        const host = makeHost({ settingsForResult: settingsForPreset });
+        let expired, oldID;
+        await assert.rejects(host.ps.core.executeAsModal(async ({ hostControl }) => {
+            expired = hostControl;
+            oldID = await hostControl.suspendHistory({ documentID: 1, name: 'Own cancelled scope' });
+            throw new Error('Own cancelled scope');
+        }), /Own cancelled scope/);
+        await host.ps.core.executeAsModal(() => host.ps.action.batchPlay([op('set', 7)]));
+        await assert.rejects(expired.resumeHistory(oldID, false), /ended operation/);
+        await assert.rejects(expired.suspendHistory({ documentID: 1, name: 'Expired' }), /ended operation/);
+        assert.equal(readPreset(host.ps), 7);
+        let entered, release, finishing;
+        const ready = new Promise(resolve => { entered = resolve; });
+        const held = new Promise(resolve => { release = resolve; });
+        const delivering = makeHost({ deliveryGate: async () => { entered(); await held; } });
+        const applied = delivering.ps.core.executeAsModal(async ({ hostControl }) => {
+            finishing = hostControl;
+            const id = await hostControl.suspendHistory({ documentID: 1, name: 'Own delivery' });
+            await delivering.ps.action.batchPlay([op('set', 1)]);
+            await hostControl.resumeHistory(id);
+        });
+        await ready;
+        await assert.rejects(finishing.suspendHistory({ documentID: 1, name: 'Too late' }), /ended operation/);
+        release(); await applied;
+        assert.equal(delivering.commits, 1);
+    }
+
+    // A batch is a value at invocation, even when another native request holds the worker.
+    // A different trusted input is positive evidence of an independent operation, including
+    // while the older callback awaits its own external work with no native request pending.
+    // These are explicit event-policy fixtures; the separate offscreen WebKit probe establishes
+    // Window.event's dispatch-only and shadow-tree limits, not physical input provenance here.
+    for (const phase of ['external', 'native', 'delivery']) {
+        let entered, release;
+        const ready = new Promise(resolve => { entered = resolve; });
+        const held = new Promise(resolve => { release = resolve; });
+        const host = makeHost({
+            requestGate: phase === 'native' ? async params => {
+                if (params.transaction === 1 && params.command === 'step' && params.descriptor.tag === 0) { entered(); await held; }
+            } : undefined,
+            deliveryGate: phase === 'delivery' ? async params => {
+                if (params.transaction === 1) { entered(); await held; }
+            } : undefined });
+        host.setInputEvent({ type: 'click', isTrusted: true });
+        const first = host.ps.core.executeAsModal(async () => {
+            await host.ps.action.batchPlay([op('set', 0)]);
+            if (phase === 'external') { entered(); await held; }
+            await host.ps.action.batchPlay([op('set', 1)]);
+        });
+        host.setInputEvent(null);
+        await ready;
+        let secondStarted = false;
+        host.setInputEvent({ type: 'click', isTrusted: true });
+        assert.equal(host.ps.core.isModal, true, 'the public modal state stays global across inputs');
+        const second = host.ps.core.executeAsModal(async () => {
+            secondStarted = true;
+            await host.ps.action.batchPlay([op('set', 2)]);
+        });
+        host.setInputEvent(null);
+        await tick(0);
+        assert.equal(secondStarted, false, phase + ': a new input cannot borrow the paused operation');
+        release();
+        await Promise.all([first, second]);
+        assert.equal(host.commits, 2);
+        assert.deepEqual(steps(host), ['1:0', '1:1', '2:2']);
+        assert.equal(host.ps.core.isModal, false);
+    }
+
+    // Null events remain the existing async-nesting case. The original dispatch, script events
+    // and non-input UA events do not become a new user Apply; interactive scopes allow UI nesting.
+    for (const mode of ['same event', 'async no event', 'script click', 'UA load', 'interactive input']) {
+        const host = makeHost();
+        const origin = { type: 'click', isTrusted: true };
+        host.setInputEvent(origin);
+        const outer = host.ps.core.executeAsModal(async () => {
+            await host.ps.action.batchPlay([op('set', 0)]);
+            await tick(0);
+            const event = mode === 'same event' ? origin : mode === 'script click' ? { type: 'click', isTrusted: false } :
+                mode === 'UA load' ? { type: 'load', isTrusted: true } : mode === 'interactive input' ? { type: 'input', isTrusted: true } : null;
+            host.setInputEvent(event);
+            const inner = host.ps.core.executeAsModal(async () => {
+                await tick(0);
+                await host.ps.action.batchPlay([op('set', 1)]);
+            });
+            host.setInputEvent(null);
+            await inner;
+        }, { interactive: mode === 'interactive input' });
+        host.setInputEvent(null);
+        await outer;
+        assert.equal(host.commits, 1, mode + ': legitimate nested calls share one result');
+        assert.deepEqual(steps(host), ['1:0', '1:1']);
+    }
+
+    // Modal options and their descriptor are captured before waiting for a prior delivery.
+    // Editing them later cannot turn Apply into Preview, change its data or permit UI nesting.
+    {
+        let entered, release;
+        const ready = new Promise(resolve => { entered = resolve; });
+        const held = new Promise(resolve => { release = resolve; });
+        const host = makeHost({ deliveryGate: async params => {
+            if (params.transaction === 1) { entered(); await held; }
+        } });
+        const first = host.ps.core.executeAsModal(() => host.ps.action.batchPlay([op('set', 0)]));
+        await ready;
+        const options = { commandName: 'Own Apply', interactive: false, descriptor: { value: 1, samples: [1, 2] } };
+        let follow, followStarted = false;
+        const second = host.ps.core.executeAsModal(async (_context, descriptor) => {
+            assert.deepEqual(copy(descriptor), { value: 1, samples: [1, 2] });
+            host.setInputEvent({ type: 'input', isTrusted: true });
+            follow = host.ps.core.executeAsModal(async () => {
+                followStarted = true;
+                await host.ps.action.batchPlay([op('set', 2)]);
+            });
+            host.setInputEvent(null);
+            await tick(0);
+            assert.equal(followStarted, false, 'the original noninteractive option still governs the queued callback');
+            await host.ps.action.batchPlay([op('set', 1)]);
+        }, options);
+        options.commandName = 'Canvas Preview';
+        options.interactive = true;
+        options.descriptor.value = 99;
+        options.descriptor.samples[0] = 99;
+        release();
+        await Promise.all([first, second]);
+        await follow;
+        assert.equal(host.commits, 3, 'the queued command retains Apply semantics, with its follow-up in another operation');
+        assert.deepEqual(steps(host), ['1:0', '2:1', '3:2']);
+        await assert.rejects(host.ps.core.executeAsModal(() => {}, { descriptor: { compute: () => 1 } }), /must contain JSON values/);
+        const cyclic = {};
+        cyclic.self = cyclic;
+        await assert.rejects(host.ps.core.executeAsModal(() => {}, cyclic), /must not contain cycles/);
+        await host.ps.core.executeAsModal(() => host.ps.action.batchPlay([op('set', 3)]));
+        assert.equal(host.commits, 4, 'invalid modal options cannot reserve a stranded turn');
     }
 
     // A batch is a value at invocation, even when another native request holds the worker.

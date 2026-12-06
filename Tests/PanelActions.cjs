@@ -71,6 +71,55 @@ async function main() {
     assert.throws(() => action.batchPlay([{_obj: 'get', effect: () => {}}]), /must contain JSON values/);
     assert.equal(commits.length, 0, 'invalid or read-only inputs must not commit document changes');
     assert.equal(document.activeLayers[0], source);
+    // Preserve the virtual SDK's existing preparation flow outside a modal operation. An
+    // active operation still owns its mutations, but this change introduces no API-version gate.
+    const prepared = await document.createPixelLayer({name: 'Own prepared layer'});
+    prepared.name = 'Own renamed layer';
+    prepared.opacity = 45;
+    prepared.visible = false;
+    assert.equal(prepared.name, 'Own renamed layer');
+    assert.equal(prepared.opacity, 45);
+    assert.equal(prepared.visible, false);
+    const sibling = await document.createPixelLayer({name: 'Own sibling'});
+    await prepared.move(sibling, context.pluginCraftPhotoshop.constants.ElementPlacement.PLACEBEFORE);
+    document.activeLayers = [prepared];
+    const preparedGroup = await document.createLayerGroup({name: 'Own prepared group', fromLayers: [prepared]});
+    assert.equal(prepared.parent, preparedGroup);
+    assert.equal(preparedGroup.layers[0], prepared);
+    await preparedGroup.delete();
+    await sibling.delete();
+    document.activeLayers = [];
+    assert.equal(document.activeLayers.length, 0);
+    document.activeLayers = [source];
+    assert.equal(document.layers.length, 1);
+    assert.equal(document.activeLayers[0], source);
+    assert.equal(commits.length, 0, 'preparation must not publish an image result');
+    // The committed read view also applies while a virtual-only operation has changed its own
+    // selection, before any native worker exists. Its rollback and a queued read remain isolated.
+    context.window = {event: null};
+    let entered, release;
+    const ready = new Promise(resolve => { entered = resolve; });
+    const held = new Promise(resolve => { release = resolve; });
+    const cancelled = assert.rejects(core.executeAsModal(async () => {
+        await document.createPixelLayer({name: 'Own temporary layer'});
+        entered(); await held;
+        throw new Error('Own virtual cancellation');
+    }), /Own virtual cancellation/);
+    await ready;
+    context.window.event = {type: 'click', isTrusted: true};
+    assert.equal(document.activeLayers[0].name, 'Subject');
+    assert.equal(document.layers.length, 1);
+    const pendingSource = action.batchPlay([{_obj: 'get', _target: [active('layer')]}]);
+    const rejectedWrite = action.batchPlay([{_obj: 'unknownAction'}]).catch(error => error.number);
+    const queuedRead = core.executeAsModal(() => document.activeLayers[0].name);
+    context.window.event = null;
+    assert.equal((await pendingSource)[0].name, 'Subject');
+    assert.equal(await rejectedWrite, 9);
+    release();
+    await cancelled;
+    assert.equal(await queuedRead, 'Subject');
+    assert.equal(document.activeLayers[0], source);
+    assert.deepEqual(notices, []);
     for (const target of [[], [active('layer'), {_ref: 'document', _id: 999}],
         [active('layer'), {_property: '__proto__'}], [{_ref: 'layer', _id: 999}],
         [{...active('layer'), _id: source.id}], [active('layer'), active('layer')]]) {

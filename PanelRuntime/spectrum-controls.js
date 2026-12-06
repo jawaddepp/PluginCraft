@@ -23,7 +23,8 @@
                     this.reflectInput();
                     if (!event.composed || !event.bubbles) {
                         event.stopPropagation();
-                        this.dispatchEvent(new Event(type, { bubbles: true, composed: true }));
+                        if (globalThis.pluginCraftJob?.forwardControlEvent) globalThis.pluginCraftJob.forwardControlEvent(this, event);
+                        else this.dispatchEvent(new Event(type, { bubbles: true, composed: true }));
                     }
                 });
             }

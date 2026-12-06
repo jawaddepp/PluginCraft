@@ -175,10 +175,27 @@
         });
     }
     const finishStorageWrites = installLocalStorage(webStorage);
+    const controlInputOrigins = new WeakMap();
+    const ownedControlNames = new Set(['sp-checkbox', 'sp-slider', 'sp-textfield']);
+    function forwardControlEvent(host, original) {
+        const forwarded = new Event(original.type, {bubbles: true, composed: true});
+        const input = host.shadowRoot?.querySelector('input');
+        if (original instanceof Event && original.isTrusted && original.eventPhase !== 0 &&
+            ['input', 'change'].includes(original.type) && ownedControlNames.has(host.localName) &&
+            original.currentTarget === input && input?.getRootNode() === host.shadowRoot) {
+            controlInputOrigins.set(forwarded, {original, input});
+        }
+        host.dispatchEvent(forwarded);
+    }
     const job = Object.freeze({
         ...config,
         baseURL: location.origin === 'null' ? `${location.protocol}//${location.host}/` : `${location.origin}/`,
         request,
+        forwardControlEvent,
+        controlInputOrigin(event) {
+            const entry = controlInputOrigins.get(event);
+            return entry && entry.original.currentTarget === entry.input && entry.original.eventPhase !== 0 ? entry.original : null;
+        },
         pixels: () => readChunks('pixels', {}),
         subjectMask: () => readChunks('subjectMask', {}),
         asset: path => readChunks('assetRead', { path }),

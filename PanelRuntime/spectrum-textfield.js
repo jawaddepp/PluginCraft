@@ -32,7 +32,8 @@
             this.#input.setAttribute('part', 'input');
             this.#input.addEventListener('change', event => {
                 event.stopPropagation();
-                this.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+                if (globalThis.pluginCraftJob?.forwardControlEvent) globalThis.pluginCraftJob.forwardControlEvent(this, event);
+                else this.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
             });
             root.append(style, label, this.#input);
         }

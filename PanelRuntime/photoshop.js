@@ -20,6 +20,7 @@
     });
 
     let nextLayerID = sourceID + 1;
+    let nextDocumentID = documentID + 1;
     let nextHistoryID = 2;
     let roots = [sourceID];
     let selection = [sourceID];
@@ -128,7 +129,7 @@
     }
 
     function state(id) {
-        const layer = records.get(id);
+        const layer = (committedReadState()?.records ?? records).get(id);
         if (!layer) throw new Error('The requested layer is unavailable.');
         return layer;
     }
@@ -180,6 +181,7 @@
         };
         const edit = (property, value, actionValue) => {
             const record = read();
+            if (transaction) requireModal();
             if (nativeDocument(docID)) {
                 void runNativeBatch([{
                     _obj: 'set', _target: [
@@ -212,6 +214,8 @@
             },
             get parent() { const parent = read().parent; return parent == null ? null : layerHandle(parent, docID); },
             async delete() {
+                read();
+                if (transaction) requireModal();
                 if (nativeDocument(docID)) {
                     await nativeDocumentAction({ _obj: 'delete', _target: [
                         { _ref: 'layer', _id: id }, { _ref: 'document', _id: docID }
@@ -221,6 +225,8 @@
                 }
             },
             async move(target, placement) {
+                read();
+                if (transaction) requireModal();
                 if (nativeDocument(docID)) throw new Error('Use a Photoshop move action in the native workspace.');
                 moveLayer(id, target.id, placement);
             }
@@ -255,22 +261,27 @@
             get resolution() { return getNative()?.resolution ?? job.dpi ?? 72; },
             get name() { return getNative()?.name ?? job.documentName ?? 'Active document'; },
             get bitsPerChannel() { return getNative()?.depth ?? constants.BitsPerChannelType.EIGHT; },
-            mode: constants.DocumentMode.RGB,
+            get mode() { getNative(); return constants.DocumentMode.RGB; },
             get colorProfileName() { return getNative()?.profile ?? colorProfile; },
-            get layers() { return (getNative()?.roots ?? roots).map(layer => layerHandle(layer, id)); },
-            get activeLayers() { return (getNative()?.selection ?? selection).map(layer => layerHandle(layer, id)); },
+            get layers() { return (getNative()?.roots ?? committedReadState()?.roots ?? roots).map(layer => layerHandle(layer, id)); },
+            get activeLayers() { return (getNative()?.selection ?? committedReadState()?.selection ?? selection).map(layer => layerHandle(layer, id)); },
             set activeLayers(layers) {
-                if (getNative()) {
+                const current = getNative();
+                if (transaction) requireModal();
+                if (current) {
                     if (layers.length !== 1) throw new Error('The native workspace requires one selected layer here.');
+                    if (!current.layers.has(layers[0].id)) throw new Error('The requested layer is unavailable.');
                     void runNativeBatch([{ _obj: 'select', _target: [
                         { _ref: 'layer', _id: layers[0].id }, { _ref: 'document', _id: id }
                     ], makeVisible: false }], {}).catch(() => {});
                     return;
                 }
-                selection = layers.map(layer => layer.id).filter(layer => records.has(layer));
+                const requested = layers.map(layer => layer.id);
+                if (requested.some(layer => !records.has(layer))) throw new Error('The requested layer is unavailable.');
+                selection = requested;
             },
-            get activeHistoryState() { return history; },
-            get historyStates() { return [history]; },
+            get activeHistoryState() { getNative(); return committedReadState()?.history ?? history; },
+            get historyStates() { getNative(); return [committedReadState()?.history ?? history]; },
             async save() {
                 requireActiveNativeDocument(id);
                 await nativeDocumentAction({ _obj: 'save' });
@@ -285,6 +296,8 @@
                 await nativeDocumentAction(descriptor);
             },
             async createPixelLayer(options = {}) {
+                getNative();
+                if (transaction) requireModal();
                 if (getNative()) {
                     await nativeDocumentAction({ _obj: 'make', _target: [{ _ref: 'layer' }],
                         using: { _obj: 'layer', name: options.name || 'Layer' } });
@@ -293,6 +306,8 @@
                 return createLayer(options.name || 'Layer', 'pixel');
             },
             async createLayerGroup(options = {}) {
+                getNative();
+                if (transaction) requireModal();
                 const members = [...new Set((options.fromLayers || []).map(layer => layer.id))];
                 if (getNative()) {
                     if (members.length > 1) throw new Error('Select group members before using the native group action.');
@@ -336,8 +351,22 @@
         Fill: 'solidColor', Adjustment: 'adjustment', Type: 'text', Shape: 'shape'
     });
 
+    function foreignModalInput() {
+        if (!transaction) return false;
+        const input = trustedModalInput();
+        return Boolean(input && transaction && !transaction.interactive && transaction.inputEvent !== input);
+    }
+
+    function committedReadState() {
+        return foreignModalInput() ? transaction.saved : null;
+    }
+
+    function readWorkspace() {
+        return foreignModalInput() ? null : transaction?.workspace;
+    }
+
     function nativeDocument(id) {
-        return transaction?.workspace?.documents.get(id);
+        return readWorkspace()?.documents.get(id);
     }
 
     function nativeBounds(raw, children, documentBounds) {
@@ -361,7 +390,7 @@
 
         let id = workspace.documentAliases.get(rawID);
         if (id === undefined) {
-            id = workspace.nextDocumentID++;
+            id = workspace.documentAliases.size === 0 ? documentID : nextDocumentID++;
             if (id === documentID && (w !== width || h !== height || !Number.isSafeInteger(activeLayer))) {
                 throw new Error('The native workspace opened a different source document.');
             }
@@ -384,7 +413,7 @@
             if (!raw || !Number.isSafeInteger(raw.id) || depth > 64 || doc.layers.size > 65_536) {
                 throw new Error('PhotoCraft returned an invalid native layer tree.');
             }
-            const logicalID = doc.aliases.get(raw.id) ?? workspace.nextLayerID++;
+            const logicalID = doc.aliases.get(raw.id) ?? nextLayerID++;
             if (doc.layers.has(logicalID)) throw new Error('A native layer ID appeared twice.');
             doc.aliases.set(raw.id, logicalID);
             doc.rawLayerIDs.set(logicalID, raw.id);
@@ -419,8 +448,7 @@
         verifyCapturedSource(modal);
         modal.workspaceAttempted = true;
         const { state: snapshot } = await workspaceRequest(modal, { command: 'begin' });
-        const workspace = { documents: new Map(), documentAliases: new Map(), activeID: null,
-            nextDocumentID: documentID, nextLayerID: Math.max(nextLayerID, sourceID + 1) };
+        const workspace = { documents: new Map(), documentAliases: new Map(), activeID: null };
         captureWorkspaceState(workspace, snapshot);
         modal.workspace = workspace;
         return workspace;
@@ -780,6 +808,8 @@
 
     function requireModal() {
         if (!transaction) throw new Error('Pixel writes require executeAsModal.');
+        if (foreignModalInput()) throw new Error('Start a separate modal operation before changing the document from a new input.');
+        if (transaction.finishing) throw new Error('The native Photoshop operation is finishing.');
     }
 
     function nativeImageOptions(workspace, options) {
@@ -834,6 +864,7 @@
 
     const imaging = Object.freeze({
         async getPixels(options = {}) {
+            if (foreignModalInput()) throw new Error('Read pixels in a separate modal operation from the new input.');
             if (transaction?.workspaceRequested) return nativeGetPixels(options);
             verifyDocument(options.documentID);
             if (options.historyStateID != null || ![undefined, 8, -1].includes(options.componentSize)) {
@@ -869,12 +900,14 @@
             transaction.wrote = true;
         },
         async getSelection(options = {}) {
-            if (transaction?.workspace) unsupportedNativeImaging('Native pixel masks are not available for this action.');
+            if (readWorkspace()) unsupportedNativeImaging('Native pixel masks are not available for this action.');
             verifyDocument(options.documentID);
-            return pixelSelection ? readTile(pixelSelection, options) : null;
+            const view = committedReadState();
+            const selected = view ? view.pixelSelection : pixelSelection;
+            return selected ? readTile(selected, options) : null;
         },
         async getLayerMask(options) {
-            if (transaction?.workspace) unsupportedNativeImaging('Native pixel masks are not available for this action.');
+            if (readWorkspace()) unsupportedNativeImaging('Native pixel masks are not available for this action.');
             verifyDocument(options.documentID);
             const tile = state(options.layerID).mask;
             if (!tile || (options.kind && options.kind !== 'user')) throw new Error('This layer has no pixel mask.');
@@ -938,6 +971,17 @@
     }
 
     const joinable = modal => modal?.context && modal.workspace && !modal.finishing;
+    const modalInputTypes = new Set(['click', 'dblclick', 'auxclick', 'beforeinput', 'input', 'change',
+        'keydown', 'keyup', 'pointerdown', 'pointermove', 'pointerup', 'pointercancel']);
+
+    function trustedModalInput() {
+        // DOM's legacy Window.event is current only during dispatch, and not inside shadow-tree
+        // listeners. It supplies positive evidence for a new input, never general async context.
+        // https://dom.spec.whatwg.org/#interface-window-extensions
+        const dispatched = globalThis.window?.event;
+        const event = job.controlInputOrigin?.(dispatched) ?? dispatched;
+        return event?.isTrusted === true && modalInputTypes.has(event.type) ? event : null;
+    }
 
     const core = Object.freeze({
         // Adobe's core.isModal reports the executing modal scope, including its nested scopes;
@@ -945,6 +989,9 @@
         // https://developer.adobe.com/photoshop/uxp/2022/ps-reference/media/photoshopcore/#ismodal
         get isModal() { return transaction != null; },
         async executeAsModal(fn, options = {}) {
+            const inputEvent = trustedModalInput();
+            options = snapshotBatchValue(options);
+            const independentInput = inputEvent && transaction && !transaction.interactive && transaction.inputEvent !== inputEvent;
             const previous = turns;
             let release;
             turns = new Promise(resolve => { release = resolve; });
@@ -952,10 +999,10 @@
             try {
                 // A nested executeAsModal runs inside the operation that is running, sharing its
                 // workspace, history and single result.
-                if (joinable(transaction) && (transaction.busy === 0 || !await independentOf(transaction)) && joinable(transaction)) {
+                if (!independentInput && joinable(transaction) && (transaction.busy === 0 || !await independentOf(transaction)) && joinable(transaction)) {
                     return await runNested(fn, options);
                 }
-                if (transaction?.context && !transaction.finishing && !transaction.workspace) {
+                if (!independentInput && transaction?.context && !transaction.finishing && !transaction.workspace) {
                     // A running operation without a native workspace cannot share its state.
                     throw new Error('A panel operation is already running.');
                 }
@@ -969,7 +1016,7 @@
                 try { await previous; } finally { waitingOperations--; }
                 while (transaction) await whenIdle();
                 own = true;
-                return await runOperation(fn, options);
+                return await runOperation(fn, options, inputEvent);
             } finally {
                 // A call that did not run its own operation passes its turn on in order.
                 if (own) release(); else previous.then(release);
@@ -977,18 +1024,24 @@
         }
     });
 
-    async function runOperation(fn, options) {
+    async function runOperation(fn, options, inputEvent) {
         if (committed) throw new Error('The panel has finished applying its result.');
         const saved = snapshot();
         const name = String(options.commandName || 'PluginCraft');
         const preview = /(?:^|\bcanvas )preview$/i.test(name);
-        transaction = { owner: nextOwner++, preview, releaseLayers: releasesLayerStructure(name), wrote: false,
+        transaction = { owner: nextOwner++, inputEvent, interactive: options.interactive === true, saved,
+            preview, releaseLayers: releasesLayerStructure(name), wrote: false,
             suspensions: [], unsupportedAction: null,
             workspace: null, workspaceRequested: false, workspaceAttempted: false, workspaceFinished: false,
             workspaceQueue: Promise.resolve(), workspaceFailure: null, tasks: 0, busy: 0, joined: new Set() };
         const modal = transaction;
+        const requireHistoryOwner = () => {
+            if (transaction !== modal || modal.finishing) throw new Error('The history suspension belongs to an ended operation.');
+            if (foreignModalInput()) throw new Error('The history suspension belongs to another input operation.');
+        };
         const hostControl = Object.freeze({
             async suspendHistory(options) {
+                requireHistoryOwner();
                 const id = options.documentID ?? options.historyStateInfo?.target?.find(ref => ref._ref === 'document')?._id;
                 const title = options.name ?? options.historyStateInfo?.name;
                 verifyDocument(id);
@@ -1003,6 +1056,7 @@
                 return suspension.id;
             },
             async resumeHistory(id, commit = true) {
+                requireHistoryOwner();
                 const index = modal.suspensions.findIndex(suspension => suspension.id === id);
                 if (index < 0) throw new Error('The history suspension is no longer active.');
                 const suspension = modal.suspensions[index];
@@ -1088,6 +1142,8 @@
                 await workspaceRequest(transaction, { command: 'abort' }).catch(() => {});
             }
             const notifySelection = transaction.notifySelection;
+            modal.suspensions.length = 0;
+            modal.saved = null;
             transaction = null;
             if (notifySelection) {
                 for (const listener of notificationListeners.keys()) notifyEditableSelection(listener);
@@ -1121,19 +1177,21 @@
                 property = ref._property;
             } else throw new Error('The Photoshop get target is unavailable in this panel.');
         }
-        const activeID = transaction?.workspace?.activeID ?? documentID;
+        const workspace = readWorkspace();
+        const committedView = committedReadState();
+        const activeID = workspace?.activeID ?? documentID;
         let id = activeID;
         if (documentReference && !activeReference(documentReference)) {
             id = documentReference._id;
             if (!Number.isSafeInteger(id) || documentReference._enum != null || documentReference._value != null ||
                 documentReference._name != null || documentReference._index != null ||
-                (transaction?.workspace ? !nativeDocument(id) : id !== documentID)) {
+                (workspace ? !nativeDocument(id) : id !== documentID)) {
                 throw new Error('The requested Photoshop document is unavailable in this panel.');
             }
         }
         const current = nativeDocument(id);
-        const layers = current?.layers ?? records;
-        const selected = current?.selection ?? selection;
+        const layers = current?.layers ?? committedView?.records ?? records;
+        const selected = current?.selection ?? committedView?.selection ?? selection;
         const doc = documentHandle(id);
 
         let result;
@@ -1300,15 +1358,17 @@
             // values now, rather than reading settings objects the caller may subsequently edit.
             descriptors = descriptors.map(snapshotBatchValue);
             options = snapshotBatchValue(options);
-            if (options.synchronousExecution === true && descriptors.every(descriptor => descriptor?._obj === 'get')) {
+            const foreignInput = foreignModalInput();
+            if ((options.synchronousExecution === true || foreignInput) && descriptors.every(descriptor => descriptor?._obj === 'get')) {
                 const results = [];
                 for (const descriptor of descriptors) {
                     try { results.push(actionGet(descriptor)); }
                     catch (error) { results.push(actionError(error, descriptor)); }
                     if (results.at(-1)._obj === 'error' && options.continueOnError !== true) break;
                 }
-                return results;
+                return options.synchronousExecution === true ? results : Promise.resolve(results);
             }
+            if (foreignInput) return Promise.reject(Object.assign(new Error('Start a separate modal operation before changing the document from a new input.'), {number: 9}));
             if (job.nativeActions && transaction &&
                 (transaction.workspaceRequested || descriptors.some(descriptor => nativeTriggers.has(descriptor?._obj)))) {
                 transaction.workspaceRequested = true;
@@ -1320,9 +1380,9 @@
 
     globalThis.pluginCraftPhotoshop = Object.freeze({
         app: Object.freeze({
-            get activeDocument() { return documentHandle(transaction?.workspace?.activeID ?? documentID); },
+            get activeDocument() { return documentHandle(readWorkspace()?.activeID ?? documentID); },
             get documents() {
-                const docs = transaction?.workspace?.documents;
+                const docs = readWorkspace()?.documents;
                 return docs ? [...docs.keys()].map(documentHandle) : [document];
             }
         }),
