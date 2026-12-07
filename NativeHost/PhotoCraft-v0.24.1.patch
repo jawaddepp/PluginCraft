@@ -7,10 +7,10 @@ index bef42fe..b49337a 100644
 +plugincraft = ["photocraft-ui-egui/plugincraft"]
 diff --git a/apps/photocraft/src/actionjson.rs b/apps/photocraft/src/actionjson.rs
 new file mode 100644
-index 0000000..99d29a6
+index 0000000..f547e9e
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson.rs
-@@ -0,0 +1,950 @@
+@@ -0,0 +1,997 @@
 +//! A disposable engine session. Only the host supplies exchange paths.
 +mod adjust;
 +mod assets;
@@ -57,6 +57,27 @@ index 0000000..99d29a6
 +    serde_json::from_slice(bytes.strip_suffix(&[0]).unwrap_or(bytes)).ok()
 +}
 +
++/// ActionJSON name references choose the bottom matching layer, independently of the
++/// active layer. Keep this compatibility lookup separate from canonical engine commands,
++/// whose name selectors intentionally choose the top match. Children precede their parent
++/// in this bottom-to-top visual stack; the parent's Layers row sits above its children.
++fn named_action_layer(doc: &Document, name: &str) -> Option<LayerId> {
++    fn find(layers: &[photocraft_doc::Layer], name: &str) -> Option<LayerId> {
++        for layer in layers {
++            if let Some(children) = layer.children()
++                && let Some(found) = find(children, name)
++            {
++                return Some(found);
++            }
++            if layer.name == name {
++                return Some(layer.id);
++            }
++        }
++        None
++    }
++    find(&doc.layers, name)
++}
++
 +fn apply(s: &mut Session, descriptor: &Value) -> photocraft_engine::Result<Value> {
 +    if descriptor["_obj"] == "fill" {
 +        return effects::fill(s, descriptor);
@@ -73,8 +94,16 @@ index 0000000..99d29a6
 +    if let Some([property, target]) = targets.as_array().map(Vec::as_slice)
 +        && (*property == json!({"_property":"generatorSettings"}) || *property == json!({"_ref":"property","_property":"generatorSettings"}))
 +    {
-+        let id = if *target == active { st.active_layer } else { target["_id"].as_u64().filter(|id| *target == json!({"_ref":"layer","_id":id})).map(LayerId) }
-+            .ok_or_else(|| bad("invalid generator settings target"))?;
++        let id = if *target == active {
++            st.active_layer
++        } else if let Some(name) = target["_name"].as_str()
++            && *target == json!({"_ref":"layer","_name":name})
++        {
++            named_action_layer(&st.doc, name)
++        } else {
++            target["_id"].as_u64().filter(|id| *target == json!({"_ref":"layer","_id":id})).map(LayerId)
++        }
++        .ok_or_else(|| bad("invalid generator settings target"))?;
 +        let layer = st.doc.layer(id).ok_or(EngineError::NoLayer(id))?;
 +        if descriptor["_obj"] == "get" && mapper::action_fields(descriptor, &["_target"]) {
 +            return Ok(json!({"generatorSettings":generator_settings(layer).unwrap_or_else(|| json!({}))}));
@@ -114,7 +143,11 @@ index 0000000..99d29a6
 +        } else if let Some(name) = target["_name"].as_str()
 +            && *target == json!({"_ref":"layer","_name":name})
 +        {
-+            st.doc.walk().into_iter().rev().map(|(_, _, layer)| layer).find(|layer| layer.name == name)
++            named_action_layer(&st.doc, name).and_then(|id| st.doc.layer(id))
++        } else if let Some(id) = target["_id"].as_u64()
++            && *target == json!({"_ref":"layer","_id":id})
++        {
++            st.doc.layer(LayerId(id))
 +        } else {
 +            None
 +        }
@@ -139,7 +172,7 @@ index 0000000..99d29a6
 +    {
 +        return effects::rasterize(s, id, what);
 +    }
-+    let (cmd, params) = mapper::translate(descriptor)?;
++    let (cmd, mut params) = mapper::translate(descriptor)?;
 +    if cmd == "layer.ungroupLayers" {
 +        // Subsequent Action Manager steps (such as Convert to Smart Object)
 +        // operate on the released group members as one selection.
@@ -164,6 +197,20 @@ index 0000000..99d29a6
 +    {
 +        // Named cleanup is also satisfied when an earlier merge consumed the layer.
 +        return Ok(json!({}));
++    }
++    // Resolve the action reference to an identity before crossing the canonical-command
++    // boundary. In particular, restoring a freshly merged result by name must not modify
++    // an older same-named preview above it, which may be removed by the next action.
++    if matches!(cmd, "layer.select" | "layer.setProps" | "layer.delete") {
++        let key = if cmd == "layer.select" { "name" } else { "layer" };
++        if let Some(name) = params.get(key).and_then(Value::as_str) {
++            let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
++            let id = named_action_layer(doc, name).ok_or_else(|| bad("no layer matches the action reference name"))?;
++            if cmd == "layer.select" {
++                params.as_object_mut().ok_or_else(|| bad("invalid layer selector"))?.remove("name");
++            }
++            params["layer"] = json!(id.0);
++        }
 +    }
 +    if matches!(cmd, "layer.selectAbove" | "layer.selectBelow" | "layer.addAboveToSelection" | "layer.addBelowToSelection") {
 +        let doc = s.active().ok_or(EngineError::NoDocument)?;
@@ -2238,10 +2285,10 @@ index 0000000..8ebe978
 +}
 diff --git a/apps/photocraft/src/actionjson/mapper.rs b/apps/photocraft/src/actionjson/mapper.rs
 new file mode 100644
-index 0000000..ee3edde
+index 0000000..bcb2f46
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/mapper.rs
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,351 @@
 +//! Translate supported Photoshop Action Manager JSON into PhotoCraft commands. The caller
 +//! chooses an isolated session and owns its document lifecycle and publication.
 +
@@ -2261,6 +2308,8 @@ index 0000000..ee3edde
 +            let target = single_target(descriptor);
 +            if active_target(descriptor, "layer") {
 +                Some(("layer.delete", json!({})))
++            } else if let Some(id) = target.and_then(layer_id_ref) {
++                Some(("layer.delete", json!({"layer":id})))
 +            } else {
 +                target
 +                    .filter(|target| fields(target, &["_ref", "_name"]) && target["_ref"] == "layer")
@@ -2333,6 +2382,10 @@ index 0000000..ee3edde
 +    *value == json!({"_ref": class, "_enum": "ordinal", "_value": "targetEnum"})
 +}
 +
++fn layer_id_ref(value: &Value) -> Option<u64> {
++    (fields(value, &["_ref", "_id"]) && value["_ref"] == "layer").then(|| value["_id"].as_u64().filter(|id| *id > 0 && *id < (1 << 53))).flatten()
++}
++
 +fn active_target(descriptor: &Value, class: &str) -> bool {
 +    single_target(descriptor).is_some_and(|target| active_ref(target, class))
 +}
@@ -2372,7 +2425,8 @@ index 0000000..ee3edde
 +        return Some(("layer.layerMask.linked", json!({"linked":to.get("userMaskLinked")?.as_bool()?})));
 +    }
 +    let named = fields(target, &["_ref", "_name"]) && target["_ref"] == "layer";
-+    if (!active_ref(target, "layer") && !named) || !fields(to, &["_obj", "name", "opacity"]) || to["_obj"] != "layer" {
++    let id = layer_id_ref(target);
++    if (!active_ref(target, "layer") && !named && id.is_none()) || !fields(to, &["_obj", "name", "opacity"]) || to["_obj"] != "layer" {
 +        return None;
 +    }
 +    let mut params = serde_json::Map::new();
@@ -2385,6 +2439,10 @@ index 0000000..ee3edde
 +    }
 +    if named && !params.is_empty() {
 +        params.insert("layer".into(), json!(usable_name(&target["_name"])?));
++    } else if let Some(id) = id
++        && !params.is_empty()
++    {
++        params.insert("layer".into(), json!(id));
 +    }
 +    (!params.is_empty()).then(|| ("layer.setProps", Value::Object(params)))
 +}
@@ -2412,7 +2470,14 @@ index 0000000..ee3edde
 +}
 +
 +fn select(descriptor: &Value) -> Option<(&'static str, Value)> {
-+    if !action_fields(descriptor, &["_target", "makeVisible", "selectionModifier"]) || optional_bool(descriptor, "makeVisible")? == Some(true) {
++    if !action_fields(descriptor, &["_target", "makeVisible", "selectionModifier", "layerID"]) || optional_bool(descriptor, "makeVisible")? == Some(true) {
++        return None;
++    }
++    // The recorded payload is metadata, not an action reference. Only `_target` selects
++    // the layer, even when this legacy payload lists an unrelated layer's ID.
++    if let Some(ids) = descriptor.get("layerID")
++        && !ids.as_array()?.iter().all(|id| id.as_u64().is_some_and(|id| id > 0 && id < (1 << 53)))
++    {
 +        return None;
 +    }
 +    let target = single_target(descriptor)?;
@@ -2438,8 +2503,7 @@ index 0000000..ee3edde
 +        let name = usable_name(target.get("_name")?)?;
 +        return Some(("layer.select", if add { json!({"name":name,"mode":"add"}) } else { json!({"name":name}) }));
 +    }
-+    if fields(target, &["_ref", "_id"]) {
-+        let id = target.get("_id")?.as_u64().filter(|id| *id > 0 && *id < (1 << 53))?;
++    if let Some(id) = layer_id_ref(target) {
 +        return Some(("layer.select", if add { json!({"layer":id,"mode":"add"}) } else { json!({"layer":id}) }));
 +    }
 +    None
@@ -2578,10 +2642,10 @@ index 0000000..ee3edde
 +mod tests;
 diff --git a/apps/photocraft/src/actionjson/mapper/tests.rs b/apps/photocraft/src/actionjson/mapper/tests.rs
 new file mode 100644
-index 0000000..af4e0e8
+index 0000000..bebd854
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/mapper/tests.rs
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,406 @@
 +use super::translate;
 +use photocraft_engine::{Session, doc::LayerContent, inspect};
 +use serde_json::{Value, json};
@@ -2624,6 +2688,150 @@ index 0000000..af4e0e8
 +
 +fn set(to: Value) -> Value {
 +    json!({"_obj": "set", "_target": [target("layer")], "to": to})
++}
++
++#[test]
++fn same_named_reapply_restores_the_new_merge_before_removing_the_previous_result() {
++    use photocraft_color::PixelFormat;
++    use photocraft_doc::Layer;
++    use photocraft_geom::Rect;
++    use photocraft_raster::Surface;
++
++    let pixel = |name: &str, color: [f32; 4], opacity| {
++        let mut surface = Surface::new(PixelFormat::RGBA8);
++        surface.fill_rect(Rect::new(0, 0, 8, 6), &color);
++        let mut layer = Layer::new(name, LayerContent::Raster(surface));
++        layer.opacity = opacity;
++        layer
++    };
++    let original = pixel("Own original", [0.1, 0.3, 0.6, 1.0], 0.0);
++    let mut processing = Layer::group("Own processing", vec![pixel("Own ink", [0.8, 0.3, 0.1, 1.0], 1.0)]);
++    processing.opacity = 0.0;
++    let processing_id = processing.id;
++    let previous = pixel("Own effect", [0.2, 0.7, 0.3, 1.0], 1.0);
++    let previous_id = previous.id;
++    let mut session = Session::new();
++    session.execute("file.new", json!({"width":8,"height":6,"background":"transparent"})).unwrap();
++    session
++        .edit("Own repeated-effect fixture", |doc, active| {
++            doc.layers = vec![Layer::group("Own root", vec![original, processing, previous])].into();
++            *active = Some(processing_id);
++            Ok(())
++        })
++        .unwrap();
++    session.execute("layer.select", json!({"layer":processing_id.0})).unwrap();
++    let position = session.active().unwrap().doc.path_of(processing_id).unwrap();
++    run(&mut session, json!({"_obj":"mergeLayersNew"}));
++    let fresh = session.active().unwrap().active_layer.unwrap();
++    assert_eq!(session.active().unwrap().doc.path_of(fresh).unwrap(), position, "merge keeps its original stack slot below the previous result");
++    run(&mut session, set(json!({"_obj":"layer","name":"Own effect"})));
++    run(
++        &mut session,
++        json!({"_obj":"set","_target":[{"_ref":"layer","_name":"Own effect"}],
++               "to":{"_obj":"layer","opacity":percent(100.0)}}),
++    );
++    let state = session.active().unwrap();
++    assert_eq!(
++        state.doc.layer(fresh).unwrap().opacity,
++        1.0,
++        "the bottom matching action reference restores the fresh merge, not the old same-named preview above it"
++    );
++    assert_eq!(state.doc.layer(previous_id).unwrap().opacity, 1.0);
++    run(&mut session, json!({"_obj":"select","_target":[{"_ref":"layer","_enum":"ordinal","_value":"forwardEnum"}]}));
++    assert_eq!(session.active().unwrap().active_layer, Some(previous_id));
++    run(&mut session, json!({"_obj":"delete","_target":[target("layer")]}));
++    run(&mut session, json!({"_obj":"select","_target":[{"_ref":"layer","_enum":"ordinal","_value":"forwardEnum"}]}));
++    run(&mut session, json!({"_obj":"ungroupLayersEvent","_target":[target("layer")]}));
++    run(&mut session, json!({"_obj":"newPlacedLayer"}));
++    let state = session.active().unwrap();
++    assert!(matches!(state.doc.layer(state.active_layer.unwrap()).unwrap().content, LayerContent::Smart(_)));
++    let result = photocraft_compose::flatten(&state.doc);
++    assert!(result.px.iter().all(|p| p[3] == 1.0 && p[0] > 0.7 && p[1] < 0.4), "the result retains the new opaque ink");
++}
++
++#[test]
++fn action_names_choose_the_bottom_match_while_explicit_ids_and_canonical_commands_keep_their_targets() {
++    let mut session = Session::new();
++    session.execute("file.new", json!({"width":8,"height":6,"background":"transparent"})).unwrap();
++    let bottom = session.active().unwrap().active_layer.unwrap();
++    session.execute("layer.setProps", json!({"name":"Own duplicate","opacity":0.1})).unwrap();
++    let top = session.execute("layer.new.layer", json!({"name":"Own duplicate"})).unwrap()["layer"].as_u64().unwrap();
++    session.execute("layer.setProps", json!({"opacity":0.9})).unwrap();
++    let elsewhere = session.execute("layer.new.layer", json!({"name":"Own unrelated"})).unwrap()["layer"].as_u64().unwrap();
++    let generator = |target, value| json!({"_obj":"set","_target":[{"_property":"generatorSettings"},target],"to":{"owner":value}});
++    run(&mut session, generator(json!({"_ref":"layer","_id":bottom.0}), "bottom"));
++    run(&mut session, generator(json!({"_ref":"layer","_id":top}), "top"));
++    let named = json!({"_ref":"layer","_name":"Own duplicate"});
++    let answer = run(&mut session, json!({"_obj":"get","_target":[{"_property":"generatorSettings"},named]}));
++    assert_eq!(answer["generatorSettings"]["owner"], "bottom");
++    run(&mut session, generator(named.clone(), "new bottom"));
++    run(&mut session, json!({"_obj":"set","_target":[named],"to":{"_obj":"layer","opacity":percent(25.0)}}));
++    let state = session.active().unwrap();
++    assert_eq!(state.doc.layer(bottom).unwrap().opacity, 0.25);
++    assert_eq!(state.doc.layer(photocraft_engine::doc::LayerId(top)).unwrap().opacity, 0.9);
++
++    // Keep canonical command semantics: its name selector still chooses the top layer.
++    session.execute("layer.setProps", json!({"layer":"Own duplicate","opacity":0.75})).unwrap();
++    assert_eq!(session.active().unwrap().doc.layer(bottom).unwrap().opacity, 0.25);
++    assert_eq!(session.active().unwrap().doc.layer(photocraft_engine::doc::LayerId(top)).unwrap().opacity, 0.75);
++    session.execute("layer.select", json!({"layer":elsewhere})).unwrap();
++    run(&mut session, json!({"_obj":"select","_target":[named],"layerID":[elsewhere]}));
++    assert_eq!(session.active().unwrap().active_layer, Some(bottom), "the recorded payload's layerID is not the action reference");
++    run(&mut session, json!({"_obj":"select","_target":[{"_ref":"layer","_id":top}],"layerID":[bottom.0]}));
++    assert_eq!(session.active().unwrap().active_layer, Some(photocraft_engine::doc::LayerId(top)));
++    run(&mut session, json!({"_obj":"set","_target":[{"_ref":"layer","_id":bottom.0}],"to":{"_obj":"layer","opacity":percent(40.0)}}));
++    assert_eq!(session.active().unwrap().doc.layer(bottom).unwrap().opacity, 0.4);
++    let before = (session.active().unwrap().revision, session.active().unwrap().doc.clone());
++    assert!(super::super::apply(&mut session, &json!({"_obj":"select","_target":[named],"layerID":["invalid"]})).is_err());
++    assert_eq!((session.active().unwrap().revision, session.active().unwrap().doc.clone()), before);
++
++    // The worker's special property read must resolve the same named identity as mutations.
++    session.execute("layer.select", json!({"layer":bottom.0})).unwrap();
++    run(
++        &mut session,
++        set(json!({"_obj":"layer","layerEffects":{"_obj":"layerEffects","scale":percent(100.0),"solidFill":{
++            "_obj":"solidFill","mode":{"_enum":"blendMode","_value":"normal"},
++            "opacity":percent(50.0),"color":{"_obj":"RGBColor","red":17,"grain":80,"blue":130}}}})),
++    );
++    session.execute("layer.select", json!({"layer":elsewhere})).unwrap();
++    let expected = super::super::effects::get(session.active().unwrap().doc.layer(bottom).unwrap()).unwrap();
++    assert_ne!(expected, super::super::effects::get(session.active().unwrap().doc.layer(photocraft_engine::doc::LayerId(top)).unwrap()).unwrap());
++    let read = run(&mut session, json!({"_obj":"get","_target":[{"_property":"layerEffects"},named]}));
++    assert_eq!(read["layerEffects"], expected);
++    run(&mut session, json!({"_obj":"delete","_target":[named]}));
++    assert!(session.active().unwrap().doc.layer(bottom).is_none());
++    assert!(session.active().unwrap().doc.layer(photocraft_engine::doc::LayerId(top)).is_some());
++    run(&mut session, json!({"_obj":"delete","_target":[{"_ref":"layer","_id":top}]}));
++    assert!(session.active().unwrap().doc.layer(photocraft_engine::doc::LayerId(top)).is_none());
++    assert!(session.active().unwrap().doc.layer(photocraft_engine::doc::LayerId(elsewhere)).is_some());
++}
++
++#[test]
++fn action_name_lookup_follows_nested_bottom_to_top_rows_without_preferring_the_active_layer() {
++    use photocraft_color::PixelFormat;
++    use photocraft_doc::Layer;
++    use photocraft_raster::Surface;
++
++    let child = Layer::new("Own repeated", LayerContent::Raster(Surface::new(PixelFormat::RGBA8)));
++    let child_id = child.id;
++    let group = Layer::group("Own repeated", vec![child]);
++    let parent = group.id;
++    let top = Layer::new("Own repeated", LayerContent::Raster(Surface::new(PixelFormat::RGBA8)));
++    let top_id = top.id;
++    let mut session = Session::new();
++    session.execute("file.new", json!({"width":8,"height":6,"background":"transparent"})).unwrap();
++    session
++        .edit("Own nested names", |doc, active| {
++            doc.layers = vec![group, top].into();
++            *active = Some(top_id);
++            Ok(())
++        })
++        .unwrap();
++    session.execute("layer.select", json!({"layer":top_id.0})).unwrap();
++    run(&mut session, json!({"_obj":"select","_target":[{"_ref":"layer","_name":"Own repeated"}]}));
++    assert_eq!(session.active().unwrap().active_layer, Some(child_id), "a group's child row is below the parent's own row");
++    run(&mut session, json!({"_obj":"select","_target":[{"_ref":"layer","_id":parent.0}]}));
++    assert_eq!(session.active().unwrap().active_layer, Some(parent), "an explicit group ID remains unambiguous");
 +}
 +
 +#[test]
@@ -4346,7 +4554,7 @@ index 0c89966..a318ee6 100644
 +}
 +
 diff --git a/crates/engine-core/src/cmd/smart_cmds/unpack.rs b/crates/engine-core/src/cmd/smart_cmds/unpack.rs
-index 2bb946a..a2fc689 100644
+index 2bb946a..c7aa0e6 100644
 --- a/crates/engine-core/src/cmd/smart_cmds/unpack.rs
 +++ b/crates/engine-core/src/cmd/smart_cmds/unpack.rs
 @@ -7 +7 @@
@@ -4399,7 +4607,7 @@ index 2bb946a..a2fc689 100644
 +        crate::image_cmds::for_each_layer(layers, &mut |layer| remap_layer_patterns(layer, &remapped));
 +    }
 +    imported
-@@ -51,6 +85,8 @@ fn contents(s: &Session, doc: &Document, sm: &SmartObject, intent: Intent, bpc:
+@@ -51,6 +85,13 @@ fn contents(s: &Session, doc: &Document, sm: &SmartObject, intent: Intent, bpc:
 -/// Nested PSD placed layers find their files in the contents' own global blocks, which stay
 -/// behind: embed those sources so the nested smart objects keep rendering in the document.
 -fn embed_nested(meta: &Metadata, l: &mut Layer) {
@@ -4414,16 +4622,15 @@ index 2bb946a..a2fc689 100644
 +        } else {
 +            false
 +        }
-@@ -58,3 +94,3 @@ fn embed_nested(meta: &Metadata, l: &mut Layer) {
--    if let Some(f) = found {
--        if let LayerContent::Smart(sm) = &mut l.content {
--            sm.source = SmartSource::Embedded { file_name: f.file_name, bytes: Arc::new(f.bytes) };
++    };
 +    let fill = |fill: &mut Fill| {
 +        if let Fill::Pattern { id, .. } = fill {
 +            remap(id);
-@@ -62 +98,15 @@ fn embed_nested(meta: &Metadata, l: &mut Layer) {
--        detach_psd(l);
-+    };
++        }
+@@ -58,3 +99,12 @@ fn embed_nested(meta: &Metadata, l: &mut Layer) {
+-    if let Some(f) = found {
+-        if let LayerContent::Smart(sm) = &mut l.content {
+-            sm.source = SmartSource::Embedded { file_name: f.file_name, bytes: Arc::new(f.bytes) };
 +    match &mut layer.content {
 +        LayerContent::Fill(f) => fill(f),
 +        LayerContent::Shape(shape) => {
@@ -4436,11 +4643,10 @@ index 2bb946a..a2fc689 100644
 +            if let Some(stroke) = group.frame_stroke.as_mut() {
 +                fill(&mut stroke.paint);
 +            }
-+        }
+@@ -62 +112,12 @@ fn embed_nested(meta: &Metadata, l: &mut Layer) {
+-        detach_psd(l);
 +        _ => {}
-@@ -64,2 +114,38 @@ fn embed_nested(meta: &Metadata, l: &mut Layer) {
--    for c in l.children_mut().into_iter().flatten() {
--        embed_nested(meta, c);
++    }
 +    let paint = |paint: &mut FxPaint| if let FxPaint::Pattern { id, .. } = paint { remap(id) } else { false };
 +    let mut changed = false;
 +    for effect in &mut layer.effects.items {
@@ -4451,12 +4657,12 @@ index 2bb946a..a2fc689 100644
 +            Effect::BevelEmboss(bevel) => bevel.texture.as_mut().is_some_and(|texture| remap(&mut texture.id)),
 +            _ => false,
 +        };
-+    }
+@@ -64,2 +125,2 @@ fn embed_nested(meta: &Metadata, l: &mut Layer) {
+-    for c in l.children_mut().into_iter().flatten() {
+-        embed_nested(meta, c);
 +    if changed {
 +        layer.effects.psd_raw = None;
-+    }
-+}
-+
+@@ -68,0 +130,26 @@ fn embed_nested(meta: &Metadata, l: &mut Layer) {
 +/// Keep PSD Smart Objects editable when moving layers without their document's global blocks.
 +/// Only resolve embedded payloads from the source metadata. Real external links stay linked.
 +pub(crate) fn embed_psd_smart_sources(meta: &Metadata, layers: &mut [Layer]) {
@@ -4479,15 +4685,178 @@ index 2bb946a..a2fc689 100644
 +                embed(meta, children, sources);
 +            }
 +        }
-@@ -66,0 +153 @@ fn embed_nested(meta: &Metadata, l: &mut Layer) {
++    }
 +    embed(meta, layers, &mut HashMap::new());
-@@ -188 +275 @@ pub(super) fn convert_to_layers(s: &mut Session, p: &Value) -> Result<Value> {
++}
++
+@@ -180,0 +268,26 @@ fn unpacked(so: &Layer, mut layers: Vec<Layer>) -> Layer {
++/// Embedded contents retain their native identities on decode. A duplicated smart source can
++/// therefore contain IDs already unpacked elsewhere in this document. Keep safe IDs, but give
++/// collisions (including duplicate incoming IDs) fresh identities before inserting the layers.
++fn avoid_layer_id_collisions(doc: &Document, replacing: LayerId, layers: &mut [Layer]) -> Result<()> {
++    let replaced = doc.path_of(replacing).ok_or(EngineError::NoLayer(replacing))?;
++    let mut used: HashSet<_> = doc.walk().into_iter().filter(|(path, _, _)| !path.starts_with(&replaced)).map(|(_, _, l)| l.id).collect();
++    let mut reserved = used.clone();
++    crate::image_cmds::for_each_layer(layers, &mut |layer| {
++        reserved.insert(layer.id);
++    });
++    crate::image_cmds::for_each_layer(layers, &mut |layer| {
++        if used.insert(layer.id) {
++            return;
++        }
++        layer.id = loop {
++            let id = LayerId::fresh();
++            if reserved.insert(id) {
++                break id;
++            }
++        };
++        layer.psd_id = None;
++        used.insert(layer.id);
++    });
++    Ok(())
++}
++
+@@ -188 +301 @@ pub(super) fn convert_to_layers(s: &mut Session, p: &Value) -> Result<Value> {
 -    let mut layers = contents(s, doc, sm, intent, bpc)?;
 +    let (mut layers, patterns) = contents(s, doc, sm, intent, bpc)?;
-@@ -189,0 +277 @@ pub(super) fn convert_to_layers(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -189,0 +303,2 @@ pub(super) fn convert_to_layers(s: &mut Session, p: &Value) -> Result<Value> {
++    avoid_layer_id_collisions(doc, id, &mut layers)?;
 +    let patterns = unpack_patterns(doc, &mut layers, patterns);
-@@ -195,0 +284 @@ pub(super) fn convert_to_layers(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -195,0 +311 @@ pub(super) fn convert_to_layers(s: &mut Session, p: &Value) -> Result<Value> {
 +        doc.patterns.extend(patterns);
+@@ -233,0 +350,4 @@ mod contents_unpack_history_names_tests;
++
++#[cfg(test)]
++#[path = "unpack_identity_tests.rs"]
++mod unpack_identity_tests;
+diff --git a/crates/engine-core/src/cmd/smart_cmds/unpack_identity_tests.rs b/crates/engine-core/src/cmd/smart_cmds/unpack_identity_tests.rs
+new file mode 100644
+index 0000000..96c9275
+--- /dev/null
++++ b/crates/engine-core/src/cmd/smart_cmds/unpack_identity_tests.rs
+@@ -0,0 +1,122 @@
++//! Original synthetic 4×4 sources; no external files, assets or plug-in state.
++use super::*;
++use photocraft_color::{ColorMode, PixelFormat, SampleType};
++use photocraft_geom::{Rect, Size};
++use photocraft_raster::Surface;
++
++fn pixel(name: &str, rgba: [f32; 4]) -> Layer {
++    let mut layer = Layer::raster(name, PixelFormat::RGBA8);
++    layer.surface_mut().unwrap().fill_rect(Rect::new(0, 0, 4, 4), &rgba);
++    layer
++}
++
++fn flat(s: &Session) -> Vec<u8> {
++    photocraft_compose::flatten(&s.active().unwrap().doc).to_rgba8().pixels
++}
++
++#[test]
++fn duplicated_smart_sources_unpack_to_independent_layers_and_one_undo_step() {
++    for hide_first in [false, true] {
++        let mut doc = Document::new("Own unpack identities", Size::new(4, 4), ColorMode::Rgb, SampleType::U8);
++        let source = pixel("Own source", [0.1, 0.3, 0.7, 1.0]);
++        let source_id = source.id;
++        doc.layers.push(source);
++        let mut s = crate::session();
++        s.add_document(doc, None);
++        s.select_layer(source_id).unwrap();
++        let original = LayerId(s.execute("layer.smartObjects.convertToSmartObject", json!({})).unwrap()["layer"].as_u64().unwrap());
++        let duplicate = s
++            .edit("Own duplicate below", |doc, active| {
++                let copy = doc.layer(original).unwrap().duplicate();
++                let id = copy.id;
++                doc.layers.insert(0, copy);
++                *active = Some(id);
++                Ok(id)
++            })
++            .unwrap();
++        let first = LayerId(s.execute("layer.smartObjects.convertToLayers", json!({"layer":duplicate.0})).unwrap()["layer"].as_u64().unwrap());
++        s.edit("Own hidden or empty sibling", |doc, _| {
++            let layer = doc.layer_mut(first).unwrap();
++            if hide_first {
++                layer.visible = false;
++            } else {
++                *layer.surface_mut().unwrap() = Surface::new(PixelFormat::RGBA8);
++            }
++            Ok(())
++        })
++        .unwrap();
++        let before = s.active().unwrap().doc.clone();
++        let before_selection = s.active().unwrap().selected_layers().to_vec();
++        let before_active = s.active().unwrap().active_layer;
++        let before_history = s.active().unwrap().history.past_len();
++        let before_pixels = flat(&s);
++        let second = LayerId(s.execute("layer.smartObjects.convertToLayers", json!({"layer":original.0})).unwrap()["layer"].as_u64().unwrap());
++        assert_ne!(first, second, "unpacking another copy must not target the earlier sibling");
++        let state = s.active().unwrap();
++        assert_eq!(state.active_layer, Some(second));
++        assert!(state.doc.layer(second).unwrap().visible);
++        assert_eq!(state.doc.layer(second).unwrap().surface().unwrap().pixel(1, 1)[3], 1.0);
++        assert_eq!(state.history.past_len(), before_history + 1);
++        let after = state.doc.clone();
++        let after_selection = state.selected_layers().to_vec();
++        let after_pixels = flat(&s);
++        assert_eq!(after_pixels, before_pixels, "unpacking does not change the composite");
++        s.undo();
++        assert_eq!(s.active().unwrap().doc.layers, before.layers);
++        assert_eq!(s.active().unwrap().active_layer, before_active);
++        assert_eq!(s.active().unwrap().selected_layers(), before_selection);
++        assert_eq!(flat(&s), before_pixels);
++        s.redo();
++        assert_eq!(s.active().unwrap().doc.layers, after.layers);
++        assert_eq!(s.active().unwrap().active_layer, Some(second));
++        assert_eq!(s.active().unwrap().selected_layers(), after_selection);
++        assert_eq!(flat(&s), after_pixels);
++        s.execute("layer.smartObjects.convertToSmartObject", json!({"layer":second.0})).unwrap();
++        assert_eq!(flat(&s), after_pixels, "the intended opaque layer remains convertible");
++    }
++}
++
++#[test]
++fn nested_incoming_ids_only_change_when_they_collide_and_keep_every_other_property() {
++    let destination = pixel("Own destination", [0.8, 0.2, 0.1, 1.0]);
++    let replacement = pixel("Own replaced subtree", [0.0, 0.0, 0.0, 0.0]);
++    let mut safe = pixel("Own safe child", [0.2, 0.7, 0.1, 0.6]);
++    safe.opacity = 0.7;
++    safe.fill_opacity = 0.8;
++    safe.blend = BlendMode::Multiply;
++    safe.psd_id = Some(77);
++    let mut duplicate = safe.clone();
++    duplicate.name = "Own duplicate incoming child".into();
++    duplicate.visible = false;
++    let mut group = Layer::group("Own colliding group", vec![safe.clone(), duplicate]);
++    group.id = destination.id;
++    group.psd_id = Some(88);
++    let mut reusable = pixel("Own reusable replaced ID", [0.4, 0.5, 0.6, 1.0]);
++    reusable.id = replacement.id;
++    let mut incoming = vec![group, reusable];
++    let before = incoming.clone();
++    let mut doc = Document::new("Own destination", Size::new(4, 4), ColorMode::Rgb, SampleType::U8);
++    doc.layers = vec![destination.clone(), replacement.clone()].into();
++    avoid_layer_id_collisions(&doc, replacement.id, &mut incoming).unwrap();
++    assert_ne!(incoming[0].id, destination.id);
++    assert_eq!(incoming[0].psd_id, None);
++    let children = incoming[0].children().unwrap();
++    assert_eq!(children[0], safe, "an unaffected identity and all its properties stay intact");
++    assert_ne!(children[1].id, safe.id);
++    assert_eq!(children[1].psd_id, None);
++    assert_eq!(incoming[1], before[1], "the replaced subtree does not reserve an identity it is removing");
++    let mut ids = HashSet::from([destination.id]);
++    crate::image_cmds::for_each_layer(&mut incoming, &mut |layer| {
++        assert!(ids.insert(layer.id));
++    });
++    fn normalize_identity(layers: &mut [Layer]) {
++        crate::image_cmds::for_each_layer(layers, &mut |layer| {
++            layer.id = LayerId(0);
++            layer.psd_id = None;
++        });
++    }
++    let mut expected = before;
++    normalize_identity(&mut expected);
++    normalize_identity(&mut incoming);
++    assert_eq!(incoming, expected, "freshening changes identity only, including in nested hidden layers");
++}
 diff --git a/crates/engine-core/src/cmd/table/image/adjustments.rs b/crates/engine-core/src/cmd/table/image/adjustments.rs
 index a8637fb..644a194 100644
 --- a/crates/engine-core/src/cmd/table/image/adjustments.rs
