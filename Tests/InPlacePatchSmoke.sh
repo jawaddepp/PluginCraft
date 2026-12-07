@@ -44,8 +44,21 @@ wait_for_pause() {
 }
 
 /usr/bin/xcrun swiftc -swift-version 6 -warnings-as-errors -parse-as-library -D PATCHER_TESTING \
-    "$source_root/NativeHost/InPlacePatcher.swift" -o "$work/PatcherTest"
+    "$source_root/NativeHost/InPlacePatcher.swift" "$source_root/NativeHost/PatchResolver.swift" -lz -o "$work/PatcherTest"
 /usr/bin/codesign --verify --deep --strict "$patcher"
+# Remote extraction deliberately has private modes. Exercise that delivery path
+# through the same installer, then verify the installed shared app is readable.
+private_resources="$work/private-resources"
+/usr/bin/ditto --norsrc --noextattr --noacl "$resources" "$private_resources"
+python3 - "$private_resources" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+for path in [root, *root.rglob('*')]:
+    assert not path.is_symlink(), path
+    path.chmod(0o700 if path.is_dir() else 0o600)
+PY
+resources=$private_resources
 /usr/bin/ditto "$original" "$target"
 if [ "$backup_dir" != "$legacy_backup" ]; then
     mkdir -m 700 "$legacy_backup"
@@ -111,6 +124,19 @@ stop_paused
 test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$target/Contents/Info.plist")" = ai.storyteller.photocraft
 test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$target/Contents/Info.plist")" = PluginCraftLaunch
 /usr/bin/codesign --verify --deep --strict "$target"
+python3 - "$target" <<'PY'
+from pathlib import Path
+import stat
+import sys
+app = Path(sys.argv[1])
+for path in [app / 'Contents/Frameworks', app / 'Contents/Resources/PanelRuntime']:
+    assert stat.S_IMODE(path.stat().st_mode) == 0o755, path
+for path in [app / 'Contents/Frameworks/libPluginCraftHost.dylib', app / 'Contents/Resources/LICENSE-PluginCraft',
+             *(app / 'Contents/Resources/PanelRuntime').iterdir()]:
+    assert stat.S_IMODE(path.stat().st_mode) == 0o644, path
+assert stat.S_IMODE((app / 'Contents/MacOS/PluginCraftLaunch').stat().st_mode) == 0o755
+print('Private downloaded resources installed with public app read/search permissions.')
+PY
 /usr/bin/codesign --verify --deep --strict "$backup"
 cmp "$original/Contents/MacOS/photocraft-cli" "$target/Contents/MacOS/photocraft-cli"
 diff -qr "$original" "$backup"
@@ -184,16 +210,51 @@ print("PhotoCraft launched with a private dynamic control port while both former
 PY
 "$source_root/Tests/PhotoCraftBridgeSmoke.sh" "$target/Contents/MacOS/PhotoCraft"
 
+# A present malformed fingerprint must not be mistaken for an older installation.
+cp "$target/Contents/Info.plist" "$work/patched-info.plist"
+for bad_marker in integer string; do
+    python3 - "$target/Contents/Info.plist" "$bad_marker" <<'PY'
+from pathlib import Path
+import plistlib
+import sys
+path = Path(sys.argv[1])
+info = plistlib.loads(path.read_bytes())
+info['PluginCraftOriginalExecutableSHA256'] = 123 if sys.argv[2] == 'integer' else '0' * 64
+path.write_bytes(plistlib.dumps(info))
+PY
+    /usr/bin/codesign --force --sign - "$target"
+    cp "$target/Contents/Info.plist" "$work/corrupt-info.plist"
+    if "$work/PatcherTest" restore-any "$target" > "$work/error.log" 2>&1; then
+        printf '%s\n' 'A corrupted original fingerprint was accepted.' >&2
+        exit 1
+    fi
+    /usr/bin/grep -Fq 'fingerprint' "$work/error.log"
+    cmp "$work/corrupt-info.plist" "$target/Contents/Info.plist"
+    diff -qr "$original" "$backup"
+done
+cp "$work/patched-info.plist" "$target/Contents/Info.plist"
+/usr/bin/codesign --force --sign - "$target"
+
+# Restore must work with no downloaded or bundled payload, even when this patcher
+# was built for a different PhotoCraft release. A fresh install records the source
+# fingerprint; legacy installations are verified through their signed backup.
+"$work/PatcherTest" restore-any "$target"
+diff -qr "$original" "$target"
+test ! -e "$backup"
+"$work/PatcherTest" apply "$target" "$resources"
+/usr/libexec/PlistBuddy -c 'Delete :PluginCraftOriginalExecutableSHA256' "$target/Contents/Info.plist"
+/usr/bin/codesign --force --sign - "$target"
+
 rm "$backup_dir/.plugincraft-transaction"
 PLUGINCRAFT_TEST_PAUSE=after-restore-swap \
-    "$work/PatcherTest" restore "$target" "$resources" > "$work/paused.log" 2>&1 &
+    "$work/PatcherTest" restore-any "$target" > "$work/paused.log" 2>&1 &
 paused=$!
 wait_for_pause
 test -d "$backup"
 diff -qr "$original" "$target"
 stop_paused
 
-"$work/PatcherTest" restore "$target" "$resources"
+"$work/PatcherTest" restore-any "$target"
 test ! -e "$backup"
 diff -qr "$original" "$target"
 /usr/bin/codesign --verify --deep --strict "$target"

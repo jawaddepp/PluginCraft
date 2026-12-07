@@ -57,13 +57,16 @@ if [ -z "$version" ]; then
         fail "Could not read the version from $official_app."
 fi
 
-case "$version" in
-    0.23.1) upstream_commit=45066c48292e92229ada3459a83453439514c83d ;;
-    0.24.1) upstream_commit=0cae043362c0c54a9d99f7d8e89ed1a6b84da5d9 ;;
-    *) fail "PluginCraft has no patch for PhotoCraft $version yet. Supported source versions are 0.23.1 and 0.24.1." ;;
-esac
-patch="$source_root/NativeHost/PhotoCraft-v$version.patch"
+record=$(awk -F '\t' -v selected="$version" '$1 == selected && NF == 4 { print; count++ } END { if (count != 1) exit 1 }' \
+    "$source_root/NativeHost/SupportedVersions.tsv") ||
+    fail "No reviewed source patch for PhotoCraft $version is bundled here. The graphical PluginCraft patcher checks published compatible builds automatically."
+upstream_commit=$(printf '%s\n' "$record" | cut -f 2)
+patch_name=$(printf '%s\n' "$record" | cut -f 3)
+patch_sha=$(printf '%s\n' "$record" | cut -f 4)
+[ "$patch_name" = "PhotoCraft-v$version.patch" ] || fail 'The source compatibility record is invalid.'
+patch="$source_root/NativeHost/$patch_name"
 [ -r "$patch" ] || fail "The PluginCraft source package is missing the patch for PhotoCraft $version."
+[ "$(/usr/bin/shasum -a 256 "$patch" | cut -d ' ' -f 1)" = "$patch_sha" ] || fail 'The bundled source patch failed verification.'
 app_name="PhotoCraft with PluginCraft.app"
 if [ "$check" -eq 1 ]; then
     printf 'PhotoCraft %s is supported at source commit %s.\nInstall path: %s/%s\n' "$version" "$upstream_commit" "$install_dir" "$app_name"

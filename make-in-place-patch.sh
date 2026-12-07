@@ -31,10 +31,8 @@ command -v "$bsdiff" >/dev/null 2>&1 ||
 [ -x "$stock_editor" ] && [ -x "$patched_editor" ] && [ -x "$patcher" ] ||
     fail 'Provide the stock app, the patched app, and the compiled patcher executable.'
 stock_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$stock_app/Contents/Info.plist")
-case "$stock_version" in
-    0.23.1|0.24.1) ;;
-    *) fail "PluginCraft has no in-place patch for PhotoCraft $stock_version." ;;
-esac
+printf '%s\n' "$stock_version" | LC_ALL=C /usr/bin/awk '/^[0-9]+\.[0-9]+\.[0-9]+$/ { valid = 1 } END { exit !valid }' ||
+    fail 'The official PhotoCraft version is invalid.'
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$stock_app/Contents/Info.plist")" = ai.storyteller.photocraft ] &&
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$stock_app/Contents/Info.plist")" = PhotoCraft ] ||
     fail "Use the official PhotoCraft $stock_version macOS application."

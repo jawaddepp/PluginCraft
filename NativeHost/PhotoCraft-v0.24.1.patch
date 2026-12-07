@@ -7,10 +7,10 @@ index bef42fe..b49337a 100644
 +plugincraft = ["photocraft-ui-egui/plugincraft"]
 diff --git a/apps/photocraft/src/actionjson.rs b/apps/photocraft/src/actionjson.rs
 new file mode 100644
-index 0000000..f547e9e
+index 0000000..42e4825
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson.rs
-@@ -0,0 +1,997 @@
+@@ -0,0 +1,1069 @@
 +//! A disposable engine session. Only the host supplies exchange paths.
 +mod adjust;
 +mod assets;
@@ -987,6 +987,78 @@ index 0000000..f547e9e
 +    }
 +
 +    #[test]
++    fn smart_offset_survives_native_delivery_and_psd_reopen_for_the_next_apply() {
++        let dir = tempfile::tempdir().unwrap();
++        let original = source_png(dir.path());
++        let offset = |id, horizontal, vertical| {
++            json!({"command":"step","id":id,"descriptor":{"_obj":"offset","horizontal":horizontal,"vertical":vertical,
++                "fill":{"_enum":"fillMode","_value":"background"}}})
++        };
++        let replies = exchange(
++            dir.path(),
++            &[
++                json!({"command":"begin","id":1}),
++                json!({"command":"step","id":2,"descriptor":{"_obj":"newPlacedLayer"}}),
++                offset(3, 1, -1),
++                json!({"command":"finish","id":4,"preferLayeredResult":true}),
++            ],
++        );
++        assert!(replies.iter().all(|reply| reply["ok"] == true), "{replies:?}");
++        assert!(replies[3]["result"]["value"]["nativeBytes"].as_u64().is_some_and(|n| n > 0));
++        let index = replies[3]["result"]["value"]["resultLayerIndex"].as_u64().unwrap() as usize;
++        let bundle = std::fs::read(dir.path().join("result.pcraft")).unwrap();
++        let mut delivered = Session::new();
++        photocraft_engine::file_cmds::open_bytes_as(&mut delivered, "delivered.pcraft", &bundle, Some("pcraft"), None).unwrap();
++        let doc = &delivered.active().unwrap().doc;
++        let LayerContent::Smart(first) = &doc.layers[index].content else { panic!("delivery must retain the editable Smart Object") };
++        assert_eq!(first.smart_filters.len(), 1);
++        assert_eq!(first.smart_filters[0].command, "filter.other.offset");
++        let shifted = photocraft_compose::flatten(doc).to_rgba8().pixels;
++        let mut expected = vec![0; original.len()];
++        for y in 0..12_i32 {
++            for x in 0..16_i32 {
++                let (sx, sy) = (x - 1, y + 1);
++                if (0..16).contains(&sx) && (0..12).contains(&sy) {
++                    let from = (sy * 16 + sx) as usize * 4;
++                    let to = (y * 16 + x) as usize * 4;
++                    expected[to..to + 4].copy_from_slice(&original[from..from + 4]);
++                }
++            }
++        }
++        assert_eq!(shifted, expected);
++        let psd = photocraft_io::export(doc, "psd", &photocraft_io::ExportOptions { read_linked_files: false, ..Default::default() }).unwrap().bytes;
++        for (ext, bytes) in [("pcraft", bundle.as_slice()), ("psd", psd.as_slice())] {
++            let mut saved = Session::new();
++            photocraft_engine::file_cmds::open_bytes_as(&mut saved, &format!("saved.{ext}"), bytes, Some(ext), None).unwrap();
++            assert_eq!(photocraft_compose::flatten(&saved.active().unwrap().doc).to_rgba8().pixels, shifted, "{ext} must retain the offset preview");
++            let next = tempfile::tempdir().unwrap();
++            std::fs::write(next.path().join(format!("source.{ext}")), bytes).unwrap();
++            let replies = exchange(
++                next.path(),
++                &[
++                    json!({"command":"begin","id":1,"sourceLayerIndex":index}),
++                    offset(2, -1, 1),
++                    json!({"command":"finish","id":3,"renderOnly":true,"retainEditableSource":true}),
++                ],
++            );
++            assert!(replies.iter().all(|reply| reply["ok"] == true), "{ext}: {replies:?}");
++            let mut rendered = Session::new();
++            let png = std::fs::read(next.path().join("result.png")).unwrap();
++            photocraft_engine::file_cmds::open_bytes_as(&mut rendered, "result.png", &png, Some("png"), None).unwrap();
++            assert_eq!(photocraft_compose::flatten(&rendered.active().unwrap().doc).to_rgba8().pixels, original, "{ext} must keep Offset editable on re-apply");
++            let bytes = std::fs::read(next.path().join("result.pcraft")).unwrap();
++            let mut editable = Session::new();
++            photocraft_engine::file_cmds::open_bytes_as(&mut editable, "result.pcraft", &bytes, Some("pcraft"), None).unwrap();
++            let LayerContent::Smart(second) = &editable.active().unwrap().doc.layers[index].content else { panic!("re-apply must remain editable") };
++            assert_eq!(second.smart_filters.len(), 2, "{ext}");
++            if ext == "pcraft" {
++                assert_eq!(second.source, first.source, "native delivery must preserve the original embedded source bytes");
++                assert_eq!(second.contents_id, first.contents_id);
++            }
++        }
++    }
++
++    #[test]
 +    fn native_result_retains_nested_editable_layers_and_settings() {
 +        let mut session = Session::new();
 +        session.execute("file.new", json!({"width":8,"height":8,"background":"white"})).unwrap();
@@ -1010,10 +1082,10 @@ index 0000000..f547e9e
 +}
 diff --git a/apps/photocraft/src/actionjson/adjust.rs b/apps/photocraft/src/actionjson/adjust.rs
 new file mode 100644
-index 0000000..c75fdb5
+index 0000000..56fb7cf
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/adjust.rs
-@@ -0,0 +1,482 @@
+@@ -0,0 +1,652 @@
 +//! Native commands for Photoshop pixel adjustments and layer translation.
 +use photocraft_engine::{EngineError, Result, Session};
 +use serde_json::{Value, json};
@@ -1124,13 +1196,26 @@ index 0000000..c75fdb5
 +        return Err(invalid("offset", "background fill requires an 8-bit RGB workspace"));
 +    }
 +    let id = state.active_layer.ok_or_else(|| invalid("offset", "no active pixel layer"))?;
++    let layer = state.doc.layer(id).ok_or(EngineError::NoLayer(id))?;
++    if matches!(layer.content, photocraft_doc::LayerContent::Smart(_)) {
++        // Smart objects use the native editable Offset filter. Its background option means
++        // transparent on a smart layer, matching the engine's PSD Offset mapping:
++        // https://github.com/storytold/photocraft/pull/6305
++        if layer.locks.transparency {
++            return Err(invalid("offset", "the active layer has locked pixels or transparency"));
++        }
++        return session.execute("filter.other.offset", json!({"horizontal":dx,"vertical":dy,"undefinedAreas":"transparent"}));
++    }
 +    let background = session.tools.background;
 +    session.edit("Offset", |doc, _| {
 +        let layer = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
 +        if layer.locks.pixels || layer.locks.transparency {
 +            return Err(invalid("offset", "the active layer has locked pixels or transparency"));
 +        }
-+        let pixels = layer.surface_mut().ok_or_else(|| invalid("offset", "the active layer is not a pixel layer"))?;
++        let (article, kind) = (layer.content.article(), layer.content.kind_name());
++        let pixels = layer
++            .surface_mut()
++            .ok_or_else(|| invalid("offset", &format!("the active layer is {article} {kind} layer; offset requires a pixel layer or smart object")))?;
 +        let bounds = pixels.content_bounds();
 +        let (width, height) = (i64::from(bounds.width()), i64::from(bounds.height()));
 +        let channels = pixels.channels();
@@ -1445,11 +1530,13 @@ index 0000000..c75fdb5
 +        let before = pixels(session);
 +        let original = session.active().unwrap().doc.clone();
 +        let active = session.active().unwrap().active_layer;
++        let history = session.active().unwrap().history.past_len();
 +        let error = execute(session, descriptor).unwrap_err().to_string();
 +        assert!(error.contains(context), "{error}");
 +        assert_eq!(pixels(session), before, "a rejected descriptor must not edit pixels");
 +        assert!(std::sync::Arc::ptr_eq(&original, &session.active().unwrap().doc), "a rejected descriptor must not create a document revision");
 +        assert_eq!(session.active().unwrap().active_layer, active);
++        assert_eq!(session.active().unwrap().history.past_len(), history, "a rejected descriptor must not add an undo step");
 +    }
 +
 +    #[test]
@@ -1492,8 +1579,163 @@ index 0000000..c75fdb5
 +        session.execute("select.all", json!({})).unwrap();
 +        rejected(&mut session, &offset(), "pixel selection");
 +        session.execute("select.deselect", json!({})).unwrap();
-+        session.execute("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
-+        rejected(&mut session, &offset(), "not a pixel layer");
++        session.execute("layer.groupLayers", json!({})).unwrap();
++        rejected(&mut session, &offset(), "Group");
++
++        for lock in ["pixels", "transparency", "all"] {
++            let mut session = source();
++            session.execute("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
++            session
++                .edit("Own locked smart object", |doc, active| {
++                    assert!(doc.layer_mut(active.unwrap()).unwrap().locks.set(lock, true));
++                    Ok(())
++                })
++                .unwrap();
++            rejected(&mut session, &offset(), "locked");
++        }
++        let mut session = source();
++        let mut overflow = offset();
++        overflow["horizontal"] = json!(i64::from(i32::MAX) + 1);
++        rejected(&mut session, &overflow, "offset.horizontal");
++        let mut unsupported_fill = offset();
++        unsupported_fill["fill"] = json!({"_enum":"fillMode","_value":"unknown"});
++        rejected(&mut session, &unsupported_fill, "offset.fill");
++    }
++
++    fn smart(session: &Session) -> &photocraft_doc::SmartObject {
++        let state = session.active().unwrap();
++        match &state.doc.layer(state.active_layer.unwrap()).unwrap().content {
++            photocraft_doc::LayerContent::Smart(smart) => smart,
++            _ => panic!("the offset must preserve the smart object"),
++        }
++    }
++
++    #[test]
++    fn raster_offset_retains_its_background_fill_pixels_and_channel_layout() {
++        for alpha in [false, true] {
++            for (dx, dy) in [(1_i32, -1_i32), (-1, 1), (0, 0), (i32::MIN, i32::MAX)] {
++                let mut session = source();
++                session.tools.background = [0.2, 0.4, 0.6, 0.8];
++                let id = session.active().unwrap().active_layer.unwrap();
++                session
++                    .edit("Own offset RGB or RGBA pixels", |doc, _| {
++                        let bounds = doc.bounds();
++                        let layer = doc.layer_mut(id).unwrap();
++                        let original = layer.surface().unwrap();
++                        let format = photocraft_color::PixelFormat::new(photocraft_color::ColorMode::Rgb, photocraft_color::SampleType::U8, alpha);
++                        let mut raster = photocraft_raster::Surface::new(format);
++                        let mut samples = Vec::new();
++                        for y in bounds.y0..bounds.y1 {
++                            for x in bounds.x0..bounds.x1 {
++                                let rgba = original.rgba(x, y);
++                                samples.extend(photocraft_raster::from_rgba(&format, rgba));
++                            }
++                        }
++                        raster.write_region(bounds, &samples);
++                        layer.content = photocraft_doc::LayerContent::Raster(raster);
++                        Ok(())
++                    })
++                    .unwrap();
++                let before = session.active().unwrap().doc.layer(id).unwrap().surface().unwrap().clone();
++                let bounds = before.content_bounds();
++                let background = photocraft_raster::from_rgba(&before.format(), session.tools.background);
++                let mut expected = Vec::new();
++                for y in bounds.y0..bounds.y1 {
++                    for x in bounds.x0..bounds.x1 {
++                        let (sx, sy) = (i64::from(x) - i64::from(dx), i64::from(y) - i64::from(dy));
++                        if sx >= i64::from(bounds.x0) && sx < i64::from(bounds.x1) && sy >= i64::from(bounds.y0) && sy < i64::from(bounds.y1) {
++                            expected.extend(before.pixel(sx as i32, sy as i32));
++                        } else {
++                            expected.extend_from_slice(&background);
++                        }
++                    }
++                }
++                let mut descriptor = offset();
++                descriptor["horizontal"] = json!(dx);
++                descriptor["vertical"] = json!(dy);
++                execute(&mut session, &descriptor).unwrap();
++                let actual = session.active().unwrap().doc.layer(id).unwrap().surface().unwrap();
++                assert_eq!(actual.format(), before.format());
++                // Quantize the independently computed expectation through the same native storage.
++                let mut expected_surface = photocraft_raster::Surface::new(before.format());
++                expected_surface.write_region(bounds, &expected);
++                assert_eq!(actual.read_region(bounds), expected_surface.read_region(bounds), "{alpha}: {dx}/{dy}");
++            }
++        }
++    }
++
++    #[test]
++    fn smart_offset_preserves_source_placement_filter_stack_and_one_undoable_edit() {
++        // Original generated swatches, encoded by our Smart Object command. Both signs,
++        // identity and an out-of-bounds source exercise the native integer edge mapping.
++        for (dx, dy) in [(1_i32, -1_i32), (-1, 1), (0, 0), (i32::MIN, i32::MAX)] {
++            let mut session = source();
++            session.execute("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
++            session.execute("filter.stylize.solarize", json!({})).unwrap();
++            session.execute("edit.transform", json!({"dx":1,"dy":1,"interpolation":"nearest"})).unwrap();
++            let before = session.active().unwrap().doc.clone();
++            let before_pixels = pixels(&session);
++            let original = smart(&session).clone();
++            let frame = before.bounds();
++            let extent = frame.union(&original.cache.as_ref().unwrap().content_bounds());
++            let active = session.active().unwrap().active_layer;
++            let selected = session.active().unwrap().selected_layers().to_vec();
++            let history = session.active().unwrap().history.past_len();
++            let mut descriptor = offset();
++            descriptor["horizontal"] = json!(dx);
++            descriptor["vertical"] = json!(dy);
++            execute(&mut session, &descriptor).unwrap();
++
++            let current = smart(&session);
++            assert_eq!(current.contents_id, original.contents_id);
++            assert_eq!(current.source, original.source, "offset must retain the editable embedded source bytes");
++            if let (photocraft_doc::SmartSource::Embedded { bytes: before, .. }, photocraft_doc::SmartSource::Embedded { bytes: after, .. }) =
++                (&original.source, &current.source)
++            {
++                assert!(std::sync::Arc::ptr_eq(before, after), "offset must not replace or re-encode the embedded source");
++            } else {
++                panic!("the own generated source must stay embedded");
++            }
++            assert_eq!(current.transform, original.transform);
++            assert_eq!(current.smart_filters.len(), original.smart_filters.len() + 1);
++            assert_eq!(current.smart_filters[..original.smart_filters.len()], original.smart_filters);
++            assert_eq!(current.smart_filters.last().unwrap().command, "filter.other.offset");
++            assert_eq!(current.smart_filters.last().unwrap().params, json!({"horizontal":dx,"vertical":dy,"undefinedAreas":"transparent"}));
++            let actual = current.cache.as_ref().unwrap();
++            for y in extent.y0..extent.y1 {
++                for x in extent.x0..extent.x1 {
++                    let (sx, sy) = (i64::from(x) - i64::from(dx), i64::from(y) - i64::from(dy));
++                    // Native Offset edits the canvas frame, retaining off-canvas cached pixels.
++                    let expected = if x < frame.x0 || x >= frame.x1 || y < frame.y0 || y >= frame.y1 {
++                        original.cache.as_ref().unwrap().rgba(x, y)
++                    } else if sx >= i64::from(frame.x0) && sx < i64::from(frame.x1) && sy >= i64::from(frame.y0) && sy < i64::from(frame.y1) {
++                        original.cache.as_ref().unwrap().rgba(sx as i32, sy as i32)
++                    } else {
++                        [0.0; 4]
++                    };
++                    let observed = actual.rgba(x, y);
++                    for c in 0..4 {
++                        assert!((observed[c] - expected[c]).abs() < 1.0 / 255.0, "{dx}/{dy} at {x}/{y} channel {c}: {observed:?} != {expected:?}");
++                    }
++                }
++            }
++            let after = session.active().unwrap().doc.clone();
++            let after_pixels = pixels(&session);
++            if (dx, dy) == (0, 0) {
++                assert_eq!(after_pixels, before_pixels, "zero offset must preserve the rendered image");
++            } else {
++                assert_ne!(after_pixels, before_pixels, "the smart offset must change the rendered image");
++            }
++            assert_eq!(session.active().unwrap().active_layer, active);
++            assert_eq!(session.active().unwrap().selected_layers(), selected);
++            assert_eq!(session.active().unwrap().history.past_len(), history + 1);
++            assert!(session.undo());
++            assert_eq!(session.active().unwrap().doc.layers, before.layers);
++            assert_eq!(pixels(&session), before_pixels);
++            assert!(session.redo());
++            assert_eq!(session.active().unwrap().doc.layers, after.layers);
++            assert_eq!(pixels(&session), after_pixels);
++        }
 +    }
 +}
 diff --git a/apps/photocraft/src/actionjson/assets.rs b/apps/photocraft/src/actionjson/assets.rs

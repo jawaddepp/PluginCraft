@@ -20,28 +20,71 @@ private struct PatchManifest: Decodable, Sendable {
 private struct InPlacePatch: Sendable {
     private static let bundleID = "ai.storyteller.photocraft"
     private static let marker = "PluginCraftInPlacePatch"
+    private static let originalHashMarker = "PluginCraftOriginalExecutableSHA256"
     private static let transactionMarker = ".plugincraft-transaction"
     private static let originalRequirement =
         #"=anchor apple generic and identifier "ai.storyteller.photocraft" and certificate leaf[subject.OU] = "DJ6XS33FX8""#
-    private let resources: URL
-    private let manifest: PatchManifest
+    private let resources: URL?
+    private let manifest: PatchManifest?
+    private let stockVersion: String
+    private let originalExecutableSHA256: String?
     let app: URL
 
     init(app: URL, resources: URL) throws {
         self.app = app.resolvingSymlinksInPath().standardizedFileURL
         self.resources = resources
-        manifest = try JSONDecoder().decode(PatchManifest.self, from: Data(contentsOf: resources.appendingPathComponent("PatchManifest.json")))
+        let manifest = try JSONDecoder().decode(PatchManifest.self, from: Data(contentsOf: resources.appendingPathComponent("PatchManifest.json")))
         let versionParts = manifest.stockVersion.split(separator: ".", omittingEmptySubsequences: false)
         guard manifest.formatVersion == 1, manifest.architecture == "arm64", versionParts.count == 3,
               versionParts.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }) else {
             throw PatchFailure("This PluginCraft patch package is unsupported.")
         }
+        self.manifest = manifest
+        stockVersion = manifest.stockVersion
+        originalExecutableSHA256 = manifest.stockExecutableSHA256
+    }
+
+    /// Restoring uses the signed backup beside the selected app, including backups made by
+    /// older patchers. It must work offline without finding or downloading another payload.
+    init(restoring app: URL) throws {
+        self.app = app.resolvingSymlinksInPath().standardizedFileURL
+        resources = nil
+        manifest = nil
+        let selected = try Self.selection(self.app)
+        stockVersion = selected.version
+        let bytes = try Data(contentsOf: self.app.appendingPathComponent("Contents/Info.plist"))
+        let info = try PropertyListSerialization.propertyList(from: bytes, format: nil) as? [String: Any]
+        let originalHash: String?
+        if let marker = info?[Self.originalHashMarker] {
+            guard let hash = marker as? String, hash.count == 64,
+                  hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+                throw PatchFailure("The original PhotoCraft fingerprint in this patched app is invalid.")
+            }
+            originalHash = hash
+        } else {
+            originalHash = nil
+        }
+        originalExecutableSHA256 = originalHash
+    }
+
+    static func selection(_ app: URL) throws -> (version: String, patched: Bool) {
+        let bytes = try Data(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
+        guard let info = try PropertyListSerialization.propertyList(from: bytes, format: nil) as? [String: Any],
+              info["CFBundleIdentifier"] as? String == bundleID,
+              let version = info["CFBundleShortVersionString"] as? String else {
+            throw PatchFailure("Choose the official PhotoCraft.app.")
+        }
+        let parts = version.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }) else {
+            throw PatchFailure("PhotoCraft has an unreadable version number.")
+        }
+        return (version, info[marker] as? Int == 1)
     }
 
     var backupFolder: URL {
         // Preserve the original location for older patchers. A newer official app can
         // replace a patched bundle, leaving its previous signed backup beside it.
-        let versionSuffix = manifest.stockVersion == "0.23.1" ? "" : "-v\(manifest.stockVersion)"
+        let versionSuffix = stockVersion == "0.23.1" ? "" : "-v\(stockVersion)"
         return parent.appendingPathComponent(".\(app.lastPathComponent).plugincraft-backup\(versionSuffix)")
     }
 
@@ -64,6 +107,7 @@ private struct InPlacePatch: Sendable {
     }
 
     private func applyLocked() throws {
+        guard let manifest, let resources else { throw PatchFailure("Select a matching patch before applying it.") }
         try validateOriginal(app)
         try recoverInterruptedBackup()
         cleanAbandonedStages()
@@ -91,6 +135,7 @@ private struct InPlacePatch: Sendable {
 
         let frameworks = stagedApp.appendingPathComponent("Contents/Frameworks")
         try fileManager.createDirectory(at: frameworks, withIntermediateDirectories: true)
+        try normalizeResourceDirectory(frameworks)
         let library = frameworks.appendingPathComponent("libPluginCraftHost.dylib")
         let bundleResources = stagedApp.appendingPathComponent("Contents/Resources")
         try copyResource("libPluginCraftHost.dylib", to: library)
@@ -103,6 +148,7 @@ private struct InPlacePatch: Sendable {
         editedInfo["CFBundleExecutable"] = "PluginCraftLaunch"
         editedInfo["LSMinimumSystemVersion"] = "13.0"
         editedInfo[Self.marker] = 1
+        editedInfo[Self.originalHashMarker] = manifest.stockExecutableSHA256
         let serialized = try PropertyListSerialization.data(fromPropertyList: editedInfo, format: .xml, options: 0)
         try serialized.write(to: stagedApp.appendingPathComponent("Contents/Info.plist"), options: .atomic)
 
@@ -130,7 +176,7 @@ private struct InPlacePatch: Sendable {
             try recoverInterruptedBackup()
             return
         }
-        guard try info(at: app)["CFBundleShortVersionString"] as? String == manifest.stockVersion else {
+        guard try info(at: app)["CFBundleShortVersionString"] as? String == stockVersion else {
             throw PatchFailure("Use the PluginCraft patcher for this installed PhotoCraft version to restore it.")
         }
         guard let entries = try transactionEntries(backupFolder),
@@ -242,8 +288,13 @@ private struct InPlacePatch: Sendable {
     #endif
 
     func checkNotRunning() throws {
+        try Self.checkNotRunning(app)
+    }
+
+    static func checkNotRunning(_ app: URL) throws {
+        let path = app.resolvingSymlinksInPath().standardizedFileURL.path
         let running = NSWorkspace.shared.runningApplications.contains {
-            $0.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == app.path && !$0.isTerminated
+            $0.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == path && !$0.isTerminated
         }
         guard !running else { throw PatchFailure("Save your work and quit PhotoCraft before continuing.") }
     }
@@ -274,11 +325,13 @@ private struct InPlacePatch: Sendable {
     private func validateOriginal(_ bundle: URL) throws {
         let originalInfo = try info(at: bundle)
         guard originalInfo["CFBundleIdentifier"] as? String == Self.bundleID,
-              originalInfo["CFBundleShortVersionString"] as? String == manifest.stockVersion,
+              originalInfo["CFBundleShortVersionString"] as? String == stockVersion,
               originalInfo["CFBundleExecutable"] as? String == "PhotoCraft",
-              originalInfo[Self.marker] == nil,
-              try sha256(executable(at: bundle)) == manifest.stockExecutableSHA256 else {
-            throw PatchFailure("This patch supports the exact official PhotoCraft \(manifest.stockVersion) macOS build.")
+              originalInfo[Self.marker] == nil else {
+            throw PatchFailure("This patch supports the exact official PhotoCraft \(stockVersion) macOS build.")
+        }
+        if let originalExecutableSHA256, try sha256(executable(at: bundle)) != originalExecutableSHA256 {
+            throw PatchFailure("The official PhotoCraft \(stockVersion) executable does not match the verified patch fingerprint.")
         }
         try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R", Self.originalRequirement, bundle.path])
     }
@@ -292,7 +345,36 @@ private struct InPlacePatch: Sendable {
     }
 
     private func copyResource(_ name: String, to destination: URL) throws {
+        guard let resources else { throw PatchFailure("The matching PluginCraft resources are unavailable.") }
         try FileManager.default.copyItem(at: resources.appendingPathComponent(name), to: destination)
+        // Download staging stays private. Installed app resources must also be readable
+        // by another account using a shared /Applications copy, as bundled payloads are.
+        if name == "PanelRuntime" {
+            try normalizeResourceDirectory(destination)
+            for script in try FileManager.default.contentsOfDirectory(atPath: destination.path) {
+                try normalizeResource(destination.appendingPathComponent(script))
+            }
+        } else {
+            try normalizeResource(destination)
+        }
+    }
+
+    private func normalizeResourceDirectory(_ directory: URL) throws {
+        let fd = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw PatchFailure("A PluginCraft resource directory is invalid.") }
+        defer { Darwin.close(fd) }
+        guard fchmod(fd, mode_t(0o755)) == 0 else { throw currentPOSIXError() }
+    }
+
+    private func normalizeResource(_ file: URL) throws {
+        let fd = Darwin.open(file.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw PatchFailure("A PluginCraft resource is not a regular file.") }
+        defer { Darwin.close(fd) }
+        var status = stat()
+        guard fstat(fd, &status) == 0, status.st_mode & S_IFMT == S_IFREG else {
+            throw PatchFailure("A PluginCraft resource is not a regular file.")
+        }
+        guard fchmod(fd, mode_t(0o644)) == 0 else { throw currentPOSIXError() }
     }
 
     private func sha256(_ file: URL) throws -> String {
@@ -322,10 +404,23 @@ private struct InPlacePatch: Sendable {
 
 @MainActor
 private final class PatcherGUI: NSObject, NSApplicationDelegate {
+    private var operation: Task<Void, Never>?
+    private var progressWindow: NSWindow?
+    private var progressLabel: NSTextField?
+    private var byteLabel: NSTextField?
+    private var progressBar: NSProgressIndicator?
+    private var cancelButton: NSButton?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.activate(ignoringOtherApps: true)
         let defaultApp = URL(fileURLWithPath: "/Applications/PhotoCraft.app")
         choose(FileManager.default.fileExists(atPath: defaultApp.path) ? defaultApp : pickApp())
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard operation != nil else { return .terminateNow }
+        if cancelButton?.isEnabled == true { cancelLookup() }
+        return .terminateCancel
     }
 
     private func pickApp() -> URL? {
@@ -340,56 +435,136 @@ private final class PatcherGUI: NSObject, NSApplicationDelegate {
     private func choose(_ app: URL?) {
         guard let app, let resources = Bundle.main.resourceURL else { NSApp.terminate(nil); return }
         do {
-            let patch = try InPlacePatch(app: app, resources: resources)
-            let restoring = try patch.isPatched()
+            let selected = try InPlacePatch.selection(app)
             let confirmation = NSAlert()
-            confirmation.messageText = restoring ? "Restore official PhotoCraft?" : "Patch your installed PhotoCraft?"
-            confirmation.informativeText = restoring
-                ? "\(patch.app.path)\n\nPluginCraft will restore the original signed app from its backup."
-                : "\(patch.app.path)\n\nPluginCraft will keep a backup and add the CCX panel host to this copy. The modified app will use a local signature."
-            confirmation.addButton(withTitle: restoring ? "Restore" : "Apply Patch")
+            confirmation.messageText = selected.patched ? "Restore official PhotoCraft?" : "Add PluginCraft to PhotoCraft \(selected.version)?"
+            confirmation.informativeText = selected.patched
+                ? "\(app.path)\n\nRestore the original signed app from its backup. An internet connection is unnecessary."
+                : "\(app.path)\n\nPluginCraft selects the verified patch for this exact build automatically. If needed, it downloads compatible support from GitHub. The original app is kept as a backup."
+            confirmation.addButton(withTitle: selected.patched ? "Restore" : "Apply Patch")
             confirmation.addButton(withTitle: "Cancel")
             confirmation.addButton(withTitle: "Choose App…")
             let response = confirmation.runModal()
             if response == .alertThirdButtonReturn { choose(pickApp()); return }
             guard response == .alertFirstButtonReturn else { NSApp.terminate(nil); return }
-            try patch.checkNotRunning()
-            perform(patch, restoring: restoring)
+            perform(app, resources: resources, restoring: selected.patched)
         } catch {
-            NSAlert(error: error).runModal()
-            NSApp.terminate(nil)
+            showFailure(error, app: app, resources: resources, restoring: false)
         }
     }
 
-    private func perform(_ patch: InPlacePatch, restoring: Bool) {
-        let progress = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 350, height: 80), styleMask: [.titled], backing: .buffered, defer: false)
-        progress.title = "PluginCraft"
-        let indicator = NSProgressIndicator(frame: NSRect(x: 20, y: 28, width: 24, height: 24))
-        indicator.style = .spinning
-        indicator.startAnimation(nil)
-        let label = NSTextField(labelWithString: restoring ? "Restoring PhotoCraft…" : "Verifying and patching PhotoCraft…")
-        label.frame = NSRect(x: 56, y: 28, width: 275, height: 22)
-        progress.contentView?.addSubview(indicator)
-        progress.contentView?.addSubview(label)
-        progress.center()
-        progress.makeKeyAndOrderFront(nil)
-        Task { @MainActor in
-            let result = await Task.detached {
-                Result { if restoring { try patch.restore() } else { try patch.apply() } }
-            }.value
-            progress.orderOut(nil)
+    @objc private func cancelLookup() {
+        operation?.cancel()
+        cancelButton?.isEnabled = false
+        progressLabel?.stringValue = "Cancelling download…"
+    }
+
+    private func showProgress(restoring: Bool) {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 470, height: 154), styleMask: [.titled], backing: .buffered, defer: false)
+        window.title = "PluginCraft"
+        let label = NSTextField(wrappingLabelWithString: restoring ? "Restoring the original PhotoCraft…" : "Checking PhotoCraft compatibility…")
+        label.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
+        let details = NSTextField(labelWithString: restoring ? "Your signed backup stays on this Mac." : "Selecting support for your installed version.")
+        details.textColor = .secondaryLabelColor
+        let bar = NSProgressIndicator()
+        bar.style = .bar
+        bar.isIndeterminate = true
+        bar.startAnimation(nil)
+        let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelLookup))
+        cancel.keyEquivalent = "\u{1b}"
+        cancel.isEnabled = !restoring
+        for view in [label, details, bar, cancel] { view.translatesAutoresizingMaskIntoConstraints = false; window.contentView?.addSubview(view) }
+        guard let content = window.contentView else { return }
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
+            label.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
+            label.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
+            details.leadingAnchor.constraint(equalTo: label.leadingAnchor),
+            details.trailingAnchor.constraint(equalTo: label.trailingAnchor),
+            details.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 8),
+            bar.leadingAnchor.constraint(equalTo: label.leadingAnchor),
+            bar.trailingAnchor.constraint(equalTo: label.trailingAnchor),
+            bar.topAnchor.constraint(equalTo: details.bottomAnchor, constant: 12),
+            cancel.trailingAnchor.constraint(equalTo: label.trailingAnchor),
+            cancel.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16)
+        ])
+        progressWindow = window; progressLabel = label; byteLabel = details; progressBar = bar; cancelButton = cancel
+        window.center(); window.makeKeyAndOrderFront(nil)
+    }
+
+    private func updateProgress(_ progress: PatchResolutionProgress) {
+        guard cancelButton?.isEnabled == true else { return }
+        progressLabel?.stringValue = progress.stage
+        if let completed = progress.completedBytes, let total = progress.totalBytes, total > 0 {
+            progressBar?.isIndeterminate = false
+            progressBar?.maxValue = Double(total)
+            progressBar?.doubleValue = Double(completed)
+            byteLabel?.stringValue = "\(ByteCountFormatter.string(fromByteCount: completed, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))"
+        } else {
+            progressBar?.isIndeterminate = true
+            progressBar?.startAnimation(nil)
+            byteLabel?.stringValue = "PhotoCraft remains unchanged while support is prepared."
+        }
+    }
+
+    private func perform(_ app: URL, resources: URL, restoring: Bool) {
+        showProgress(restoring: restoring)
+        operation = Task { @MainActor [self] in
+            var downloaded: URL?
+            let result: Result<Void, Error>
+            do {
+                try InPlacePatch.checkNotRunning(app)
+                if restoring {
+                    let patch = try InPlacePatch(restoring: app)
+                    try await Task.detached { try patch.restore() }.value
+                } else {
+                    let resolved = try await PatchResolver.resolve(app: app, bundledResources: resources) { [weak self] progress in
+                        await self?.updateProgress(progress)
+                    }
+                    downloaded = resolved.temporaryDirectory
+                    try Task.checkCancellation()
+                    let patch = try InPlacePatch(app: app, resources: resolved.resources)
+                    try patch.checkNotRunning()
+                    cancelButton?.isEnabled = false
+                    progressLabel?.stringValue = "Verifying and applying PluginCraft…"
+                    byteLabel?.stringValue = "Keeping the original app as a recoverable backup."
+                    progressBar?.isIndeterminate = true; progressBar?.startAnimation(nil)
+                    try await Task.detached { try patch.apply() }.value
+                }
+                result = .success(())
+            } catch { result = .failure(error) }
+            if let downloaded { try? FileManager.default.removeItem(at: downloaded) }
+            progressWindow?.orderOut(nil)
+            progressWindow = nil; progressLabel = nil; byteLabel = nil; progressBar = nil; cancelButton = nil; operation = nil
             switch result {
-            case .failure(let error): NSAlert(error: error).runModal()
+            case .failure(let error) where error is CancellationError:
+                choose(app)
+            case .failure(let error):
+                showFailure(error, app: app, resources: resources, restoring: restoring)
             case .success:
                 let alert = NSAlert()
                 alert.messageText = restoring ? "PhotoCraft restored" : "PhotoCraft patched"
                 alert.informativeText = restoring ? "The original signed PhotoCraft app is back in place." :
-                    "In PhotoCraft, choose Filter → Plug-ins → Open Photoshop CCX…"
+                    "In PhotoCraft, choose Filter → Plug-ins → Open Photoshop CCX…\n\nKeep this patcher: it checks compatible support when PhotoCraft changes."
                 alert.addButton(withTitle: "Open PhotoCraft")
                 alert.addButton(withTitle: "Done")
-                if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(patch.app) }
+                if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(app) }
+                NSApp.terminate(nil)
             }
-            NSApp.terminate(nil)
+        }
+    }
+
+    private func showFailure(_ error: Error, app: URL, resources: URL, restoring: Bool) {
+        let alert = NSAlert()
+        alert.messageText = restoring ? "Could not restore PhotoCraft" : "Could not complete the patch"
+        alert.informativeText = error.localizedDescription
+        alert.addButton(withTitle: "Try Again")
+        alert.addButton(withTitle: "Choose App…")
+        alert.addButton(withTitle: "Cancel")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: choose(app)
+        case .alertSecondButtonReturn: choose(pickApp())
+        default: NSApp.terminate(nil)
         }
     }
 }
@@ -399,6 +574,15 @@ private enum PatcherMain {
     @MainActor static func main() {
         #if PATCHER_TESTING
         let arguments = CommandLine.arguments
+        if arguments.count == 3, arguments[1] == "restore-any" {
+            do {
+                try InPlacePatch(restoring: URL(fileURLWithPath: arguments[2])).restore()
+                return
+            } catch {
+                FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
+                exit(1)
+            }
+        }
         if arguments.count == 4 {
             do {
                 let patch = try InPlacePatch(app: URL(fileURLWithPath: arguments[2]), resources: URL(fileURLWithPath: arguments[3]))

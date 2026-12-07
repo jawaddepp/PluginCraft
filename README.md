@@ -4,21 +4,23 @@ PluginCraft runs supported Photoshop UXP commands and HTML panels directly from 
 
 ## Quick start on macOS
 
-1. Download the patcher ZIP for the exact official PhotoCraft version installed on your Mac. Use the [latest PluginCraft release](https://github.com/jawaddepp/PluginCraft/releases/latest) for PhotoCraft 0.24.1 or [PluginCraft v0.4.13](https://github.com/jawaddepp/PluginCraft/releases/tag/v0.4.13) for PhotoCraft 0.23.1. Unzip the download on an Apple silicon Mac with macOS 13 or newer.
-2. Save your work and quit **PhotoCraft**. Open **PhotoCraft PluginCraft Patcher** and click **Apply Patch**. The patcher uses the installed `/Applications/PhotoCraft.app` by default. Use **Choose App…** to select another copy in a folder you can write to.
+1. Download `PluginCraft-v0.4.18-Patcher-arm64.zip` from the [latest PluginCraft release](https://github.com/jawaddepp/PluginCraft/releases/latest). Unzip it on an Apple silicon Mac with macOS 13 or newer. Keep this patcher: it can find compatible support for other official PhotoCraft versions automatically.
+2. Save your work and quit **PhotoCraft**. Open **PhotoCraft PluginCraft Patcher** and click **Apply Patch**. It detects the exact installed build and uses its bundled support or downloads a matching verified package from PluginCraft's GitHub releases. You can cancel preparation before patching begins. The default target is `/Applications/PhotoCraft.app`; use **Choose App…** for another copy in a folder you can write to.
 3. Open **PhotoCraft** at its usual location. Its icon, bundle ID, and settings are preserved. If **Allow Agent Control** is disabled in PhotoCraft under **Preferences → Integrations**, enable it and relaunch PhotoCraft to use PluginCraft.
 
-The patcher includes a binary delta and the PluginCraft files. It verifies the official app and keeps the original bundle in a hidden backup folder next to it. To undo the patch, quit PhotoCraft, open the patcher again, select the same app, and click **Restore**. Restore before applying an official PhotoCraft update. Patching a newer PhotoCraft build requires a matching patch.
+The patcher verifies the official app and keeps the original bundle in a hidden backup folder next to it. To undo the patch, quit PhotoCraft, open the patcher again, select the same app, and click **Restore**. Restore works offline, including with backups made by earlier patchers. Restore before applying an official PhotoCraft update.
 
 To update PluginCraft on the same PhotoCraft version, quit PhotoCraft and open the new patcher. Click **Restore** and **Done**. Open the new patcher again and click **Apply Patch** to install the update.
 
-If you've already updated PhotoCraft itself, quit it and click **Apply Patch** in the patcher for the new version. PhotoCraft 0.24.1 uses its own backup folder and preserves the earlier PhotoCraft 0.23.1 backup.
+If you've already updated PhotoCraft itself, quit it and open the same patcher. It looks for support matching the new version and executable fingerprint. Each PhotoCraft version has its own backup folder, preserving earlier backups. If support has not passed qualification yet, the patcher explains this and leaves the app unchanged. The small universal download retrieves support online. Larger version-labelled downloads bundle one payload for offline installation and can fetch support for other versions through the same interface.
+
+Compatibility releases are prepared by a scheduled build workflow. It merges a new official source release into the reviewed integration, builds it, and requires automated worker, bridge, installer recovery, signature, and package checks before publication. Source conflicts or failed checks stop publication and can require maintenance. A qualified payload is still required for each build; the universal interface does not guarantee compatibility with an unreleased version.
 
 Terminal, Xcode, and Rust are unnecessary for the graphical patcher. The patcher and modified app use local signatures. If macOS blocks either one and you trust the download, use **System Settings → Privacy & Security → Open Anyway** after the initial open attempt. Restoring puts the original Developer ID–signed app back in place. The release page includes `SHA256SUMS.txt`. [Apple’s first-open instructions](https://support.apple.com/en-us/102445)
 
 ### Export for social media and the web
 
-In patched PhotoCraft 0.24.1, choose **File → Export → Export for Social & Web…**. This built-in tool exports the complete visible project, including groups and effects. It prepares a separate snapshot and keeps the document, its layers, selection, history, and saved path unchanged.
+In patched PhotoCraft, choose **File → Export → Export for Social & Web…**. This built-in tool exports the complete visible project, including groups and effects. It prepares a separate snapshot and keeps the document, its layers, selection, history, and saved path unchanged.
 
 1. Choose a destination and placement: Instagram, Facebook, Telegram, or Web. Check the pixel dimensions and choose padding, a centre crop, or fitting the complete image. Upscaling is off by default.
 2. Choose **Lossless** for PNG or lossless WebP, or **Smaller file** for a smaller JPEG or WebP. Check **Before compression** and **Exported image** to compare the prepared image with a decoded copy of the actual export. The displayed file size is the encoded file's byte count. Large comparison previews are labelled as reduced previews.
@@ -46,7 +48,7 @@ The exporter uses PhotoCraft's native PNG, JPEG and WebP encoders. It does not r
 3. Build and launch. The first build needs internet access and can take several minutes.
 
    ```sh
-   ./install-native.sh --version 0.24.1
+   ./install-native.sh --version 0.24.2
    open "$HOME/Applications/PhotoCraft with PluginCraft.app"
    ```
 
@@ -65,15 +67,15 @@ For automatic subject selection on an opaque image, Rim Light uses Apple Vision 
 
 ### Check source-build compatibility
 
-Run `./install-native.sh --check` to compare your official PhotoCraft version with the supported patches. Pass `--app "/path/to/PhotoCraft.app"` to check a different official copy. Use `--version 0.23.1` or `--version 0.24.1` to build either supported version directly.
+Run `./install-native.sh --check` to compare your official PhotoCraft version with the bundled source patches. Pass `--app "/path/to/PhotoCraft.app"` to check a different official copy. The source registry pins PhotoCraft 0.23.1, 0.24.1, and 0.24.2 to immutable upstream commits and patch hashes. The graphical patcher also searches published compatibility releases.
 
 To update a separate source-built app, save your work, quit **PhotoCraft with PluginCraft**, and run the installer from the newer PluginCraft source.
 
 ### Build from a local PhotoCraft checkout
 
 ```sh
-git clone --depth 1 --branch v0.24.1 https://github.com/storytold/photocraft.git ../PhotoCraft-PluginCraft
-git -C ../PhotoCraft-PluginCraft apply --unidiff-zero "$PWD/NativeHost/PhotoCraft-v0.24.1.patch"
+git clone --depth 1 --branch v0.24.2 https://github.com/storytold/photocraft.git ../PhotoCraft-PluginCraft
+git -C ../PhotoCraft-PluginCraft apply --unidiff-zero "$PWD/NativeHost/PhotoCraft-v0.24.2.patch"
 ./build-native.sh ../PhotoCraft-PluginCraft
 open '.build/PhotoCraft with PluginCraft.app'
 ```
@@ -82,7 +84,7 @@ To package an in-place patch on Apple silicon, build the reference app above and
 
 ```sh
 xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macos13.0 -O \
-  NativeHost/InPlacePatcher.swift -o .build/PluginCraftPatcher
+  NativeHost/InPlacePatcher.swift NativeHost/PatchResolver.swift -lz -o .build/PluginCraftPatcher
 ./make-in-place-patch.sh /Applications/PhotoCraft.app \
   '.build/PhotoCraft with PluginCraft.app' .build/PluginCraftPatcher .build/patcher
 ```
@@ -151,6 +153,8 @@ Successful guarded native handoffs request one physical canvas paint, including 
 Adjustment compatibility validates noninteractive Action Manager metadata, brightness legacy mode, monochrome and RGB channel-mixer rows, and RGB/composite levels. Black & White accepts fractional RGB tint colours through the registered engine command without rounding them to hexadecimal bytes. Unsupported fields and workspace restrictions report the action and field rather than a generic adjustment failure. Regression checks use original synthetic images and descriptors; they do not establish support for every vendor preset.
 
 ActionJSON property reads return detached values. Preparing a preset by changing a returned settings object cannot alter the last successful settings or the workspace snapshot, including when Apply fails. The next successful delivery advances the cached settings.
+
+Background-filled Offset also works on editable Smart Objects in an 8-bit RGB workspace without a pixel selection. It adds a native Offset Smart Filter with transparent exposed edges and preserves the embedded source, placement, existing filters, and Undo/Redo. Native transfer and PSD saving retain the filter for a later Apply. Pixel layers keep their existing background-fill behavior. Unsupported layer kinds are named in the error.
 
 ActionJSON layer-name references search from the bottom of the visual stack, including inside groups. Cached property reads follow the same rule as native mutations, so an older preview with a duplicate name cannot intercept an update intended for a lower processing layer. Explicit layer IDs remain exact; PhotoCraft's native command-name lookup keeps its existing rules. This compatibility rule follows a [firsthand duplicate-name report on Adobe's developer forum](https://forums.creativeclouddeveloper.com/t/batchplay-select-layer-doesnt-work-when-multiple-layers-have-the-same-name/2416); extending the same visual order to nested groups is our consistent adapter policy.
 
