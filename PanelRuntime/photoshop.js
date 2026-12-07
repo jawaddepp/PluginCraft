@@ -5,7 +5,8 @@
     const { width, height } = job;
     const colorProfile = 'sRGB IEC61966-2.1';
     const documentID = 1;
-    const sourceID = 2;
+    const capturedSourceID = 2;
+    let sourceID = capturedSourceID;
     const canvas = rectangle(0, 0, width, height);
     const images = new WeakMap();
     const handles = new Map();
@@ -47,7 +48,9 @@
         globalThis.pluginCraftBindPackageFileTokens = resolver => { resolvePackageFileToken = resolver; };
     }
     let history = { id: 1, name: 'Open' };
-    let records = new Map([[sourceID, newLayer(job.layerName || 'Active layer', 'pixel')]]);
+    const capturedLayer = newLayer(job.layerName || 'Active layer', 'pixel');
+    let committedSource = capturedLayer;
+    let records = new Map([[sourceID, {...capturedLayer, children: []}]]);
 
     const notificationListeners = new Map();
     const pendingSelectionListeners = new Set();
@@ -75,6 +78,7 @@
             }
             const listeners = [...pendingSelectionListeners];
             pendingSelectionListeners.clear();
+            if (!records.has(sourceID)) return;
             for (const [index, listener] of listeners.entries()) {
                 // A preceding listener may itself start an Apply. Unserved listeners follow
                 // that turn rather than seeing metadata which it is about to replace.
@@ -92,12 +96,34 @@
         });
     }
     let editableLayer = job.editableLayer;
-    function setEditableLayer(metadata) {
+    function setSource(id, layer) {
+        sourceID = id;
+        committedSource = layer;
+        records = new Map([[id, {...layer, children: []}]]);
+        roots = [id];
+        selection = [id];
+    }
+
+    function setEditableLayer(metadata, doc) {
         editableLayer = metadata;
-        const layer = records.get(sourceID);
-        layer.kind = 'smartObject';
-        layer.name = metadata.name;
-        layer.actionProperties = metadata.generatorSettings == null ? {} : {generatorSettings: metadata.generatorSettings};
+        // Finish retains the active top-level Smart Object and begins the next worker on
+        // that exact result index. Carry its public identity across that handoff only.
+        const id = doc?.activeLayerID;
+        const result = doc?.layers.get(id);
+        const retained = doc?.id === documentID && result?.kind === 'smartObject' && result.parent === null;
+        if (retained && doc.handles.has(id)) handles.set(id, doc.handles.get(id));
+        const layer = retained ? result : committedSource;
+        const actionProperties = {...layer.actionProperties};
+        if (metadata.generatorSettings == null) delete actionProperties.generatorSettings;
+        else actionProperties.generatorSettings = metadata.generatorSettings;
+        setSource(retained ? id : sourceID, {...newLayer(metadata.name, 'smartObject'), ...layer,
+            kind: 'smartObject', name: metadata.name, actionProperties});
+        if (retained) {
+            // The native appearance belongs to the delivered result. Unqualified virtual
+            // pixel reads still composite the original capture with its own appearance.
+            records.get(id).captureAppearance = {visible: capturedLayer.visible, opacity: capturedLayer.opacity,
+                blendMode: capturedLayer.blendMode};
+        }
     }
     if (editableLayer) setEditableLayer(editableLayer);
 
@@ -149,7 +175,7 @@
         for (const child of layer.children.slice()) removeLayer(child);
         detach(id);
         records.delete(id);
-        if (!transaction) handles.delete(id);
+        if (!transaction && id !== capturedSourceID) handles.delete(id);
         selection = selection.filter(selected => selected !== id);
         if (!selection.length && roots.length) selection = [roots[0]];
     }
@@ -183,11 +209,11 @@
             const record = read();
             if (transaction) requireModal();
             if (nativeDocument(docID)) {
-                void runNativeBatch([{
-                    _obj: 'set', _target: [
-                        { _ref: 'layer', _id: id }, { _ref: 'document', _id: docID }
-                    ], to: { _obj: 'layer', [property]: actionValue }
-                }], {}).catch(() => {});
+                void nativeDocumentAction({ _obj: 'set', _target: [{ _ref: 'layer', _id: id }],
+                    to: { _obj: 'layer', [property]: actionValue }
+                }, docID).catch(() => {});
+            } else if (record.captureAppearance && Object.hasOwn(record.captureAppearance, property)) {
+                record.captureAppearance = {...record.captureAppearance, [property]: value};
             }
             record[property] = value;
         };
@@ -217,9 +243,7 @@
                 read();
                 if (transaction) requireModal();
                 if (nativeDocument(docID)) {
-                    await nativeDocumentAction({ _obj: 'delete', _target: [
-                        { _ref: 'layer', _id: id }, { _ref: 'document', _id: docID }
-                    ] });
+                    await nativeDocumentAction({ _obj: 'delete', _target: [{ _ref: 'layer', _id: id }] }, docID);
                 } else {
                     removeLayer(id);
                 }
@@ -271,9 +295,8 @@
                 if (current) {
                     if (layers.length !== 1) throw new Error('The native workspace requires one selected layer here.');
                     if (!current.layers.has(layers[0].id)) throw new Error('The requested layer is unavailable.');
-                    void runNativeBatch([{ _obj: 'select', _target: [
-                        { _ref: 'layer', _id: layers[0].id }, { _ref: 'document', _id: id }
-                    ], makeVisible: false }], {}).catch(() => {});
+                    void nativeDocumentAction({ _obj: 'select', _target: [{ _ref: 'layer', _id: layers[0].id }],
+                        makeVisible: false }, id).catch(() => {});
                     return;
                 }
                 const requested = layers.map(layer => layer.id);
@@ -284,7 +307,7 @@
             get historyStates() { getNative(); return [committedReadState()?.history ?? history]; },
             async save() {
                 requireActiveNativeDocument(id);
-                await nativeDocumentAction({ _obj: 'save' });
+                await nativeDocumentAction({ _obj: 'save' }, id);
             },
             async close(saveOptions) {
                 requireActiveNativeDocument(id);
@@ -293,14 +316,14 @@
                 }
                 const descriptor = { _obj: 'close' };
                 if (saveOptions === constants.SaveOptions.SAVECHANGES) descriptor.saving = actionEnum('yesNo', 'yes');
-                await nativeDocumentAction(descriptor);
+                await nativeDocumentAction(descriptor, id);
             },
             async createPixelLayer(options = {}) {
                 getNative();
                 if (transaction) requireModal();
                 if (getNative()) {
                     await nativeDocumentAction({ _obj: 'make', _target: [{ _ref: 'layer' }],
-                        using: { _obj: 'layer', name: options.name || 'Layer' } });
+                        using: { _obj: 'layer', name: options.name || 'Layer' } }, id);
                     return this.activeLayers[0];
                 }
                 return createLayer(options.name || 'Layer', 'pixel');
@@ -314,7 +337,7 @@
                     if (members.length) this.activeLayers = [layerHandle(members[0], id)];
                     await nativeDocumentAction({ _obj: 'make', _target: [{ _ref: 'layerSection' }],
                         from: { _ref: 'layer', ...actionEnum('ordinal', 'targetEnum') },
-                        using: { _obj: 'layerSection', name: options.name || 'Group' } });
+                        using: { _obj: 'layerSection', name: options.name || 'Group' } }, id);
                     return this.activeLayers[0];
                 }
                 for (const layer of members) state(layer);
@@ -429,6 +452,7 @@
         }
 
         doc.roots = layers.map(layer => addLayer(layer, null, 0));
+        doc.activeLayerID = doc.aliases.get(activeLayer);
         doc.selection = [...new Set([activeLayer, ...(snapshot.selectedLayers ?? [])])]
             .map(rawLayer => doc.aliases.get(rawLayer)).filter(layer => doc.layers.has(layer));
         workspace.activeID = id;
@@ -437,8 +461,9 @@
 
     function verifyCapturedSource(modal) {
         const source = records.get(sourceID);
-        if (modal.wrote || records.size !== 1 || !source || source.name !== (editableLayer?.name || job.layerName || 'Active layer') ||
-            !source.visible || source.opacity !== 100 || source.blendMode !== 'normal' || pixelSelection) {
+        if (modal.wrote || records.size !== 1 || !source || source.name !== committedSource.name ||
+            source.visible !== committedSource.visible || source.opacity !== committedSource.opacity ||
+            source.blendMode !== committedSource.blendMode || pixelSelection) {
             throw new Error('Start native Photoshop actions before editing the captured image in this modal operation.');
         }
     }
@@ -520,14 +545,37 @@
         return {descriptor: nativeDescriptor, ...(assetPath ? {assetPath} : {}), ...(assetFile ? {assetFile} : {})};
     }
 
-    function workspaceResult(result, workspace, doc) {
+    function workspaceResult(result, workspace, action, target, next) {
         if (!result || typeof result !== 'object' || Array.isArray(result)) return result ?? {};
         const projected = { ...result };
+        const doc = action === 'get' ? target : next;
+        function publicLayerID(raw, owner = doc) {
+            const id = owner.aliases.get(raw);
+            if (id === undefined) throw new Error('The native response referenced an unknown layer.');
+            return id;
+        }
         if (Number.isSafeInteger(result.documentID)) projected.documentID = workspace.documentAliases.get(result.documentID) ?? result.documentID;
-        if (Number.isSafeInteger(result.layerID)) projected.layerID = doc.aliases.get(result.layerID) ?? result.layerID;
+        if (Number.isSafeInteger(result.layerID)) projected.layerID = publicLayerID(result.layerID);
+        if (Number.isSafeInteger(result.layer)) {
+            projected.layer = publicLayerID(result.layer);
+            if (action === 'newPlacedLayer') projected.layerID = projected.layer;
+        }
+        if (action === 'placedLayerEditContents' && Number.isSafeInteger(result.parentLayer)) {
+            projected.parentLayer = publicLayerID(result.parentLayer, target);
+        }
+        if (action === 'select' && Array.isArray(result.selected)) {
+            projected.selected = result.selected.map(raw => publicLayerID(raw));
+        }
+        if ((action === 'copyToLayer' || action === 'rasterizeLayer') && Array.isArray(result.layers)) {
+            projected.layers = result.layers.map(raw => publicLayerID(raw));
+        }
+        if (action === 'make' && typeof result.copy === 'boolean' &&
+            Number.isSafeInteger(result.layer) && Number.isSafeInteger(result.to)) {
+            projected.to = publicLayerID(result.to);
+        }
         if (Array.isArray(result.targetLayersIDs)) {
             projected.targetLayersIDs = result.targetLayersIDs.map(item => item?._ref === 'layer'
-                ? { ...item, _id: doc.aliases.get(item._id) ?? item._id } : item);
+                ? { ...item, _id: publicLayerID(item._id) } : item);
         }
         return projected;
     }
@@ -548,7 +596,7 @@
             workspace.documents.delete(target.id);
             workspace.documentAliases.delete(target.rawID);
         }
-        return workspaceResult(result, workspace, descriptor._obj === 'get' ? target : next);
+        return workspaceResult(result, workspace, descriptor._obj, target, next);
     }
 
     function actionError(error, descriptor) {
@@ -561,7 +609,7 @@
         return typeof value === 'string' && /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(value) ? value : null;
     }
 
-    function runNativeBatch(descriptors, options) {
+    function runNativeBatch(descriptors, options, targetDocumentID) {
         return workspaceTask(async modal => {
             if (job.directPlacement && !modal.workspaceAttempted && descriptors.length === 1 &&
                 descriptors[0]?._obj === 'placeEvent') {
@@ -583,6 +631,11 @@
                 }
             }
             const workspace = modal.placementStaged ? null : await startWorkspace(modal);
+            // The worker applies DOM mutations to its active document. A queued
+            // contents-open/close may have changed that document since the handle was used.
+            if (targetDocumentID != null && workspace?.activeID !== targetDocumentID) {
+                throw new Error('The requested native document is no longer active.');
+            }
             const results = [];
             for (const descriptor of descriptors) {
                 let result;
@@ -622,10 +675,10 @@
         if (transaction?.workspace?.activeID !== id) throw new Error('Select the Smart Object contents first.');
     }
 
-    async function nativeDocumentAction(descriptor) {
+    async function nativeDocumentAction(descriptor, targetDocumentID) {
         requireModal();
         if (!transaction.workspace) throw new Error('This action requires a native Photoshop workspace.');
-        const [result] = await runNativeBatch([descriptor], {});
+        const [result] = await runNativeBatch([descriptor], {}, targetDocumentID);
         if (result._obj === 'error') throw new Error(result.message);
         return result;
     }
@@ -795,7 +848,8 @@
         let empty = true;
         for (let i = ids.length - 1; i >= 0; i--) {
             const id = ids[i];
-            const layer = state(id);
+            const record = state(id);
+            const layer = record.captureAppearance ? {...record, ...record.captureAppearance} : record;
             if (!layer.visible || (!includePreview && layer.preview)) continue;
             const tile = layer.children.length
                 ? { bytes: await renderLayers(layer.children, includePreview), bounds: canvas, components: 4 }
@@ -872,8 +926,11 @@
             }
             if (options.colorSpace && options.colorSpace !== 'RGB') throw new Error('Only RGB pixels are available.');
             const id = options.layerID;
+            if (id === sourceID && id !== capturedSourceID) {
+                throw new Error('Read native pixels for this editable layer inside executeAsModal.');
+            }
             const tile = id == null ? { bytes: await renderLayers(roots, true), bounds: canvas, components: 4 }
-                : state(id).pixels ?? (id === sourceID ? await sourcePixels() : null);
+                : state(id).pixels ?? (id === capturedSourceID ? await sourcePixels() : null);
             if (!tile) throw new Error('This layer has no raster pixels.');
             return readTile(tile, options);
         },
@@ -1104,7 +1161,8 @@
                     command: 'finish', ...(transaction.releaseLayers ? { releaseLayers: true } : {})
                 });
                 if (outcome?.editableLayer) {
-                    setEditableLayer(outcome.editableLayer);
+                    const workspace = transaction.workspace;
+                    setEditableLayer(outcome.editableLayer, workspace?.documents.get(workspace.activeID));
                     transaction.notifySelection = true;
                 }
                 else if (outcome?.capturedSource === true) {
@@ -1112,13 +1170,17 @@
                     // editable source to reopen. Keep the virtual document in step with the
                     // host's original capture instead of retaining obsolete generator settings.
                     editableLayer = null;
-                    records = new Map([[sourceID, newLayer(job.layerName || 'Active layer', 'pixel')]]);
-                    roots = [sourceID];
-                    selection = [sourceID];
+                    setSource(capturedSourceID, capturedLayer);
                     pixelSelection = null;
                     transaction.notifySelection = true;
                 }
-                else if (outcome?.releasedLayers === true) committed = true;
+                else if (outcome?.releasedLayers === true) {
+                    editableLayer = null;
+                    records.clear();
+                    roots = [];
+                    selection = [];
+                    committed = true;
+                }
                 else if (outcome !== true && outcome?.placedAsset !== true) throw new Error('PhotoCraft did not apply the native workspace result.');
                 transaction.workspaceFinished = true;
                 if (!job.persistentApply) committed = true;
@@ -1163,7 +1225,7 @@
             }
             flushEditableSelection();
             for (const id of handles.keys()) {
-                if (!records.has(id)) handles.delete(id);
+                if (id !== capturedSourceID && !records.has(id)) handles.delete(id);
             }
             for (const resume of idleWaiters.splice(0)) resume();
         }
@@ -1311,7 +1373,7 @@
         if (descriptor._obj === 'autoCutout') {
             try {
                 requireModal();
-                if (selection.length !== 1 || selection[0] !== sourceID) {
+                if (selection.length !== 1 || selection[0] !== capturedSourceID) {
                     throw new Error('Select Subject uses the captured source layer.');
                 }
                 const bytes = await job.subjectMask();

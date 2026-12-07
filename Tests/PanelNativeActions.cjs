@@ -15,7 +15,298 @@ const layerRef = _id => ({_ref: 'layer', _id});
 const active = _ref => ({_ref, _enum: 'ordinal', _value: 'targetEnum'});
 const copy = value => JSON.parse(JSON.stringify(value));
 
+async function checkEditableCapturePixels() {
+    const rgba = Uint8Array.of(200, 20, 30, 255);
+    const context = vm.createContext({Uint8Array, setTimeout, pluginCraftJob: {
+        width: 1, height: 1, nativeActions: true, editableLayer: {name: 'Own'}, pixels: async () => rgba
+    }});
+    vm.runInContext(fs.readFileSync(require.resolve('../PanelRuntime/photoshop.js'), 'utf8'), context);
+    const {app, imaging} = context.pluginCraftPhotoshop;
+    const layer = app.activeDocument.activeLayers[0];
+    const read = async () => (await imaging.getPixels()).imageData.getData();
+    assert.deepEqual(await read(), rgba);
+    layer.visible = false;
+    assert.deepEqual(await read(), Uint8Array.of(0, 0, 0, 0));
+    layer.visible = true;
+    layer.opacity = 40;
+    assert.deepEqual(await read(), Uint8Array.of(200, 20, 30, 102));
+}
+
+async function checkNativeResultIDs() {
+    const original = {...pixel, id: 3, kind: 'Smart Object'};
+    const sibling = {...pixel, id: 2, name: 'Sibling'};
+    const first = {...pixel, id: 5, name: 'First copy'};
+    const second = {...pixel, id: 4, name: 'Second copy'};
+    const state = layers => ({...root, documentId: 0, activeLayer: layers[0].id,
+        selectedLayers: layers.slice(0, 2).map(layer => layer.id), layers});
+    const copied = state([first, second, original, sibling]);
+    async function request(operation, {command, descriptor}) {
+        if (operation === 'actionRuntime') return true;
+        assert.equal(operation, 'actionWorkspace');
+        if (command === 'begin') return {state: state([original, sibling])};
+        if (command === 'finish') return {capturedSource: true};
+        if (command === 'abort') return true;
+        assert.equal(command, 'step');
+        switch (descriptor._obj) {
+        case 'copyToLayer': return {state: copied, result: {layers: [first.id, second.id]}};
+        case 'rasterizeLayer': return {state: copied, result: {layers: [first.id]}};
+        case 'make': return {state: copied, result: {layer: first.id, to: second.id, copy: true}};
+        case 'placedLayerEditContents': return {state: {...child, documentId: 1}, result: {document: 1, parentLayer: first.id}};
+        case 'close': return {state: copied, result: {layers: 2}};
+        default: throw new Error('Unexpected action ' + descriptor._obj);
+        }
+    }
+    const context = vm.createContext({Uint8Array, setTimeout, pluginCraftJob: {
+        width: 2, height: 2, nativeActions: true, persistentApply: true, editableLayer: {name: original.name}, request
+    }});
+    vm.runInContext(fs.readFileSync(require.resolve('../PanelRuntime/photoshop.js'), 'utf8'), context);
+    const {action, app, core} = context.pluginCraftPhotoshop;
+    const edit = async descriptor => (await action.batchPlay([descriptor]))[0];
+    const name = id => action.batchPlay([{_obj: 'get', _target: [layerRef(id)]}], {synchronousExecution: true})[0].name;
+    await core.executeAsModal(async () => {
+        const copies = await edit({_obj: 'copyToLayer'});
+        // Both raw IDs are valid public IDs for the opposite copy.
+        const [a, b] = app.activeDocument.layers;
+        assert.deepEqual([a.id, b.id], [second.id, first.id]);
+        assert.deepEqual(Array.from(copies.layers, name), [first.name, second.name]);
+        const rasterized = await edit({_obj: 'rasterizeLayer', _target: [active('layer')]});
+        assert.deepEqual(Array.from(rasterized.layers, name), [first.name]);
+        const mask = ordinal => ({_ref: [{_ref: 'channel', _enum: 'channel', _value: 'mask'},
+            {_ref: 'layer', _enum: 'ordinal', _value: ordinal}]});
+        const transfer = await edit({_obj: 'make', new: {_class: 'channel'}, duplicate: true,
+            at: mask('backwardEnum'), using: mask('targetEnum')});
+        assert.deepEqual([name(transfer.layer), name(transfer.to), transfer.copy], [first.name, second.name, true]);
+        const opened = await edit({_obj: 'placedLayerEditContents'});
+        assert.equal(opened.document, 1, 'document is the worker tab index');
+        assert.notEqual(opened.document, app.activeDocument.id);
+        const closed = await edit({_obj: 'close'});
+        assert.equal(closed.layers, 2, 'a numeric layer count is not a layer ID');
+        assert.equal(name(opened.parentLayer), first.name);
+    });
+}
+
+async function checkRetainedEditableLayer() {
+    // Original synthetic fixture. Reopening the selected result renumbers worker IDs.
+    // A sibling and a contents document deliberately have the same layer name.
+    let current, main, committedLayer, refuseFinish = false;
+    let nextRawID = 60;
+    const writes = [], finishes = [], notices = [], documentActions = [];
+    const nativePixels = Uint8Array.from(source, byte => 255 - byte);
+    function snapshot(base, layers) {
+        return {...base, layers, activeLayer: layers[0].id, selectedLayers: [layers[0].id]};
+    }
+    async function request(operation, {command, descriptor, options}) {
+        if (operation === 'actionRuntime') return true;
+        assert.equal(operation, 'actionWorkspace');
+        switch (command) {
+        case 'begin': {
+            const selected = {...(committedLayer ?? pixel), id: nextRawID++};
+            main = current = snapshot(root, [selected, {...pixel, name: selected.name, id: nextRawID++}]);
+            return {state: current};
+        }
+        case 'step': {
+            const selected = current.layers.find(layer => layer.id === current.activeLayer);
+            if (descriptor._obj === 'newPlacedLayer') {
+                const converted = {...selected, kind: 'Smart Object', id: nextRawID++, visible: false, blend: 'multiply',
+                    hasMask: true, bounds: [1, 0, 1, 2], actionProperties: {fillOpacity: 128}};
+                current = main = snapshot(main, [converted, ...main.layers.filter(layer => layer !== selected)]);
+                return {state: current, result: {layer: converted.id}};
+            }
+            if (descriptor._obj === 'placedLayerEditContents') {
+                current = snapshot(child, [{...pixel, name: selected.name, id: selected.id}]);
+                return {state: current, result: {parentLayer: selected.id}};
+            }
+            if (['make', 'save', 'close'].includes(descriptor._obj)) {
+                documentActions.push([current.documentId, descriptor._obj]);
+            }
+            if (descriptor._obj === 'make') {
+                const created = {...pixel, name: descriptor.using.name, id: nextRawID++,
+                    kind: descriptor.using._obj === 'layerSection' ? 'Group' : 'Pixel'};
+                current = snapshot(current, [created, ...current.layers]);
+                return {state: current};
+            }
+            if (descriptor._obj === 'save') return {state: current};
+            if (descriptor._obj === 'close') {
+                current = main;
+                return {state: main};
+            }
+            const [target] = descriptor._target;
+            assert.deepEqual(copy(descriptor._target), [layerRef(target._id)]);
+            const layer = current.layers.find(row => row.id === target._id);
+            assert.ok(layer, 'the worker received an unknown raw layer ID');
+            if (descriptor._obj === 'delete') {
+                current = main = snapshot(main, main.layers.filter(row => row !== layer));
+            } else if (descriptor._obj === 'set') {
+                if ('name' in descriptor.to) {
+                    writes.push([current.documentId, layer.id, descriptor.to.name]);
+                    layer.name = descriptor.to.name;
+                }
+                if ('opacity' in descriptor.to) layer.opacity = descriptor.to.opacity._value / 100;
+            } else {
+                assert.equal(descriptor._obj, 'select');
+                return {state: current, result: {layer: layer.id, selected: [layer.id]}};
+            }
+            return {state: current};
+        }
+        case 'readPixels':
+            assert.equal(options.documentID, main.documentId);
+            assert.equal(options.layerID, main.activeLayer);
+            return {width: 2, height: 2, components: 4, sourceBounds: {left: 0, top: 0, right: 2, bottom: 2}};
+        case 'finish':
+            if (refuseFinish) throw new Error('Original fixture refused delivery');
+            assert.equal(current, main);
+            committedLayer = copy(main.layers.find(row => row.id === main.activeLayer));
+            finishes.push(committedLayer.name);
+            if (committedLayer.kind === 'Smart Object') return {editableLayer: {name: committedLayer.name}};
+            committedLayer = null;
+            return {capturedSource: true};
+        case 'abort': return true;
+        default: throw new Error('Unexpected workspace request ' + command);
+        }
+    }
+    const context = vm.createContext({Uint8Array, setTimeout, window: {}, pluginCraftJob: {
+        width: 2, height: 2, layerName: pixel.name, nativeActions: true, persistentApply: true, request,
+        pixels: async () => source, readWorkspacePixels: async () => nativePixels
+    }});
+    vm.runInContext(fs.readFileSync(require.resolve('../PanelRuntime/photoshop.js'), 'utf8'), context);
+    const {action, app, core, imaging} = context.pluginCraftPhotoshop;
+    const doc = app.activeDocument;
+    const capture = doc.activeLayers[0];
+    const edit = async descriptor => {
+        const [reply] = await action.batchPlay([descriptor]);
+        if (reply._obj === 'error') throw new Error(reply.message);
+        return reply;
+    };
+    const rename = (id, name) => edit({_obj: 'set', _target: [layerRef(id)], to: {_obj: 'layer', name}});
+    const get = id => action.batchPlay([{_obj: 'get', _target: [layerRef(id)]}], {synchronousExecution: true})[0];
+    await action.addNotificationListener(['select'], (_, descriptor) => notices.push(descriptor.layerID[0]));
+    let effect, contents, returnedID, undelivered;
+    function checkProperties(opacity) {
+        const result = get(effect.id);
+        assert.equal(effect.opacity, opacity);
+        assert.equal(result.opacity, Math.round(opacity * 255 / 100));
+        assert.equal(effect.visible, false);
+        assert.equal(result.visible, false);
+        assert.equal(effect.blendMode, 'multiply');
+        assert.equal(result.mode._value, 'multiply');
+        assert.equal(effect.bounds.left, 1);
+        assert.equal(result.bounds.left._value, 1);
+        assert.equal(result.hasUserMask, true);
+        assert.equal(result.fillOpacity, 128);
+    }
+    await core.executeAsModal(async () => {
+        const converted = await edit({_obj: 'newPlacedLayer'});
+        effect = doc.activeLayers[0];
+        returnedID = converted.layer;
+        effect.opacity = 40;
+        await rename(returnedID, 'Own editable result');
+        assert.equal(converted.layerID, effect.id);
+        const opened = await edit({_obj: 'placedLayerEditContents'});
+        contents = app.activeDocument.activeLayers[0];
+        assert.equal(opened.parentLayer, effect.id);
+        const nested = app.activeDocument;
+        assert.equal((await nested.createPixelLayer({name: 'Own child pixels'})).name, 'Own child pixels');
+        assert.equal((await nested.createLayerGroup({name: 'Own child group'})).name, 'Own child group');
+        await nested.save();
+        await nested.close();
+        assert.deepEqual(documentActions, ['make', 'make', 'save', 'close'].map(action => [child.documentId, action]));
+    });
+    assert.equal(returnedID, effect.id);
+    assert.equal(notices.at(-1), effect.id);
+    assert.throws(() => capture.name, /unavailable/);
+    assert.equal(get(effect.id).name, effect.name);
+    checkProperties(40);
+    assert.deepEqual(await (await imaging.getPixels()).imageData.getData(), source);
+    await assert.rejects(imaging.getPixels({layerID: effect.id}), /executeAsModal/);
+
+    await Promise.all(['Queued A', 'Queued B'].map(name => core.executeAsModal(async () => {
+        assert.equal(doc.activeLayers[0], effect);
+        const previousOpacity = name === 'Queued A' ? 40 : 60;
+        checkProperties(previousOpacity);
+        assert.equal(get(returnedID).layerID, effect.id);
+        doc.activeLayers = [effect];
+        const selected = await edit({_obj: 'select', _target: [layerRef(effect.id)]});
+        assert.deepEqual([selected.layer, ...selected.selected], [effect.id, effect.id]);
+        effect.name = name;
+        effect.opacity = name === 'Queued A' ? 60 : 80;
+        const read = await imaging.getPixels({documentID: doc.id, layerID: returnedID});
+        assert.deepEqual(await read.imageData.getData(), nativePixels);
+        assert.equal(effect.name, name);
+        context.window.event = {isTrusted: true, type: 'click'};
+        try {
+            assert.equal(doc.activeLayers[0], effect);
+            checkProperties(previousOpacity);
+        } finally { delete context.window.event; }
+    })));
+    checkProperties(80);
+    effect.opacity = 70;
+    // Explicit virtual edits apply to the captured pixels independently of the
+    // native Smart Object's hidden visibility and its committed 80% opacity.
+    assert.equal((await (await imaging.getPixels()).imageData.getData())[3], 179);
+    await assert.rejects(core.executeAsModal(() => {}), /before editing the captured image/);
+    effect.opacity = 80;
+    assert.deepEqual(finishes, ['Own editable result', 'Queued A', 'Queued B']);
+    assert.equal(new Set(writes.map(([, id]) => id)).size, 3, 'each Apply addressed a newly assigned worker ID');
+
+    const editsBefore = writes.length;
+    for (const method of ['createPixelLayer', 'createLayerGroup', 'save', 'close']) {
+        const before = documentActions.length;
+        await assert.rejects(core.executeAsModal(async () => {
+            await Promise.all([edit({_obj: 'placedLayerEditContents'}), doc[method]()]);
+        }), /document.*no longer active/, method);
+        assert.equal(documentActions.length, before, method + ' must not reach the child');
+    }
+    await assert.rejects(core.executeAsModal(async () => {
+        const opening = edit({_obj: 'placedLayerEditContents'});
+        effect.name = 'Wrong document';
+        await opening;
+    }), /document.*no longer active/);
+    await assert.rejects(core.executeAsModal(async () => {
+        const deleting = effect.delete();
+        effect.name = 'Deleted layer';
+        await deleting;
+    }), /referenced native layer is unavailable/);
+    for (const stale of [contents, capture]) {
+        await assert.rejects(core.executeAsModal(() => rename(stale.id, 'Wrong same-name layer')), /unavailable/);
+    }
+    // A new editable candidate is visible inside this operation but delivery fails.
+    refuseFinish = true;
+    await assert.rejects(core.executeAsModal(async () => {
+        await effect.delete();
+        await edit({_obj: 'newPlacedLayer'});
+        undelivered = doc.activeLayers[0];
+    }), /refused delivery/);
+    refuseFinish = false;
+    assert.throws(() => undelivered.name, /unavailable/);
+    await assert.rejects(core.executeAsModal(() => rename(undelivered.id, 'Undelivered')), /unavailable/);
+    assert.equal(writes.length, editsBefore);
+    assert.equal(finishes.length, 3);
+    assert.equal(effect.name, 'Queued B');
+
+    // Commit a true replacement at the same name, then finish on pixels to return to the capture.
+    let replacement;
+    await core.executeAsModal(async () => {
+        await effect.delete();
+        await edit({_obj: 'newPlacedLayer'});
+        replacement = doc.activeLayers[0];
+    });
+    assert.equal(replacement.name, 'Queued B');
+    assert.throws(() => effect.name, /unavailable/);
+    await assert.rejects(core.executeAsModal(() => rename(effect.id, 'Obsolete root')), /unavailable/);
+    await core.executeAsModal(() => replacement.delete());
+    assert.throws(() => replacement.name, /unavailable/);
+    assert.equal(doc.activeLayers[0].id, capture.id);
+    assert.equal(doc.activeLayers[0], capture);
+    assert.equal(capture.opacity, 100);
+    assert.equal(capture.visible, true);
+    assert.equal(capture.blendMode, 'normal');
+    assert.deepEqual(await (await imaging.getPixels({layerID: capture.id})).imageData.getData(), source);
+}
+
 async function main() {
+    await checkEditableCapturePixels();
+    await checkNativeResultIDs();
+    await checkRetainedEditableLayer();
     const requests = [];
     const pixelReads = [];
     const pixelWrites = [];
@@ -299,6 +590,7 @@ async function main() {
     await reopenedPS.core.executeAsModal(() => reopenedPS.action.batchPlay([makeSmart]));
     assert.equal(commits, 3);
     releaseLayers = true;
+    const released = reopenedPS.app.activeDocument.activeLayers[0];
     await reopenedPS.core.executeAsModal(async ({hostControl}) => {
         const undo = await hostControl.suspendHistory({
             documentID: reopenedPS.app.activeDocument.id, name: 'Example Convert'
@@ -307,6 +599,7 @@ async function main() {
         await hostControl.resumeHistory(undo);
     }, {commandName: 'Example Apply Effects'});
     assert.equal(commits, 4);
+    assert.throws(() => released.name, /unavailable/);
     await assert.rejects(reopenedPS.core.executeAsModal(() => {}), /finished applying/);
     releaseLayers = false;
     editableLayer = undefined;
