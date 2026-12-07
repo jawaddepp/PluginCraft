@@ -484,8 +484,8 @@ def worker_transport(executable: Path, work: Path, gates: Gates) -> None:
 
 def worker_test_count(log: Path) -> int:
     results = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", log.read_text())
-    require(len(results) == 1 and int(results[0][0]) >= 43 and results[0][1:] == ("0", "0"),
-            "The full worker module must run at least its 43 reviewed tests with no failures or ignored tests.")
+    require(len(results) == 1 and int(results[0][0]) >= 47 and results[0][1:] == ("0", "0"),
+            "The full worker module must run at least its 47 reviewed tests with no failures or ignored tests.")
     return int(results[0][0])
 
 
@@ -682,7 +682,7 @@ def publication_files(output: Path, expected_commit: str) -> tuple[dict, list[Pa
             "Publication requires a qualified artifact from this exact PluginCraft source commit.")
     candidate = report["candidate"]
     validate_candidate(candidate)
-    require(REQUIRED_GATES.issubset(report.get("passedGates", [])) and report.get("workerTestCount", 0) >= 43
+    require(REQUIRED_GATES.issubset(report.get("passedGates", [])) and report.get("workerTestCount", 0) >= 47
             and report.get("historyVersionTestCount", 0) >= 14
             and report.get("nativeCliPresent") is True, "The required compatibility gates did not all complete.")
     names = set()

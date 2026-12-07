@@ -173,11 +173,16 @@ class CompatibilityTests(unittest.TestCase):
         log.write_text("running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out;\n")
         with self.assertRaises(compatibility.QualificationError):
             compatibility.worker_test_count(log)
-        log.write_text("test result: ok. 43 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out;\n")
+        log.write_text("test result: ok. 46 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n")
         with self.assertRaises(compatibility.QualificationError):
             compatibility.worker_test_count(log)
-        log.write_text("test result: ok. 44 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n")
-        self.assertGreater(compatibility.worker_test_count(log), 43)
+        log.write_text("test result: ok. 47 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out;\n")
+        with self.assertRaises(compatibility.QualificationError):
+            compatibility.worker_test_count(log)
+        log.write_text("test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n")
+        self.assertEqual(compatibility.worker_test_count(log), 47)
+        log.write_text("test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n")
+        self.assertGreater(compatibility.worker_test_count(log), 47)
 
     def test_history_gate_requires_both_stamp_regressions_and_no_ignored_tests(self):
         log = self.root / "history.log"
@@ -210,7 +215,7 @@ class CompatibilityTests(unittest.TestCase):
         for name in names:
             (output / name).write_bytes(b"Own publication inventory fixture: " + name.encode())
         report = {"schema": 1, "status": "qualified", "candidate": candidate, "passedGates": sorted(compatibility.REQUIRED_GATES),
-                  "nativeCliPresent": True, "workerTestCount": 43, "historyVersionTestCount": 14,
+                  "nativeCliPresent": True, "workerTestCount": 47, "historyVersionTestCount": 14,
                   "artifacts": [{"name": name, "size": (output / name).stat().st_size, "sha256": compatibility.sha256(output / name)} for name in names]}
         self.write_report(output, report)
         return output, report, commit
