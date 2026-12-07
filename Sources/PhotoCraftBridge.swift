@@ -149,6 +149,9 @@ struct PhotoCraftBridge {
         private var baseline: PhotoCraftTab
         private var lastResult: UInt64?
         private var editableLayerID: UInt64?
+        // Attests continuity of this session's confirmed editor destination, independently
+        // of IDs assigned while a worker unpacks and rebuilds its temporary layer tree.
+        private var editableDestinationKey: String?
         private var nativeSource: NativeActionWorkspace.Source?
         // The separate RGB document from the latest composite Apply, as PluginCraft left it.
         private var compositeResult: PhotoCraftTab?
@@ -183,7 +186,14 @@ struct PhotoCraftBridge {
         fileprivate func loadEditableSource(layer: UInt64) {
             applyLock.withLock {
                 editableLayerID = layer
+                editableDestinationKey = UUID().uuidString
                 nativeSource = NativeActionWorkspace.Source(file: initialPSD, layerIndex: 0)
+            }
+        }
+
+        func editorDestinationKey() -> String? {
+            applyLock.withLock {
+                !usesComposite && editableLayerID != nil ? editableDestinationKey : nil
             }
         }
 
@@ -274,6 +284,7 @@ struct PhotoCraftBridge {
                 let settings = editable.layer.generatorSettings
                 var layer: [String: JSONValue] = ["name": .string(editable.layer.name)]
                 layer["generatorSettings"] = settings
+                if let key = editorDestinationKey() { layer["editorDestinationKey"] = .string(key) }
                 return .object(["editableLayer": .object(layer)])
             }
             if !usesComposite, let released = answer.releasedResult, supportsEditable {
@@ -350,6 +361,11 @@ struct PhotoCraftBridge {
             nativeSource = editable.map { _ in NativeActionWorkspace.Source(file: staged, layerIndex: lastIndex) }
             retained = nativeSource != nil
             editableLayerID = editable.map { _ in active }
+            if editable == nil {
+                editableDestinationKey = nil
+            } else if existingEffect == nil {
+                editableDestinationKey = UUID().uuidString
+            }
             baseline = edited
         }
 

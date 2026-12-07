@@ -99,6 +99,7 @@ struct UXPPanelHost {
         let document = DocumentInfo(name: session.documentName, layerName: session.sourceName, zoom: session.sourceZoom)
         let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/PhotoCraft")
         let source = session.actionSource()
+        let editorDestinationKey = session.editorDestinationKey()
         let editableLayer: NativeActionWorkspace.EditableLayer?
         if source.layerIndex != nil {
             let workspace = try NativeActionWorkspace(executable: executable, source: source)
@@ -110,7 +111,8 @@ struct UXPPanelHost {
         DispatchQueue.main.async {
             PanelWindow(panel: panel, image: image, resolution: session.resolution, document: document,
                         sourceContext: session.sourceContext, editorWindowNumber: editorWindowNumber,
-                        editableLayer: editableLayer, supportsEditable: session.supportsEditable, usesComposite: session.usesComposite,
+                        editableLayer: editableLayer, editorDestinationKey: editorDestinationKey,
+                        supportsEditable: session.supportsEditable, usesComposite: session.usesComposite,
                         actionSource: { session.actionSource() }, apply: { rgba in
                 defer { try? FileManager.default.removeItem(at: session.output) }
                 try image.save(rgba: rgba, output: session.output)
@@ -213,6 +215,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private let pixels: Data
     private let editorWindowNumber: Int?
     private let editableLayer: NativeActionWorkspace.EditableLayer?
+    private let editorDestinationKey: String?
     private let supportsEditable: Bool
     private let usesComposite: Bool
     private let actionSource: (@Sendable () -> NativeActionWorkspace.Source)?
@@ -265,7 +268,8 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
 
     init(panel: CCXPackage.Panel, image: UXPPixels, resolution: Double? = nil, document: UXPPanelHost.DocumentInfo? = nil,
          sourceContext: (label: String, help: String)? = nil, editorWindowNumber: Int? = nil,
-         editableLayer: NativeActionWorkspace.EditableLayer? = nil, supportsEditable: Bool = false, usesComposite: Bool = false,
+         editableLayer: NativeActionWorkspace.EditableLayer? = nil, editorDestinationKey: String? = nil,
+         supportsEditable: Bool = false, usesComposite: Bool = false,
          actionSource: (@Sendable () -> NativeActionWorkspace.Source)? = nil,
          apply: (@Sendable (Data) throws -> Void)? = nil,
          applyActionResult: (@Sendable (NativeActionWorkspace.Answer) throws -> JSONValue)? = nil,
@@ -281,6 +285,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         self.pixels = image.rgba
         self.editorWindowNumber = editorWindowNumber
         self.editableLayer = editableLayer
+        self.editorDestinationKey = editorDestinationKey
         self.supportsEditable = supportsEditable
         self.usesComposite = usesComposite
         self.actionSource = actionSource
@@ -332,6 +337,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             let directPlacement: Bool
             let editorShortcuts: Bool
             let editableLayer: NativeActionWorkspace.EditableLayer?
+            let editorDestinationKey: String?
             let assetDownloadURL: String?
         }
         let paths = panel.assetPaths
@@ -343,6 +349,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                                    permissions: panel.permissions, persistentApply: apply != nil,
                                    nativeActions: actionExecutable != nil, directPlacement: placeAsset != nil,
                                    editorShortcuts: editorWindowNumber != nil, editableLayer: editableLayer,
+                                   editorDestinationKey: editorDestinationKey,
                                    assetDownloadURL: PanelNetworkPolicy.assetDownloadURL(packageID: panel.id))
         let json = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
         controller.addUserScript(WKUserScript(source: "globalThis.pluginCraftConfig = \(json);", injectionTime: .atDocumentStart, forMainFrameOnly: true))

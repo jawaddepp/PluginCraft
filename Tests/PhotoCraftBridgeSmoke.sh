@@ -66,6 +66,7 @@ func compositeWorkerApply(_ session: PhotoCraftBridge.LayerSession, executable: 
     precondition(legacy || (!written.contains("result.psd") && written.contains("result.pcraft")), "\(written)")
     let delivered = Date()
     let value = try session.applyNative(result)
+    precondition(session.editorDestinationKey() == nil)
     FileHandle.standardError.write(Data(String(format: "timing finish=%.3f deliver=%.3f\n", finish, Date().timeIntervalSince(delivered)).utf8))
     return value
 }
@@ -174,6 +175,37 @@ do {
                     say("error: " + error.localizedDescription)
                 }
             }
+        } else if args.count > 4, args[4] == "--destination-identity" {
+            let executable = URL(fileURLWithPath: args[5])
+            let session = try bridge.prepareLayer(filterName: "Destination Identity", allowsEditable: true)
+            precondition(session.editorDestinationKey() == nil)
+            var firstKey: String?
+            for turn in 0..<3 {
+                let worker = try NativeActionWorkspace(executable: executable, source: session.actionSource())
+                _ = try worker.perform([:], command: "begin")
+                if turn > 0 {
+                    _ = try worker.perform(["descriptor": .object(["_obj": .string("placedLayerConvertToLayers")])], command: "step")
+                }
+                _ = try worker.perform(["descriptor": .object(["_obj": .string("newPlacedLayer")])], command: "step")
+                let result = try worker.perform(["preferLayeredResult": .boolean(true)], command: "finish")
+                guard case .object(let outcome) = try session.applyNative(result),
+                      case .object(let metadata) = outcome["editableLayer"],
+                      case .string(let key) = metadata["editorDestinationKey"], UUID(uuidString: key) != nil else {
+                    preconditionFailure("Expected an acknowledged editor destination.")
+                }
+                precondition(key == session.editorDestinationKey())
+                if let firstKey { precondition(key == firstKey) } else { firstKey = key }
+            }
+            // A newly captured editing session must not authenticate references from the old panel.
+            let reopened = try bridge.prepareLayer(filterName: "New Destination Session", allowsEditable: true)
+            precondition(reopened.editorDestinationKey() != nil && reopened.editorDestinationKey() != firstKey)
+            let worker = try NativeActionWorkspace(executable: executable, source: reopened.actionSource())
+            _ = try worker.perform([:], command: "begin")
+            _ = try worker.perform(["descriptor": .object(["_obj": .string("placedLayerConvertToLayers")])], command: "step")
+            let released = try worker.perform(["releaseLayers": .boolean(true), "preferLayeredResult": .boolean(true)], command: "finish")
+            guard case .object(let outcome) = try reopened.applyNative(released),
+                  case .boolean(true) = outcome["releasedLayers"] else { preconditionFailure("Expected released layers.") }
+            precondition(reopened.editorDestinationKey() == nil)
         } else if args.count > 4, args[4] == "--editable" {
             let executable = URL(fileURLWithPath: args[5])
             let revision = Int64(args[6])!
@@ -638,6 +670,12 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
         restored = document()
         assert restored["layers"] == before_release["layers"], restored
         print("Releasing workspace layers preserved the source and restored the original effect with one Undo.")
+
+        command("file.new", {"name": "Destination identity", "width": 2, "height": 2, "background": "white"})
+        subprocess.run([runner, str(port), token_file, exchange, "--destination-identity", sys.argv[1]],
+                       check=True, timeout=90)
+        command("file.close", {"save": "discard"})
+        print("Editor destination identity survived three rebuilt results, changed for a new session, and expired on release.")
 
         control(port, token, "app.open", {"path": placement})
         original = document()["layers"][0]

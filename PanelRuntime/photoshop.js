@@ -96,28 +96,34 @@
         });
     }
     let editableLayer = job.editableLayer;
-    function setSource(id, layer) {
+    let editorDestination;
+    function setSource(id, layer, destinationKey) {
         sourceID = id;
         committedSource = layer;
+        editorDestination = typeof destinationKey === 'string' && destinationKey.length ? {id, key: destinationKey} : null;
         records = new Map([[id, {...layer, children: []}]]);
         roots = [id];
         selection = [id];
     }
 
-    function setEditableLayer(metadata, doc) {
+    function isRootSmartObject(layer) {
+        return layer?.kind === 'smartObject' && layer.parent === null;
+    }
+
+    function setEditableLayer(metadata, doc, destinationKey) {
         editableLayer = metadata;
         // Finish retains the active top-level Smart Object and begins the next worker on
         // that exact result index. Carry its public identity across that handoff only.
         const id = doc?.activeLayerID;
         const result = doc?.layers.get(id);
-        const retained = doc?.id === documentID && result?.kind === 'smartObject' && result.parent === null;
+        const retained = doc?.id === documentID && isRootSmartObject(result);
         if (retained && doc.handles.has(id)) handles.set(id, doc.handles.get(id));
         const layer = retained ? result : committedSource;
         const actionProperties = {...layer.actionProperties};
         if (metadata.generatorSettings == null) delete actionProperties.generatorSettings;
         else actionProperties.generatorSettings = metadata.generatorSettings;
         setSource(retained ? id : sourceID, {...newLayer(metadata.name, 'smartObject'), ...layer,
-            kind: 'smartObject', name: metadata.name, actionProperties});
+            kind: 'smartObject', name: metadata.name, actionProperties}, destinationKey ?? (retained ? metadata.editorDestinationKey : null));
         if (retained) {
             // The native appearance belongs to the delivered result. Unqualified virtual
             // pixel reads still composite the original capture with its own appearance.
@@ -125,7 +131,7 @@
                 blendMode: capturedLayer.blendMode};
         }
     }
-    if (editableLayer) setEditableLayer(editableLayer);
+    if (editableLayer) setEditableLayer(editableLayer, undefined, job.editorDestinationKey);
 
     function rectangle(left, top, right, bottom) {
         return { left, top, right, bottom, width: right - left, height: bottom - top };
@@ -201,7 +207,7 @@
         const read = () => {
             const native = nativeDocument(docID);
             if (!native && docID === documentID) return state(id);
-            const layer = native?.layers.get(id);
+            const layer = native?.layers.get(workspaceLayerID(native, id));
             if (!layer) throw new Error('The requested layer is unavailable.');
             return layer;
         };
@@ -294,7 +300,7 @@
                 if (transaction) requireModal();
                 if (current) {
                     if (layers.length !== 1) throw new Error('The native workspace requires one selected layer here.');
-                    if (!current.layers.has(layers[0].id)) throw new Error('The requested layer is unavailable.');
+                    if (!current.layers.has(workspaceLayerID(current, layers[0].id))) throw new Error('The requested layer is unavailable.');
                     void nativeDocumentAction({ _obj: 'select', _target: [{ _ref: 'layer', _id: layers[0].id }],
                         makeVisible: false }, id).catch(() => {});
                     return;
@@ -392,6 +398,11 @@
         return readWorkspace()?.documents.get(id);
     }
 
+    function workspaceLayerID(doc, id) {
+        const binding = doc?.reservedRoot;
+        return binding && binding.preparedID === id ? binding.openedID : id;
+    }
+
     function nativeBounds(raw, children, documentBounds) {
         if (Array.isArray(raw) && raw.length === 4 && raw.every(Number.isFinite)) {
             const [x, y, w, h] = raw;
@@ -452,6 +463,11 @@
         }
 
         doc.roots = layers.map(layer => addLayer(layer, null, 0));
+        // Conversion, deletion or reparenting ends the reservation even if a later
+        // snapshot happens to reuse the raw ID. Keep ordinary worker aliases exact.
+        if (doc.reservedRoot && !isRootSmartObject(doc.layers.get(doc.reservedRoot.openedID))) {
+            delete doc.reservedRoot;
+        }
         doc.activeLayerID = doc.aliases.get(activeLayer);
         doc.selection = [...new Set([activeLayer, ...(snapshot.selectedLayers ?? [])])]
             .map(rawLayer => doc.aliases.get(rawLayer)).filter(layer => doc.layers.has(layer));
@@ -474,7 +490,12 @@
         modal.workspaceAttempted = true;
         const { state: snapshot } = await workspaceRequest(modal, { command: 'begin' });
         const workspace = { documents: new Map(), documentAliases: new Map(), activeID: null };
-        captureWorkspaceState(workspace, snapshot);
+        const doc = captureWorkspaceState(workspace, snapshot);
+        const prepared = modal.reservedDestination;
+        if (prepared && prepared.key === editorDestination?.key && prepared.id !== sourceID &&
+            doc.id === documentID && doc.activeLayerID === sourceID && isRootSmartObject(doc.layers.get(sourceID))) {
+            doc.reservedRoot = {preparedID: prepared.id, openedID: sourceID};
+        }
         modal.workspace = workspace;
         return workspace;
     }
@@ -506,9 +527,21 @@
         return doc;
     }
 
+    function setsGeneratorSettings(descriptor) {
+        if (descriptor._obj !== 'set' || !Array.isArray(descriptor._target) || descriptor._target.length !== 2 ||
+            !descriptor.to || typeof descriptor.to !== 'object' || Array.isArray(descriptor.to)) return false;
+        const [property, layer] = descriptor._target;
+        if (property?._property !== 'generatorSettings' || layer?._ref !== 'layer') return false;
+        if (Object.keys(property).length !== (property._ref === 'property' ? 2 : 1)) return false;
+        const fields = Object.keys(layer).length;
+        return (fields === 2 && (Number.isSafeInteger(layer._id) || typeof layer._name === 'string')) ||
+            (fields === 3 && activeReference(layer));
+    }
+
     function descriptorForWorkspace(descriptor, fallback) {
         let assetPath;
         let assetFile;
+        const opaqueSettings = setsGeneratorSettings(descriptor);
         function translate(value, doc, depth) {
             if (depth > 64) throw new Error('The Photoshop descriptor is nested too deeply.');
             if (Array.isArray(value)) {
@@ -518,7 +551,11 @@
             if (!value || typeof value !== 'object') return value;
             const entries = [];
             for (const [key, child] of Object.entries(value)) {
-                if (key === '_path') {
+                if (value === descriptor && key === 'to' && opaqueSettings) {
+                    // The worker stores this plug-in JSON verbatim. A remembered ID or
+                    // path is data here, while the layer in _target remains an action reference.
+                    entries.push([key, child]);
+                } else if (key === '_path') {
                     if (assetPath || assetFile || !fileActions.has(descriptor._obj)) {
                         throw new Error('The native operation does not accept this file reference.');
                     }
@@ -528,7 +565,7 @@
                     else throw new Error('Use a session token for a file this Photoshop operation can open.');
                     entries.push([key, '']);
                 } else if (key === '_id' && Number.isSafeInteger(child) && value._ref === 'layer') {
-                    const raw = doc.rawLayerIDs.get(child);
+                    const raw = doc.rawLayerIDs.get(workspaceLayerID(doc, child));
                     if (raw === undefined) throw new Error('The referenced native layer is unavailable.');
                     entries.push([key, raw]);
                 } else if (key === '_id' && Number.isSafeInteger(child) && value._ref === 'document') {
@@ -871,7 +908,7 @@
         const doc = options.documentID == null
             ? workspace.documents.get(workspace.activeID) : nativeDocument(options.documentID);
         if (!doc) throw new Error('The requested native document is unavailable.');
-        const layerID = doc.rawLayerIDs.get(options.layerID);
+        const layerID = doc.rawLayerIDs.get(workspaceLayerID(doc, options.layerID));
         if (options.layerID != null && layerID === undefined) throw new Error('The requested native layer is unavailable.');
         return { documentID: doc.rawID, ...(layerID === undefined ? {} : { layerID }) };
     }
@@ -984,8 +1021,13 @@
         }
     });
 
+    function selectedEditorDestination() {
+        return editorDestination && selection[0] === editorDestination.id &&
+            isRootSmartObject(records.get(editorDestination.id)) ? editorDestination : null;
+    }
+
     function snapshot() {
-        return { roots: roots.slice(), selection: selection.slice(), history, pixelSelection,
+        return { roots: roots.slice(), selection: selection.slice(), history, pixelSelection, editorDestination: selectedEditorDestination(),
             records: new Map(Array.from(records, ([id, layer]) => [id, { ...layer, children: layer.children.slice() }])) };
     }
 
@@ -1050,6 +1092,14 @@
             const inputEvent = trustedModalInput();
             options = snapshotBatchValue(options);
             const independentInput = inputEvent && transaction && !transaction.interactive && transaction.inputEvent !== inputEvent;
+            // The click may have prepared an explicit ID against the last delivered effect.
+            // Keep that exact destination with its own turn, including while delivery is
+            // being acknowledged and foreign reads still see the previous snapshot.
+            let reservedDestination;
+            if (inputEvent && options.interactive !== true) {
+                if (independentInput) reservedDestination = transaction.saved.editorDestination;
+                else if (!transaction) reservedDestination = selectedEditorDestination();
+            }
             const previous = turns;
             let release;
             turns = new Promise(resolve => { release = resolve; });
@@ -1074,7 +1124,7 @@
                 try { await previous; } finally { waitingOperations--; }
                 while (transaction) await whenIdle();
                 own = true;
-                return await runOperation(fn, options, inputEvent);
+                return await runOperation(fn, options, inputEvent, reservedDestination);
             } finally {
                 // A call that did not run its own operation passes its turn on in order.
                 if (own) release(); else previous.then(release);
@@ -1082,12 +1132,12 @@
         }
     });
 
-    async function runOperation(fn, options, inputEvent) {
+    async function runOperation(fn, options, inputEvent, reservedDestination) {
         if (committed) throw new Error('The panel has finished applying its result.');
         const saved = snapshot();
         const name = String(options.commandName || 'PluginCraft');
         const preview = /(?:^|\bcanvas )preview$/i.test(name);
-        transaction = { owner: nextOwner++, inputEvent, interactive: options.interactive === true, saved,
+        transaction = { owner: nextOwner++, inputEvent, interactive: options.interactive === true, saved, reservedDestination,
             preview, releaseLayers: releasesLayerStructure(name), wrote: false,
             suspensions: [], unsupportedAction: null,
             workspace: null, workspaceRequested: false, workspaceAttempted: false, workspaceFinished: false,
@@ -1176,6 +1226,7 @@
                 }
                 else if (outcome?.releasedLayers === true) {
                     editableLayer = null;
+                    editorDestination = null;
                     records.clear();
                     roots = [];
                     selection = [];
@@ -1290,7 +1341,7 @@
 
         let result;
         if (layerReference) {
-            const target = activeReference(layerReference) ? selected[0] : layerReference._id ??
+            const target = activeReference(layerReference) ? selected[0] : workspaceLayerID(current, layerReference._id) ??
                 actionLayerNamed(layerReference._name, current?.roots ?? committedView?.roots ?? roots, layers);
             if (!Number.isSafeInteger(target) || (!activeReference(layerReference) &&
                 (layerReference._enum != null || layerReference._value != null || layerReference._index != null ||
