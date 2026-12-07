@@ -44,6 +44,58 @@ private func rawDeflate(_ data: Data, finish: Bool = true) throws -> Data {
     return output
 }
 
+/// One gzip member from our own bytes, written like `gzip -n`: no name, time stamp or extra fields.
+private func gzip(_ data: Data) throws -> Data {
+    var stream = z_stream()
+    guard deflateInit2_(&stream, 9, Z_DEFLATED, 16 + MAX_WBITS, 8, Z_DEFAULT_STRATEGY, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else {
+        throw SmokeFailure(message: "Own gzip fixture compressor could not start")
+    }
+    defer { deflateEnd(&stream) }
+    var output = Data(count: Int(deflateBound(&stream, UInt(data.count))))
+    let status = data.withUnsafeBytes { input in output.withUnsafeMutableBytes { buffer in
+        stream.next_in = UnsafeMutablePointer(mutating: input.bindMemory(to: UInt8.self).baseAddress); stream.avail_in = UInt32(input.count)
+        stream.next_out = buffer.bindMemory(to: UInt8.self).baseAddress; stream.avail_out = UInt32(buffer.count)
+        return deflate(&stream, Z_FINISH)
+    } }
+    try require(status == Z_STREAM_END, "Own gzip fixture did not finish")
+    output.count = Int(stream.total_out)
+    try require(output.prefix(4) == Data([0x1f, 0x8b, 0x08, 0x00]), "Own gzip fixture has optional header fields")
+    return output
+}
+
+/// Streams `count` zero bytes into a gzip file without holding them in memory.
+private func gzipZeros(_ count: Int, to file: URL) throws {
+    var stream = z_stream()
+    guard deflateInit2_(&stream, 9, Z_DEFLATED, 16 + MAX_WBITS, 8, Z_DEFAULT_STRATEGY, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else {
+        throw SmokeFailure(message: "Own gzip stream could not start")
+    }
+    defer { deflateEnd(&stream) }
+    FileManager.default.createFile(atPath: file.path, contents: nil)
+    let handle = try FileHandle(forWritingTo: file)
+    defer { try? handle.close() }
+    let zeros = [UInt8](repeating: 0, count: 1 << 20)
+    var output = [UInt8](repeating: 0, count: 1 << 16), remaining = count
+    repeat {
+        let take = min(remaining, zeros.count); remaining -= take
+        try zeros.withUnsafeBufferPointer { input in
+            stream.next_in = UnsafeMutablePointer(mutating: input.baseAddress); stream.avail_in = UInt32(take)
+            repeat {
+                let produced = output.withUnsafeMutableBufferPointer { buffer -> Int in
+                    stream.next_out = buffer.baseAddress; stream.avail_out = UInt32(buffer.count)
+                    _ = deflate(&stream, remaining == 0 ? Z_FINISH : Z_NO_FLUSH)
+                    return buffer.count - Int(stream.avail_out)
+                }
+                try handle.write(contentsOf: Data(output.prefix(produced)))
+            } while stream.avail_out == 0
+        }
+    } while remaining > 0
+}
+
+/// Peak resident memory of this process so far, in bytes (Darwin reports bytes).
+private func peakResidentBytes() -> Int {
+    var usage = rusage(); getrusage(RUSAGE_SELF, &usage); return usage.ru_maxrss
+}
+
 private func zip(_ entries: [ZipEntry]) throws -> Data {
     var output = Data(), directory = Data()
     for entry in entries {
@@ -160,6 +212,15 @@ private struct Fixture {
     static let prefix = "PhotoCraft PluginCraft Patcher.app/Contents/Resources/"
     let root: URL, app: URL, bundled: URL
     let source = Data("original synthetic PhotoCraft executable, never executed".utf8)
+    /// Our own format 2 "patched executable": varied bytes plus a compressible run, never executed.
+    let patched: Data = {
+        var random: UInt32 = 0x9e3779b9, bytes = Data(repeating: 0x2f, count: 96 << 10)
+        for _ in 0..<(320 << 10) {
+            random ^= random << 13; random ^= random >> 17; random ^= random << 5
+            bytes.append(UInt8(truncatingIfNeeded: random))
+        }
+        return bytes
+    }()
     let version: String
 
     init(_ root: URL, version: String = "0.24.2") throws {
@@ -173,17 +234,22 @@ private struct Fixture {
         try source.write(to: app.appendingPathComponent("Contents/MacOS/PhotoCraft"))
     }
 
-    func entries(fingerprint: String? = nil) throws -> [ZipEntry] {
-        let manifest: [String: Any] = ["formatVersion":1,"stockVersion":version,"stockExecutableSHA256":fingerprint ?? sha(source),"patchedExecutableSHA256":sha(Data("own patched fixture".utf8)),"architecture":"arm64"]
+    /// `format` picks the manifest and payload. `size` replaces the format 2 size field's JSON text,
+    /// or adds one to format 1 (an empty string omits it); `payloads` replaces the payload resource names; `payload` its bytes.
+    func entries(fingerprint: String? = nil, format: Int = 1, size: String? = nil, payloads: [String]? = nil, payload: Data? = nil) throws -> [ZipEntry] {
+        let patchedSHA = format == 1 ? sha(Data("own patched fixture".utf8)) : sha(patched)
+        let sizeText = size ?? (format == 1 ? nil : String(patched.count))
+        let manifestText = "{\"formatVersion\":\(format),\"stockVersion\":\"\(version)\",\"stockExecutableSHA256\":\"\(fingerprint ?? sha(source))\",\"patchedExecutableSHA256\":\"\(patchedSHA)\""
+            + (sizeText.flatMap { $0.isEmpty ? nil : ",\"patchedExecutableSize\":\($0)" } ?? "") + ",\"architecture\":\"arm64\"}"
         var random: UInt32 = 0x12345678
         var patch=Data("BSDIFF40".utf8)
         for _ in 0..<512 << 10 {
             random ^= random << 13;random ^= random >> 17;random ^= random << 5
             patch.append(UInt8(truncatingIfNeeded:random))
         }
-        let files: [(String, Data)] = [
-            ("PatchManifest.json", try JSONSerialization.data(withJSONObject: manifest)),
-            ("PhotoCraft.bsdiff", patch),
+        let payloadBytes = try payload ?? (format == 1 ? patch : gzip(patched))
+        let names = payloads ?? [format == 1 ? "PhotoCraft.bsdiff" : "PhotoCraft.gz"]
+        let files: [(String, Data)] = [("PatchManifest.json", Data(manifestText.utf8))] + names.map { ($0, payloadBytes) } + [
             ("libPluginCraftHost.dylib", Data("own synthetic library; signature verifier injected".utf8)),
             ("PluginCraftLaunch", Data("#!/bin/sh\n# Own launcher fixture, never executed\n".utf8)),
             ("LICENSE-PluginCraft", Data("Own generated fixture under the repository MIT licence".utf8)),
@@ -192,7 +258,7 @@ private struct Fixture {
             ("PanelRuntime/uxp.js", Data("// Own storage fixture\n".utf8)),
             ("PanelRuntime/future-controls.js", Data(repeating: 47, count: 200_000))
         ]
-        return files.map { ZipEntry(name: Self.prefix + $0.0, bytes: $0.1, compressed: $0.0.hasSuffix(".js") || $0.0 == "PhotoCraft.bsdiff") } + [try boundaryEntry(),
+        return files.map { ZipEntry(name: Self.prefix + $0.0, bytes: $0.1, compressed: $0.0.hasSuffix(".js") || $0.0.hasPrefix("PhotoCraft.")) } + [try boundaryEntry(),
             ZipEntry(name:Self.prefix+"._PatchManifest.json",bytes:Data("Own ignored AppleDouble metadata".utf8)),
             ZipEntry(name:Self.prefix+"PanelRuntime/._bootstrap.js",bytes:Data("Own ignored AppleDouble metadata".utf8)),
             ZipEntry(name:"PhotoCraft PluginCraft Patcher.app/Contents/MacOS/PluginCraftPatcher",bytes:Data("This ignored executable must never be extracted or run".utf8)),
@@ -238,6 +304,21 @@ private enum PatchResolverSmoke {
         let root = manager.temporaryDirectory.appendingPathComponent("plugincraft-resolver-test-" + UUID().uuidString)
         try manager.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? manager.removeItem(at: root) }
+        // Runs first, while the process's peak memory is still low: decoding a 256 MiB
+        // executable must keep memory far below the executable's size.
+        let bomb = root.appendingPathComponent("bomb.gz"), large = root.appendingPathComponent("large-out")
+        try gzipZeros(256 << 20, to: bomb)
+        try require((try manager.attributesOfItem(atPath: bomb.path)[.size] as! Int) < 1 << 20, "Own expansion fixture is not small")
+        var zeroHash = SHA256(); let zeroChunk = Data(count: 1 << 20)
+        for _ in 0..<256 { zeroHash.update(data: zeroChunk) }
+        let before = peakResidentBytes()
+        try PatchPayload.inflateGzip(bomb, to: large, expectedSize: 256 << 20,
+                                     expectedSHA256: zeroHash.finalize().map { String(format: "%02x", $0) }.joined())
+        let growth = peakResidentBytes() - before
+        try require(try manager.attributesOfItem(atPath: large.path)[.size] as! Int == 256 << 20, "Large decode produced the wrong size")
+        try require(growth < 32 << 20, "Decoding 256 MiB raised peak memory by \(growth) bytes")
+        try manager.removeItem(at: large)
+        print("PASS gzip decode of 256 MiB raised peak memory by \(growth >> 10) KiB (from \(before >> 20) MiB)")
         let fixture = try Fixture(root)
         let entries = try fixture.entries(), good = try zip(entries)
         let old = fixture.release("v0.4.18", archive: good)
@@ -405,6 +486,142 @@ private enum PatchResolverSmoke {
             catch is PatchResolutionFailure { }
         }
         print("PASS hostile ZIP paths/types/headers/sizes/CRC and bounded truncation sweep")
+
+        // Format 2: the complete patched executable as one gzip member.
+        let v2Root = root.appendingPathComponent("format2")
+        let v2 = try Fixture(v2Root)
+        let v2ZIP = try zip(v2.entries(format: 2)), v1ZIP = try zip(v2.entries())
+        let v2New = v2.release("v0.4.21", archive: v2ZIP), v1Old = v2.release("v0.4.18", archive: v1ZIP)
+        let v2Service = FakeService(pages:[try JSONSerialization.data(withJSONObject:[v1Old.1, v2New.1])], assets:[v2New.0:v2ZIP, v1Old.0:v1ZIP])
+        let v2Resolved = try await PatchResolver.resolve(app:v2.app, bundledResources:v2.bundled, transport:v2.transport(v2Service))
+        let v2Downloads = await v2Service.counts().1
+        try require(v2Resolved.releaseTag == "v0.4.21" && v2Downloads == [v2New.0], "Newest exact format 2 support was not chosen")
+        let v2Names = Set(try manager.contentsOfDirectory(atPath: v2Resolved.resources.path))
+        try require(v2Names.contains("PhotoCraft.gz") && !v2Names.contains("PhotoCraft.bsdiff"), "Format 2 resources carry the wrong payload")
+        let v2Manifest = try PatchResolver.readManifest(v2Resolved.resources)
+        let decoded = v2Root.appendingPathComponent("decoded")
+        try PatchPayload.inflateGzip(v2Resolved.resources.appendingPathComponent("PhotoCraft.gz"), to: decoded,
+                                     expectedSize: v2Manifest.patchedExecutableSize!, expectedSHA256: v2Manifest.patchedExecutableSHA256)
+        let decodedSize = try manager.attributesOfItem(atPath: decoded.path)[.size] as! Int
+        try require(decodedSize == v2.patched.count && decodedSize > (try manager.attributesOfItem(atPath: v2Resolved.resources.appendingPathComponent("PhotoCraft.gz").path)[.size] as! Int),
+                    "Decoded executable size differs from the original bytes or did not expand")
+        try require(try Data(contentsOf: decoded) == v2.patched, "Format 2 decoding changed the executable")
+        try manager.removeItem(at: decoded)
+        try manager.copyItem(at: v2Resolved.resources, to: v2.bundled)
+        try manager.removeItem(at: v2Resolved.temporaryDirectory!)
+        let v2Offline = FakeService(pages:[], assets:[:]); await v2Offline.setOffline()
+        let v2Local = try await PatchResolver.resolve(app:v2.app, bundledResources:v2.bundled, transport:v2.transport(v2Offline))
+        try require(v2Local.resources == v2.bundled && v2Local.temporaryDirectory == nil, "Bundled format 2 support did not work offline")
+        // A newer format 2 package for a different official rebuild must not hide an exact format 1 one.
+        let v2Wrong = try zip(v2.entries(fingerprint: sha(Data("a different official rebuild".utf8)), format: 2))
+        let v2Mismatch = v2.release("v0.4.22", archive: v2Wrong)
+        let mixedService = FakeService(pages:[try JSONSerialization.data(withJSONObject:[v1Old.1, v2Mismatch.1])], assets:[v2Mismatch.0:v2Wrong, v1Old.0:v1ZIP])
+        let mixed = try await PatchResolver.resolve(app:v2.app, bundledResources:root.appendingPathComponent("absent"), transport:v2.transport(mixedService))
+        try require(mixed.releaseTag == "v0.4.18" && Set(try manager.contentsOfDirectory(atPath: mixed.resources.path)).contains("PhotoCraft.bsdiff"),
+                    "Legacy format 1 support was not found after a mismatching format 2 package")
+        try manager.removeItem(at: mixed.temporaryDirectory!)
+        try v2.assertUntouched()
+        print("PASS format 2 selection, offline bundle, exact decode, and format 1 fallback")
+
+        // Invalid size fields and format/payload combinations fail during resolution.
+        let notGzip = Data("this is not a gzip member".utf8) + Data(repeating: 0, count: 64)
+        var namedHeader = try gzip(v2.patched); namedHeader[3] = 0x08 // FNAME set without a name.
+        let malformed: [(String, [ZipEntry])] = [
+            ("absent size", try v2.entries(format: 2, size: "")),
+            ("null size", try v2.entries(format: 2, size: "null")),
+            ("zero size", try v2.entries(format: 2, size: "0")),
+            ("negative size", try v2.entries(format: 2, size: "-1")),
+            ("size above 1 GiB", try v2.entries(format: 2, size: String((1 << 30) + 1))),
+            ("Bool size", try v2.entries(format: 2, size: "true")),
+            ("string size", try v2.entries(format: 2, size: "\"\(v2.patched.count)\"")),
+            ("fractional size", try v2.entries(format: 2, size: "\(v2.patched.count).5")),
+            ("exponent overflow", try v2.entries(format: 2, size: "1e30")),
+            ("integer overflow", try v2.entries(format: 2, size: "99999999999999999999")),
+            ("format 1 with size", try v2.entries(size: "1000")),
+            ("unknown format", try v2.entries(format: 3)),
+            ("format 2 with bsdiff payload", try v2.entries(format: 2, payloads: ["PhotoCraft.bsdiff"])),
+            ("format 1 with gzip payload", try v2.entries(payloads: ["PhotoCraft.gz"], payload: try gzip(v2.patched))),
+            ("both payloads", try v2.entries(format: 2, payloads: ["PhotoCraft.gz", "PhotoCraft.bsdiff"])),
+            ("no payload", try v2.entries(format: 2, payloads: [])),
+            ("not gzip", try v2.entries(format: 2, payload: notGzip)),
+            ("optional gzip header field", try v2.entries(format: 2, payload: namedHeader)),
+            ("payload far larger than declared size", try v2.entries(format: 2, size: "1000"))
+        ]
+        for (index, (label, entries)) in malformed.enumerated() {
+            let archive = try zip(entries)
+            let asset = v2.release("v0.5.\(index)", archive: archive)
+            let service = FakeService(pages:[try JSONSerialization.data(withJSONObject:[asset.1])], assets:[asset.0:archive])
+            do {
+                _ = try await PatchResolver.resolve(app:v2.app, bundledResources:root.appendingPathComponent("absent"), transport:v2.transport(service))
+                throw SmokeFailure(message: "Malformed format package was accepted: \(label)")
+            } catch is PatchResolutionFailure { }
+            try require(await service.counts().1 == [asset.0], "Malformed package \(label) was not downloaded and checked")
+            try v2.assertUntouched(); try v2.assertNoDownloads()
+        }
+        print("PASS \(malformed.count) invalid size fields and format/payload combinations are rejected without changes")
+
+        // The streaming decoder rejects every damaged member and removes its partial output.
+        let member = try gzip(v2.patched), expected = sha(v2.patched)
+        let hostileFile = v2Root.appendingPathComponent("hostile.gz"), output = v2Root.appendingPathComponent("hostile-out")
+        func rejects(_ bytes: Data, size: Int64 = Int64(v2.patched.count), digest: String = expected, _ label: String) throws {
+            try? manager.removeItem(at: hostileFile)
+            try bytes.write(to: hostileFile)
+            do {
+                try PatchPayload.inflateGzip(hostileFile, to: output, expectedSize: size, expectedSHA256: digest)
+                throw SmokeFailure(message: "Damaged gzip member was accepted: \(label)")
+            } catch is PatchResolutionFailure { }
+            try require(!manager.fileExists(atPath: output.path), "Rejected decode left partial output: \(label)")
+        }
+        for length in stride(from: 0, to: member.count, by: max(1, member.count / 60)) { try rejects(member.prefix(length), "truncated at \(length)") }
+        try rejects(member.dropLast(), "missing final byte")
+        for offset in [12, member.count / 3, member.count / 2, member.count - 20] {
+            var corrupt = member; corrupt[offset] ^= 0x55; try rejects(corrupt, "corrupt byte \(offset)")
+        }
+        var badCRC = member; badCRC[member.count - 8] ^= 1; try rejects(badCRC, "CRC-32 trailer")
+        var badLength = member; badLength[member.count - 4] ^= 1; try rejects(badLength, "ISIZE trailer")
+        try rejects(member + Data([0]), "one trailing byte")
+        try rejects(member + Data(repeating: 0, count: 70_000), "trailing zeros beyond one read")
+        try rejects(member + (try gzip(Data("own second member".utf8))), "second member")
+        // A member ending exactly at a 64 KiB read boundary: trailing data arrives only in the next read.
+        var aligned: (Data, Data)?
+        var noise: UInt32 = 0x2545f491, noiseBytes = Data()
+        for _ in 0..<(2 << 16) { noise ^= noise << 13; noise ^= noise >> 17; noise ^= noise << 5; noiseBytes.append(UInt8(truncatingIfNeeded: noise)) }
+        for length in stride(from: noiseBytes.count, to: noiseBytes.count - 4096, by: -1) {
+            let candidate = try gzip(noiseBytes.prefix(length))
+            if candidate.count % (64 << 10) == 0 { aligned = (Data(noiseBytes.prefix(length)), candidate); break }
+        }
+        guard let (alignedBytes, alignedMember) = aligned else { throw SmokeFailure(message: "Could not generate the own aligned gzip member") }
+        let alignedOutput = v2Root.appendingPathComponent("aligned-out")
+        try alignedMember.write(to: hostileFile, options: .atomic)
+        try PatchPayload.inflateGzip(hostileFile, to: alignedOutput, expectedSize: Int64(alignedBytes.count), expectedSHA256: sha(alignedBytes))
+        try require(try Data(contentsOf: alignedOutput) == alignedBytes, "Aligned member decoded incorrectly")
+        try manager.removeItem(at: alignedOutput)
+        try rejects(alignedMember + Data([0]), size: Int64(alignedBytes.count), digest: sha(alignedBytes), "trailing byte after a read boundary")
+        try rejects(alignedMember + (try gzip(Data("own second member".utf8))), size: Int64(alignedBytes.count), digest: sha(alignedBytes), "second member after a read boundary")
+        try rejects(member, size: Int64(v2.patched.count - 1), "output overruns declared size by one byte")
+        try rejects(member, size: Int64(v2.patched.count + 1), "output shorter than declared size")
+        try rejects(member, digest: sha(Data("another executable".utf8)), "SHA-256 mismatch")
+        try rejects(namedHeader, "optional header field")
+        try rejects(try rawDeflate(v2.patched), "raw deflate without gzip wrapper")
+        // An existing link at the destination is neither followed, replaced, nor removed.
+        let victim = v2Root.appendingPathComponent("victim")
+        try Data("own victim".utf8).write(to: victim)
+        try member.write(to: hostileFile, options: .atomic)
+        try manager.createSymbolicLink(at: output, withDestinationURL: victim)
+        do {
+            try PatchPayload.inflateGzip(hostileFile, to: output, expectedSize: Int64(v2.patched.count), expectedSHA256: expected)
+            throw SmokeFailure(message: "Decoder wrote through an existing link")
+        } catch is PatchResolutionFailure { }
+        try require(try manager.destinationOfSymbolicLink(atPath: output.path) == victim.path && (try Data(contentsOf: victim)) == Data("own victim".utf8),
+                    "Decoder changed an existing destination")
+        try manager.removeItem(at: output)
+        // A small member that expands far past its declared size stops at the declared size.
+        do {
+            try PatchPayload.inflateGzip(bomb, to: output, expectedSize: 1 << 20, expectedSHA256: expected)
+            throw SmokeFailure(message: "Expansion beyond the declared size was accepted")
+        } catch is PatchResolutionFailure { }
+        try require(!manager.fileExists(atPath: output.path), "Expansion rejection left partial output")
+        print("PASS gzip decoder: truncation, corruption, CRC/ISIZE, trailing data, second member, size, digest, links, expansion")
         print("Patch resolver smoke passed")
     }
 }

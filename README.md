@@ -10,6 +10,8 @@ PluginCraft runs supported Photoshop UXP commands and HTML panels directly from 
 
 The patcher verifies the official app and keeps the original bundle in a hidden backup folder next to it. To undo the patch, quit PhotoCraft, open the patcher again, select the same app, and click **Restore**. Restore works offline, including with backups made by earlier patchers. Restore before applying an official PhotoCraft update.
 
+If you use a patcher from PluginCraft 0.4.17 or earlier, download the new patcher once. Keep that copy for later PhotoCraft updates; it can retrieve newly qualified support without replacing the patcher itself.
+
 To update PluginCraft on the same PhotoCraft version, quit PhotoCraft and open the new patcher. Click **Restore** and **Done**. Open the new patcher again and click **Apply Patch** to install the update.
 
 If you've already updated PhotoCraft itself, quit it and open the same patcher. It looks for support matching the new version and executable fingerprint. Each PhotoCraft version has its own backup folder, preserving earlier backups. If support has not passed qualification yet, the patcher explains this and leaves the app unchanged. The small universal download retrieves support online. Larger version-labelled downloads bundle one payload for offline installation and can fetch support for other versions through the same interface.
@@ -80,7 +82,7 @@ git -C ../PhotoCraft-PluginCraft apply --unidiff-zero "$PWD/NativeHost/PhotoCraf
 open '.build/PhotoCraft with PluginCraft.app'
 ```
 
-To package an in-place patch on Apple silicon, build the reference app above and compile the patcher's interface. The packaging step requires `bsdiff` on the build machine.
+To package an in-place patch on Apple silicon, build the reference app above and compile the patcher's interface. The packaging step needs only the system `gzip`: format 2 packages carry the complete patched executable as one deterministic gzip member. Published format 1 (bsdiff) packages still install and restore.
 
 ```sh
 xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macos13.0 -O \

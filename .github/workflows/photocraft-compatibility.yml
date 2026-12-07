@@ -84,12 +84,10 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           rustup toolchain install stable --profile minimal
-          brew install bsdiff
+          test -x /usr/bin/gzip
           node --version
           xcrun swiftc --version
       - name: Qualify source, native worker, bridge and installer
-        env:
-          BSDIFF: /opt/homebrew/bin/bsdiff
         run: |
           python3 Scripts/photocraft_compatibility.py qualify \
             --candidate "$RUNNER_TEMP/discovery/candidate.json" \

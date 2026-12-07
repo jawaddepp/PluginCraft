@@ -64,12 +64,33 @@ enum PatchResolver {
         )
     }
 
+    /// Format 1 carries a bsdiff delta (`PhotoCraft.bsdiff`). Format 2 carries the complete
+    /// patched executable as one gzip member (`PhotoCraft.gz`) and must declare its exact size.
     struct Manifest: Decodable, Sendable {
         let formatVersion: Int
         let stockVersion: String
         let stockExecutableSHA256: String
         let patchedExecutableSHA256: String
         let architecture: String
+        /// Present only in format 2. A present `null`, Bool, string, fraction or overflow is rejected.
+        let patchedExecutableSize: Int64?
+
+        private enum CodingKeys: String, CodingKey {
+            case formatVersion, stockVersion, stockExecutableSHA256, patchedExecutableSHA256, architecture, patchedExecutableSize
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            formatVersion = try values.decode(Int.self, forKey: .formatVersion)
+            stockVersion = try values.decode(String.self, forKey: .stockVersion)
+            stockExecutableSHA256 = try values.decode(String.self, forKey: .stockExecutableSHA256)
+            patchedExecutableSHA256 = try values.decode(String.self, forKey: .patchedExecutableSHA256)
+            architecture = try values.decode(String.self, forKey: .architecture)
+            patchedExecutableSize = values.contains(.patchedExecutableSize) ? try values.decode(Int64.self, forKey: .patchedExecutableSize) : nil
+        }
+
+        /// The only payload resource this manifest's format may use.
+        var payloadName: String { formatVersion == 2 ? PatchPayload.gzipName : PatchPayload.bsdiffName }
     }
 
     private struct Release: Decodable {
@@ -210,11 +231,20 @@ enum PatchResolver {
         .init("Verified PluginCraft support is not available for this exact PhotoCraft \(version) build yet. Nothing was changed. Try again after support has been published.")
     }
 
-    private static func readManifest(_ resources: URL) throws -> Manifest {
-        let manifest = try JSONDecoder().decode(Manifest.self, from: boundedData(resources.appendingPathComponent("PatchManifest.json"), maximum: 64 << 10))
-        guard manifest.formatVersion == 1, manifest.architecture == "arm64", versionParts(manifest.stockVersion) != nil,
+    /// Shared by the resolver and the installer so both accept exactly the same manifests.
+    static func readManifest(_ resources: URL) throws -> Manifest {
+        let manifest: Manifest
+        do { manifest = try JSONDecoder().decode(Manifest.self, from: boundedData(resources.appendingPathComponent("PatchManifest.json"), maximum: 64 << 10)) }
+        catch let error as PatchResolutionFailure { throw error }
+        catch { throw PatchResolutionFailure("This support package has an unreadable or unsupported manifest.") }
+        guard [1, 2].contains(manifest.formatVersion), manifest.architecture == "arm64", versionParts(manifest.stockVersion) != nil,
               validDigest(manifest.stockExecutableSHA256), validDigest(manifest.patchedExecutableSHA256) else {
             throw PatchResolutionFailure("This support package requires a newer PluginCraft patcher.")
+        }
+        switch (manifest.formatVersion, manifest.patchedExecutableSize) {
+        case (1, nil): break
+        case (2, let size?) where size > 0 && size <= PatchPayload.maximumExecutableSize: break
+        default: throw PatchResolutionFailure("This support package declares an invalid patched executable size.")
         }
         return manifest
     }
@@ -222,18 +252,17 @@ enum PatchResolver {
     private static func validateResources(_ resources: URL, version: String, fingerprint: String, transport: Transport) throws {
         let manifest = try readManifest(resources)
         guard manifest.stockVersion == version, manifest.stockExecutableSHA256 == fingerprint else { throw notQualified(version) }
-        let allowed = Set(["PatchManifest.json", "PhotoCraft.bsdiff", "libPluginCraftHost.dylib", "PluginCraftLaunch", "LICENSE-PluginCraft", "PanelRuntime"])
+        let payload = manifest.payloadName
+        let allowed = Set(["PatchManifest.json", payload, "libPluginCraftHost.dylib", "PluginCraftLaunch", "LICENSE-PluginCraft", "PanelRuntime"])
         let names = Set(try FileManager.default.contentsOfDirectory(atPath: resources.path))
         guard names == allowed else { throw PatchResolutionFailure("The support package has missing or unexpected resources.") }
         for name in allowed where name != "PanelRuntime" {
             let size = try regularSize(resources.appendingPathComponent(name))
-            let limit: Int64 = name == "PhotoCraft.bsdiff" ? 512 << 20 : name == "libPluginCraftHost.dylib" ? 64 << 20 : 8 << 20
+            let limit: Int64 = name == payload ? PatchPayload.maximumPayloadSize : name == "libPluginCraftHost.dylib" ? 64 << 20 : 8 << 20
             guard size > 0, size <= limit else { throw PatchResolutionFailure("A support resource is empty or exceeds its size limit.") }
         }
-        let delta = try regularFile(resources.appendingPathComponent("PhotoCraft.bsdiff"))
-        defer { try? delta.close() }
-        guard try delta.read(upToCount: 8) == Data("BSDIFF40".utf8),
-              let launcher = String(data: try boundedData(resources.appendingPathComponent("PluginCraftLaunch"), maximum: 64 << 10), encoding: .utf8),
+        try PatchPayload.checkHeader(resources.appendingPathComponent(payload), manifest: manifest)
+        guard let launcher = String(data: try boundedData(resources.appendingPathComponent("PluginCraftLaunch"), maximum: 64 << 10), encoding: .utf8),
               launcher.hasPrefix("#!/bin/sh\n") else {
             throw PatchResolutionFailure("The support package has an invalid patch or launcher.")
         }
@@ -278,10 +307,13 @@ enum PatchResolver {
         let handle = try regularFile(file)
         defer { try? handle.close() }
         var hash = SHA256()
-        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+        // Drain each autoreleased chunk; otherwise the whole file stays resident until the task ends.
+        while try autoreleasepool(invoking: {
+            guard let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty else { return false }
             try Task.checkCancellation()
             hash.update(data: chunk)
-        }
+            return true
+        }) {}
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
@@ -294,7 +326,7 @@ enum PatchResolver {
         return data
     }
 
-    private static func regularFile(_ file: URL) throws -> FileHandle {
+    fileprivate static func regularFile(_ file: URL) throws -> FileHandle {
         let fd = Darwin.open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { throw PatchResolutionFailure("A required support file could not be opened.") }
         var status = stat()
@@ -344,6 +376,123 @@ enum PatchResolver {
             }
         }
         return error
+    }
+}
+
+/// Executable payloads. Format 2 is one RFC 1952 gzip member, as `/usr/bin/gzip -n -9 -c` writes
+/// it: no name, comment, extra field or header CRC. https://www.rfc-editor.org/rfc/rfc1952
+/// zlib checks the member's CRC-32 and ISIZE trailer (https://zlib.net/manual.html, inflateInit2);
+/// this decoder adds the exact declared size, the SHA-256 and end of file after the only member.
+enum PatchPayload {
+    static let bsdiffName = "PhotoCraft.bsdiff"
+    static let gzipName = "PhotoCraft.gz"
+    static let maximumExecutableSize: Int64 = 1 << 30
+    static let maximumPayloadSize: Int64 = 512 << 20
+    private static let chunk = 64 << 10
+
+    /// Deflate stores incompressible data with a few bytes per block, so a genuine member is never
+    /// much larger than its output. This bound is far above zlib's compressBound plus the gzip wrapper.
+    static func maximumGzipSize(executableSize: Int64) -> Int64 {
+        min(maximumPayloadSize, executableSize + (executableSize >> 10) + (1 << 16))
+    }
+
+    /// A cheap preflight before any copy of the app is made. Apply still decodes and verifies everything.
+    static func checkHeader(_ payload: URL, manifest: PatchResolver.Manifest) throws {
+        let handle = try PatchResolver.regularFile(payload)
+        defer { try? handle.close() }
+        var status = stat()
+        guard fstat(handle.fileDescriptor, &status) == 0, status.st_size > 0, status.st_size <= maximumPayloadSize else { throw damaged() }
+        switch (manifest.formatVersion, manifest.patchedExecutableSize) {
+        case (1, nil):
+            guard try handle.read(upToCount: 8) == Data("BSDIFF40".utf8) else { throw damaged() }
+        case (2, let size?) where size > 0 && size <= maximumExecutableSize:
+            // 10-byte header + at least an empty final block + 8-byte trailer.
+            guard status.st_size >= 20, status.st_size <= maximumGzipSize(executableSize: size),
+                  let header = try handle.read(upToCount: 4), header == Data([0x1f, 0x8b, 0x08, 0x00]) else { throw damaged() }
+        default:
+            throw damaged()
+        }
+    }
+
+    /// Streams one gzip member into a new private file. Memory stays at two fixed 64 KiB buffers
+    /// plus zlib's 32 KiB window, whatever the input claims. On any failure the new file is removed;
+    /// an existing path or link at `destination` is never opened, followed or removed.
+    static func inflateGzip(_ source: URL, to destination: URL, expectedSize: Int64, expectedSHA256: String) throws {
+        guard expectedSize > 0, expectedSize <= maximumExecutableSize else { throw damaged() }
+        let input = try PatchResolver.regularFile(source)
+        defer { try? input.close() }
+        var status = stat()
+        guard fstat(input.fileDescriptor, &status) == 0, status.st_size >= 20,
+              status.st_size <= maximumGzipSize(executableSize: expectedSize) else { throw damaged() }
+        let fd = Darwin.open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard fd >= 0 else { throw PatchResolutionFailure("The patched executable could not be staged. Nothing was changed.") }
+        var complete = false
+        defer {
+            Darwin.close(fd)
+            if !complete { Darwin.unlink(destination.path) }
+        }
+        let inputBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunk)
+        let outputBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunk)
+        defer { inputBuffer.deallocate(); outputBuffer.deallocate() }
+        var stream = z_stream()
+        // 16 + MAX_WBITS: gzip wrapper only (no zlib or raw stream), with trailer verification.
+        guard inflateInit2_(&stream, 16 + MAX_WBITS, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else { throw damaged() }
+        defer { inflateEnd(&stream) }
+        var produced: Int64 = 0, hash = SHA256(), ended = false, first = true
+        while !ended {
+            try Task.checkCancellation()
+            let count = try readSome(input.fileDescriptor, inputBuffer)
+            guard count > 0 else { throw damaged() } // End of file inside the member.
+            if first {
+                // zlib accepts optional header fields; the builder never writes them.
+                guard count >= 4, inputBuffer[0] == 0x1f, inputBuffer[1] == 0x8b, inputBuffer[2] == 0x08, inputBuffer[3] == 0 else { throw damaged() }
+                first = false
+            }
+            stream.next_in = inputBuffer
+            stream.avail_in = UInt32(count)
+            repeat {
+                stream.next_out = outputBuffer
+                stream.avail_out = UInt32(chunk)
+                let result = zlib.inflate(&stream, Z_NO_FLUSH)
+                let size = chunk - Int(stream.avail_out)
+                // Z_BUF_ERROR with nothing produced and all input used means zlib needs more input.
+                if result == Z_BUF_ERROR, size == 0, stream.avail_in == 0 { break }
+                guard result == Z_OK || result == Z_STREAM_END, Int64(size) <= expectedSize - produced else { throw damaged() }
+                if size > 0 {
+                    try writeAll(fd, outputBuffer, size)
+                    hash.update(bufferPointer: UnsafeRawBufferPointer(start: outputBuffer, count: size))
+                    produced += Int64(size)
+                }
+                if result == Z_STREAM_END { ended = true; break }
+            } while stream.avail_in > 0 || stream.avail_out == 0
+        }
+        // A second member or any trailing byte is not part of the verified format.
+        guard stream.avail_in == 0, try readSome(input.fileDescriptor, inputBuffer) == 0 else { throw damaged() }
+        let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        guard produced == expectedSize, digest == expectedSHA256 else { throw damaged() }
+        guard fsync(fd) == 0 else { throw PatchResolutionFailure("The patched executable could not be saved. Nothing was changed.") }
+        complete = true
+    }
+
+    private static func readSome(_ fd: Int32, _ buffer: UnsafeMutablePointer<UInt8>) throws -> Int {
+        while true {
+            let count = Darwin.read(fd, buffer, chunk)
+            if count >= 0 { return count }
+            guard errno == EINTR else { throw damaged() }
+        }
+    }
+
+    private static func writeAll(_ fd: Int32, _ buffer: UnsafeMutablePointer<UInt8>, _ count: Int) throws {
+        var written = 0
+        while written < count {
+            let result = Darwin.write(fd, buffer + written, count - written)
+            if result > 0 { written += result; continue }
+            guard result < 0, errno == EINTR else { throw PatchResolutionFailure("The patched executable could not be saved. Nothing was changed.") }
+        }
+    }
+
+    private static func damaged() -> PatchResolutionFailure {
+        .init("The PhotoCraft payload is damaged, incomplete, or does not match its verified fingerprint. Nothing was changed.")
     }
 }
 
@@ -578,7 +727,9 @@ struct PatchResourceArchive {
     }
 
     func extractResources(to destination: URL) throws {
-        let fixed = Set(["PatchManifest.json", "PhotoCraft.bsdiff", "libPluginCraftHost.dylib", "PluginCraftLaunch", "LICENSE-PluginCraft"])
+        let fixed = Set(["PatchManifest.json", "libPluginCraftHost.dylib", "PluginCraftLaunch", "LICENSE-PluginCraft"])
+        // Exactly one executable payload. Validation later accepts only the one the manifest's format names.
+        let payloads = Set([PatchPayload.bsdiffName, PatchPayload.gzipName])
         var chosen: [(Member, String)] = []
         for member in members where !member.directory && member.name.hasPrefix(Self.prefix) {
             // Older ditto archives keep AppleDouble metadata beside the original file.
@@ -588,20 +739,20 @@ struct PatchResourceArchive {
                 continue
             }
             let relative = String(member.name.dropFirst(Self.prefix.count))
-            if fixed.contains(relative) { chosen.append((member, relative)); continue }
+            if fixed.contains(relative) || payloads.contains(relative) { chosen.append((member, relative)); continue }
             if relative.hasPrefix("PanelRuntime/") && PatchResolver.safeScriptName(String(relative.dropFirst(13))) {
                 chosen.append((member, relative)); continue
             }
             throw Self.invalid()
         }
         let names = Set(chosen.map(\.1)), scripts = chosen.filter { $0.1.hasPrefix("PanelRuntime/") }
-        guard fixed.isSubset(of: names), (3...64).contains(scripts.count),
+        guard fixed.isSubset(of: names), names.intersection(payloads).count == 1, (3...64).contains(scripts.count),
               Set(["PanelRuntime/bootstrap.js", "PanelRuntime/photoshop.js", "PanelRuntime/uxp.js"]).isSubset(of: names) else { throw Self.invalid() }
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         try FileManager.default.createDirectory(at: destination.appendingPathComponent("PanelRuntime"), withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         for (member, relative) in chosen {
             try Task.checkCancellation()
-            let maximum = relative == "PhotoCraft.bsdiff" ? 512 << 20 : relative == "libPluginCraftHost.dylib" ? 64 << 20 : 8 << 20
+            let maximum = payloads.contains(relative) ? Int(PatchPayload.maximumPayloadSize) : relative == "libPluginCraftHost.dylib" ? 64 << 20 : 8 << 20
             guard member.size > 0, member.size <= maximum else { throw Self.invalid() }
             try extract(member, to: destination.appendingPathComponent(relative))
         }
@@ -622,7 +773,8 @@ struct PatchResourceArchive {
         var ended = member.method == 0
         while remaining > 0 {
             try Task.checkCancellation()
-            let input = try file.read(upToCount: min(remaining, 64 << 10)) ?? Data()
+            // Drain the autoreleased chunk now, or a large member stays resident until extraction ends.
+            let input = try autoreleasepool { try file.read(upToCount: min(remaining, 64 << 10)) } ?? Data()
             guard !input.isEmpty else { throw Self.invalid() }
             remaining -= input.count
             if member.method == 0 {

@@ -9,14 +9,6 @@ private struct PatchFailure: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-private struct PatchManifest: Decodable, Sendable {
-    let formatVersion: Int
-    let stockVersion: String
-    let stockExecutableSHA256: String
-    let patchedExecutableSHA256: String
-    let architecture: String
-}
-
 private struct InPlacePatch: Sendable {
     private static let bundleID = "ai.storyteller.photocraft"
     private static let marker = "PluginCraftInPlacePatch"
@@ -25,7 +17,7 @@ private struct InPlacePatch: Sendable {
     private static let originalRequirement =
         #"=anchor apple generic and identifier "ai.storyteller.photocraft" and certificate leaf[subject.OU] = "DJ6XS33FX8""#
     private let resources: URL?
-    private let manifest: PatchManifest?
+    private let manifest: PatchResolver.Manifest?
     private let stockVersion: String
     private let originalExecutableSHA256: String?
     let app: URL
@@ -33,12 +25,9 @@ private struct InPlacePatch: Sendable {
     init(app: URL, resources: URL) throws {
         self.app = app.resolvingSymlinksInPath().standardizedFileURL
         self.resources = resources
-        let manifest = try JSONDecoder().decode(PatchManifest.self, from: Data(contentsOf: resources.appendingPathComponent("PatchManifest.json")))
-        let versionParts = manifest.stockVersion.split(separator: ".", omittingEmptySubsequences: false)
-        guard manifest.formatVersion == 1, manifest.architecture == "arm64", versionParts.count == 3,
-              versionParts.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }) else {
-            throw PatchFailure("This PluginCraft patch package is unsupported.")
-        }
+        // The resolver's bounded parser: formats 1 and 2, arm64, exact digests, and a declared
+        // format 2 size of at most 1 GiB. Anything else fails before the app is touched.
+        let manifest = try PatchResolver.readManifest(resources)
         self.manifest = manifest
         stockVersion = manifest.stockVersion
         originalExecutableSHA256 = manifest.stockExecutableSHA256
@@ -109,6 +98,7 @@ private struct InPlacePatch: Sendable {
     private func applyLocked() throws {
         guard let manifest, let resources else { throw PatchFailure("Select a matching patch before applying it.") }
         try validateOriginal(app)
+        let payload = try preflightPayload(manifest, resources: resources)
         try recoverInterruptedBackup()
         cleanAbandonedStages()
 
@@ -125,7 +115,16 @@ private struct InPlacePatch: Sendable {
 
         let executable = executable(at: stagedApp)
         let newExecutable = executable.deletingLastPathComponent().appendingPathComponent("PhotoCraft-patched")
-        try run("/usr/bin/bspatch", [executable.path, newExecutable.path, resources.appendingPathComponent("PhotoCraft.bsdiff").path])
+        if manifest.formatVersion == 1 {
+            try run("/usr/bin/bspatch", [executable.path, newExecutable.path, payload.path])
+        } else {
+            // Format 2 replaces the verified official executable with the complete patched one.
+            guard let size = manifest.patchedExecutableSize else { throw PatchFailure("This PluginCraft patch package is unsupported.") }
+            try PatchPayload.inflateGzip(payload, to: newExecutable, expectedSize: size, expectedSHA256: manifest.patchedExecutableSHA256)
+            guard try FileManager.default.attributesOfItem(atPath: newExecutable.path)[.size] as? Int64 == size else {
+                throw PatchFailure("The patched executable failed verification.")
+            }
+        }
         guard try sha256(newExecutable) == manifest.patchedExecutableSHA256 else {
             throw PatchFailure("The patched executable failed verification.")
         }
@@ -194,6 +193,18 @@ private struct InPlacePatch: Sendable {
         #endif
         // The original bundle is active after the exchange. The remaining copy is the patch.
         try? FileManager.default.removeItem(at: backupFolder)
+    }
+
+    /// The payload the manifest's format names must be the only payload present and must
+    /// carry that format's header. Checked before any copy, backup or swap is attempted.
+    private func preflightPayload(_ manifest: PatchResolver.Manifest, resources: URL) throws -> URL {
+        let other = manifest.formatVersion == 2 ? PatchPayload.bsdiffName : PatchPayload.gzipName
+        guard try fileStatus(resources.appendingPathComponent(other)) == nil else {
+            throw PatchFailure("This PluginCraft patch package contains a payload for a different format.")
+        }
+        let payload = resources.appendingPathComponent(manifest.payloadName)
+        try PatchPayload.checkHeader(payload, manifest: manifest)
+        return payload
     }
 
     private func withDestinationLock(_ operation: () throws -> Void) throws {
@@ -381,7 +392,13 @@ private struct InPlacePatch: Sendable {
         let input = try FileHandle(forReadingFrom: file)
         defer { try? input.close() }
         var hash = SHA256()
-        while let bytes = try input.read(upToCount: 1_048_576), !bytes.isEmpty { hash.update(data: bytes) }
+        // Each chunk is an autoreleased NSData. Drain it per chunk, or hashing the official
+        // executable keeps its full size resident until the operation ends.
+        while try autoreleasepool(invoking: {
+            guard let bytes = try input.read(upToCount: 1_048_576), !bytes.isEmpty else { return false }
+            hash.update(data: bytes)
+            return true
+        }) {}
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 

@@ -16,9 +16,13 @@ stock_app=$1
 patched_app=$2
 patcher=$3
 output=$4
-bsdiff=${BSDIFF:-bsdiff}
 bundle_name="PhotoCraft PluginCraft Patcher.app"
-manifest_version=1
+# Format 2 ships the complete patched executable as one deterministic gzip member. It needs
+# only the system gzip and bounded memory. Published format 1 (bsdiff) packages stay installable.
+manifest_version=2
+# These match PatchPayload in NativeHost/PatchResolver.swift.
+maximum_executable=1073741824
+maximum_payload=536870912
 patcher_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$source_root/Info.plist")
 patcher_build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$source_root/Info.plist")
 
@@ -26,8 +30,7 @@ stock_editor="$stock_app/Contents/MacOS/PhotoCraft"
 patched_editor="$patched_app/Contents/MacOS/PhotoCraft"
 host="$patched_app/Contents/Frameworks/libPluginCraftHost.dylib"
 
-command -v "$bsdiff" >/dev/null 2>&1 ||
-    fail 'The release builder needs bsdiff. Install it or set BSDIFF to its executable path.'
+[ -x /usr/bin/gzip ] || fail 'The release builder needs the system gzip.'
 [ -x "$stock_editor" ] && [ -x "$patched_editor" ] && [ -x "$patcher" ] ||
     fail 'Provide the stock app, the patched app, and the compiled patcher executable.'
 stock_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$stock_app/Contents/Info.plist")
@@ -60,11 +63,29 @@ resources="$bundle/Contents/Resources"
 mkdir -p "$bundle/Contents/MacOS" "$resources/PanelRuntime"
 
 sha256() { /usr/bin/shasum -a 256 "$1" | cut -d ' ' -f 1; }
-printf '%s\n' 'Generating the binary delta…'
-"$bsdiff" "$stock_editor" "$patched_editor" "$resources/PhotoCraft.bsdiff"
-/usr/bin/bspatch "$stock_editor" "$work/reconstructed" "$resources/PhotoCraft.bsdiff"
+size() { /usr/bin/stat -f %z "$1"; }
+payload="$resources/PhotoCraft.gz"
+patched_size=$(size "$patched_editor")
+[ "$patched_size" -gt 0 ] && [ "$patched_size" -le "$maximum_executable" ] ||
+    fail 'The patched executable is empty or larger than 1 GiB.'
+patched_sha=$(sha256 "$patched_editor")
+printf '%s\n' 'Compressing the patched executable…'
+# -n omits the name and time stamp, so the same executable always gives the same bytes.
+/usr/bin/gzip -n -9 -c "$patched_editor" > "$payload"
+# Verify independently of the compressor: one plain member, complete, exact size and digest.
+payload_size=$(size "$payload")
+[ "$payload_size" -le "$maximum_payload" ] &&
+[ "$payload_size" -le $((patched_size + patched_size / 1024 + 65536)) ] ||
+    fail 'The compressed executable exceeds the installer payload limit.'
+[ "$(/usr/bin/head -c 4 "$payload" | /usr/bin/od -An -tx1 | tr -d ' \n')" = 1f8b0800 ] ||
+    fail 'The compressed executable has an unexpected gzip header.'
+/usr/bin/gzip -t "$payload"
+/usr/bin/gzip -d -c "$payload" > "$work/reconstructed"
+[ "$(size "$work/reconstructed")" = "$patched_size" ] &&
+[ "$(sha256 "$work/reconstructed")" = "$patched_sha" ] &&
 cmp "$patched_editor" "$work/reconstructed" ||
     fail 'Verifying the reconstructed executable failed.'
+rm -f -- "$work/reconstructed"
 
 cp "$patcher" "$bundle/Contents/MacOS/PluginCraftPatcher"
 cp "$host" "$resources/"
@@ -78,7 +99,8 @@ cat > "$resources/PatchManifest.json" <<EOF
   "formatVersion": $manifest_version,
   "stockVersion": "$stock_version",
   "stockExecutableSHA256": "$(sha256 "$stock_editor")",
-  "patchedExecutableSHA256": "$(sha256 "$patched_editor")",
+  "patchedExecutableSHA256": "$patched_sha",
+  "patchedExecutableSize": $patched_size,
   "architecture": "arm64"
 }
 EOF
