@@ -152,7 +152,7 @@ Adjustment compatibility validates noninteractive Action Manager metadata, brigh
 
 ActionJSON property reads return detached values. Preparing a preset by changing a returned settings object cannot alter the last successful settings or the workspace snapshot, including when Apply fails. The next successful delivery advances the cached settings.
 
-ActionJSON layer-name references search from the bottom of the visual stack, including inside groups. Cached property reads follow the same rule as native mutations, so an older preview with a duplicate name cannot intercept an update intended for a lower processing layer. Explicit layer IDs remain exact; PhotoCraft's native command-name lookup keeps its existing rules.
+ActionJSON layer-name references search from the bottom of the visual stack, including inside groups. Cached property reads follow the same rule as native mutations, so an older preview with a duplicate name cannot intercept an update intended for a lower processing layer. Explicit layer IDs remain exact; PhotoCraft's native command-name lookup keeps its existing rules. This compatibility rule follows a [firsthand duplicate-name report on Adobe's developer forum](https://forums.creativeclouddeveloper.com/t/batchplay-select-layer-doesnt-work-when-multiple-layers-have-the-same-name/2416); extending the same visual order to nested groups is our consistent adapter policy.
 
 Selection refreshes wait until reserved modal operations finish. An intermediate Apply therefore cannot reload older settings over a newer preset choice while more Applies are waiting. Listeners receive the final committed selection, including when a later operation fails.
 
