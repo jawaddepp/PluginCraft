@@ -44,7 +44,7 @@ REQUIRED_GATES = {
     "helper-tests", "resolver-tests", "swift-host-typecheck", "worker-tests", "worker-test-count",
     "panelactions", "panelnativeactions", "panelactionordering", "paneldownloadbridge", "panelstorageurl", "panelkeyboardshortcuts",
     "ccx-smoke", "uxp-smoke", "panel-smoke", "native-release-build", "native-cli-build",
-    "candidate-signature", "actual-worker-native-and-psd-reapply", "official-developer-id", "patcher-build",
+    "candidate-signature", "actual-worker-native-and-psd-reapply", "official-developer-id", "official-arm64", "patcher-build",
     "patcher-package", "inplace-and-native-bridge", "official-stock-still-signed", "patcher-archive-parity",
     "unpacked-patcher-signature", "source-archive-parity",
 }
@@ -380,7 +380,13 @@ def official_stock(work: Path, candidate: dict, gates: Gates) -> Path:
             and info.get("CFBundleShortVersionString") == candidate["version"] and "PluginCraftInPlacePatch" not in info,
             "The stock application identity differs from the official release.")
     gates.run("official-developer-id", ["/usr/bin/codesign", "--verify", "--deep", "--strict", "-R", OFFICIAL_REQUIREMENT, stock])
-    gates.run("official-arm64", ["/usr/bin/lipo", "-verify_arch", "arm64", stock / "Contents/MacOS/PhotoCraft"])
+    executable = stock / "Contents/MacOS/PhotoCraft"
+    (gates.logs / "official-stock-identity.json").write_text(json.dumps({
+        "version": info["CFBundleShortVersionString"], "executableSHA256": sha256(executable),
+        "dmgSHA256": candidate["stock"]["sha256"],
+    }, indent=2) + "\n")
+    gates.run("official-architectures", ["/usr/bin/lipo", executable, "-archs"])
+    gates.run("official-arm64", ["/usr/bin/lipo", executable, "-verify_arch", "arm64"])
     return stock
 
 
