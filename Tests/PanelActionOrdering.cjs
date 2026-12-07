@@ -324,6 +324,47 @@ async function checkProgrammaticControlActivation() {
 }
 
 async function main() {
+    // ActionJSON name references search the visual stack from the bottom, independently of
+    // the active layer and Map insertion order. Native snapshots arrive top-first; nested
+    // children below a group header must be visited before that header when searching upward.
+    {
+        let includeBottomSibling = true;
+        const host = makeHost({stateAfterStep: (_, state, layer) => ({...state, layers: [layer,
+            {...layer, id: 20, name: 'Own duplicate', kind: 'Group', opacity: .9, children: [
+                {...layer, id: 21, name: 'Own duplicate', opacity: .75},
+                {...layer, id: 22, name: 'Own duplicate', opacity: .25}
+            ]},
+            ...(includeBottomSibling ? [{...layer, id: 23, name: 'Own duplicate', opacity: .1}] : [])
+        ]})});
+        const named = {_obj: 'get', _target: [{_property: 'opacity'}, {_ref: 'layer', _name: 'Own duplicate'}]};
+        await host.ps.core.executeAsModal(async () => {
+            await host.ps.action.batchPlay([op('set', 0)]);
+            assert.equal(host.ps.action.batchPlay([named], {synchronousExecution: true})[0].opacity, 26,
+                'the bottom matching sibling wins while another layer is active');
+            const parent = host.ps.app.activeDocument.layers.find(layer => layer.kind === 'group');
+            const byID = {_obj: 'get', _target: [{_property: 'opacity'}, {_ref: 'layer', _id: parent.id}]};
+            assert.equal(host.ps.action.batchPlay([byID], {synchronousExecution: true})[0].opacity, 230,
+                'an explicit target ID remains exact even when its name is duplicated');
+            includeBottomSibling = false;
+            await host.ps.action.batchPlay([op('set', 1)]);
+            const [nested] = await host.ps.action.batchPlay([named]);
+            assert.equal(nested.opacity, 64, 'the lowest child wins before the matching parent header');
+        });
+    }
+    {
+        const host = makeHost();
+        const doc = host.ps.app.activeDocument;
+        const older = await doc.createPixelLayer({name: 'Own moved duplicate'});
+        older.opacity = 35;
+        const newer = await doc.createPixelLayer({name: 'Own moved duplicate'});
+        newer.opacity = 70;
+        await newer.move(older, host.ps.constants.ElementPlacement.PLACEAFTER);
+        doc.activeLayers = [older];
+        const [named] = host.ps.action.batchPlay([{_obj: 'get', _target: [
+            {_property: 'opacity'}, {_ref: 'layer', _name: 'Own moved duplicate'}
+        ]}], {synchronousExecution: true});
+        assert.equal(named.opacity, 179, 'virtual name reads follow the moved stack, not creation order');
+    }
     const refuse = d => d._obj === 'transform' ? REFUSED : null;
     await checkOwnedControlOrigins();
     await checkProgrammaticControlActivation();

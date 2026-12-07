@@ -1177,6 +1177,25 @@
             reference._id == null && reference._name == null && reference._index == null;
     }
 
+    function actionLayerNamed(name, layerIDs, layers) {
+        // ActionJSON resolves duplicate names from the bottom of the visual stack. Our DOM
+        // arrays are top-first, with a group header before its children. Match the worker's
+        // lookup without changing the DOM collection order or relying on Map insertion order.
+        // https://forums.creativeclouddeveloper.com/t/batchplay-select-layer-doesnt-work-when-multiple-layers-have-the-same-name/2416
+        const pending = layerIDs.map(id => [id, false]);
+        while (pending.length) {
+            const [id, visited] = pending.pop();
+            const layer = layers.get(id);
+            if (!layer) continue;
+            if (visited) {
+                if (layer.name === name) return id;
+                continue;
+            }
+            pending.push([id, true]);
+            for (const child of layer.children ?? []) pending.push([child, false]);
+        }
+    }
+
     function actionGet(descriptor) {
         const references = descriptor._target;
         if (!Array.isArray(references) || references.some(ref => !ref || typeof ref !== 'object')) {
@@ -1210,7 +1229,7 @@
         let result;
         if (layerReference) {
             const target = activeReference(layerReference) ? selected[0] : layerReference._id ??
-                [...layers].find(([, layer]) => layer.name === layerReference._name)?.[0];
+                actionLayerNamed(layerReference._name, current?.roots ?? committedView?.roots ?? roots, layers);
             if (!Number.isSafeInteger(target) || (!activeReference(layerReference) &&
                 (layerReference._enum != null || layerReference._value != null || layerReference._index != null ||
                     (layerReference._name != null && layerReference._id != null)))) {
