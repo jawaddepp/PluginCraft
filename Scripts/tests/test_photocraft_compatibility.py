@@ -179,6 +179,22 @@ class CompatibilityTests(unittest.TestCase):
         log.write_text("test result: ok. 44 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n")
         self.assertGreater(compatibility.worker_test_count(log), 43)
 
+    def test_history_gate_requires_both_stamp_regressions_and_no_ignored_tests(self):
+        log = self.root / "history.log"
+        names = ("plugincraft_content_stamps_follow_history_versions_and_nothing_else",
+                 "plugincraft_content_stamps_are_not_reissued_after_a_context_reset")
+        lines = "".join(f"test control::tests::{name} ... ok\n" for name in names)
+        passing = lines + "test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out;\n"
+        for invalid in (passing.replace("14 passed", "0 passed"),
+                        passing.replace("0 ignored", "1 ignored"),
+                        passing.replace(lines.splitlines()[0] + "\n", ""),
+                        passing.replace(lines.splitlines()[1] + "\n", "")):
+            log.write_text(invalid)
+            with self.assertRaises(compatibility.QualificationError):
+                compatibility.history_version_test_count(log)
+        log.write_text(passing)
+        self.assertEqual(compatibility.history_version_test_count(log), 14)
+
     def publication_fixture(self):
         output = self.root / "qualified"
         output.mkdir()
@@ -194,7 +210,7 @@ class CompatibilityTests(unittest.TestCase):
         for name in names:
             (output / name).write_bytes(b"Own publication inventory fixture: " + name.encode())
         report = {"schema": 1, "status": "qualified", "candidate": candidate, "passedGates": sorted(compatibility.REQUIRED_GATES),
-                  "nativeCliPresent": True, "workerTestCount": 43,
+                  "nativeCliPresent": True, "workerTestCount": 43, "historyVersionTestCount": 14,
                   "artifacts": [{"name": name, "size": (output / name).stat().st_size, "sha256": compatibility.sha256(output / name)} for name in names]}
         self.write_report(output, report)
         return output, report, commit
@@ -220,10 +236,19 @@ class CompatibilityTests(unittest.TestCase):
 
     def test_status_alone_cannot_publish_without_every_required_gate(self):
         output, report, commit = self.publication_fixture()
-        report["passedGates"].remove("inplace-and-native-bridge")
-        self.write_report(output, report)
-        with self.assertRaisesRegex(compatibility.QualificationError, "gates did not all"):
-            compatibility.publication_files(output, commit)
+        for missing in sorted(compatibility.REQUIRED_GATES):
+            with self.subTest(missing=missing):
+                report["passedGates"] = sorted(compatibility.REQUIRED_GATES - {missing})
+                self.write_report(output, report)
+                with self.assertRaisesRegex(compatibility.QualificationError, "gates did not all"):
+                    compatibility.publication_files(output, commit)
+        report["passedGates"] = sorted(compatibility.REQUIRED_GATES)
+        for count in (0, 13):
+            with self.subTest(historyVersionTestCount=count):
+                report["historyVersionTestCount"] = count
+                self.write_report(output, report)
+                with self.assertRaisesRegex(compatibility.QualificationError, "gates did not all"):
+                    compatibility.publication_files(output, commit)
 
     def publication_context(self, service, commit):
         from contextlib import ExitStack

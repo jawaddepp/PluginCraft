@@ -41,10 +41,10 @@ API_LIMIT = 8 << 20
 ASSET_LIMIT = 768 << 20
 REQUIRED_GATES = {
     "reviewed-patch-apply", "reviewed-patch-reverse-check", "parity-forward", "parity-reverse",
-    "helper-tests", "resolver-tests", "swift-host-typecheck", "worker-tests", "worker-test-count",
+    "helper-tests", "resolver-tests", "swift-host-typecheck", "editor-dock-key-tests", "history-sync-smoke", "history-version-tests", "history-version-test-count", "worker-tests", "worker-test-count",
     "panelactions", "panelnativeactions", "panelactionordering", "paneldownloadbridge", "panelstorageurl", "panelkeyboardshortcuts",
     "ccx-smoke", "uxp-smoke", "panel-smoke", "native-release-build", "native-cli-build",
-    "candidate-signature", "actual-worker-native-and-psd-reapply", "official-developer-id", "official-arm64", "patcher-build",
+    "candidate-signature", "native-history-sync", "actual-worker-native-and-psd-reapply", "official-developer-id", "official-arm64", "patcher-build", "payload-format-smoke",
     "patcher-package", "inplace-and-native-bridge", "official-stock-still-signed", "patcher-archive-parity",
     "unpacked-patcher-signature", "source-archive-parity",
 }
@@ -489,6 +489,18 @@ def worker_test_count(log: Path) -> int:
     return int(results[0][0])
 
 
+def history_version_test_count(log: Path) -> int:
+    text = log.read_text()
+    results = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", text)
+    require(len(results) == 1 and int(results[0][0]) >= 14 and results[0][1:] == ("0", "0"),
+            "The history and guard module must run at least its 14 reviewed tests with no failures or ignored tests.")
+    for name in ("plugincraft_content_stamps_follow_history_versions_and_nothing_else",
+                 "plugincraft_content_stamps_are_not_reissued_after_a_context_reset"):
+        require(re.search(r"^test control::tests::" + name + r" \.\.\. ok$", text, re.MULTILINE) is not None,
+                "The native history stamp regressions must both run and pass.")
+    return int(results[0][0])
+
+
 def inventory(root: Path) -> dict[str, tuple]:
     result = {}
     for path in root.rglob("*"):
@@ -588,7 +600,12 @@ def qualify(root: Path, candidate_path: Path, work: Path, output: Path) -> dict:
     for suite in ("PanelActions", "PanelNativeActions", "PanelActionOrdering", "PanelDownloadBridge", "PanelStorageURL", "PanelKeyboardShortcuts"):
         gates.run(suite.lower(), ["node", f"Tests/{suite}.cjs"], cwd=root)
     gates.run("swift-host-typecheck", ["/usr/bin/xcrun", "swiftc", "-typecheck", "-warnings-as-errors", "-swift-version", "6", "Shared/UXPWire.swift", *sorted(root.glob("Sources/*.swift"))], cwd=root)
+    gates.run("editor-dock-key-tests", [root / "Tests/EditorPanelDockKeys.sh"], cwd=root, env=env)
     gates.run("resolver-tests", [root / "Tests/PatchResolverSmoke.sh"], cwd=root, env=env)
+    gates.run("history-sync-smoke", [root / "Tests/PhotoCraftHistorySync.sh"], cwd=root, env=env)
+    gates.run("history-version-tests", ["cargo", "test", "--locked", "--release", "-p", "photocraft-ui-egui", "--features", "plugincraft", "--lib", "plugincraft_", "--", "--test-threads=4"], cwd=engine, env=env)
+    history_version_count = history_version_test_count(gates.logs / "history-version-tests.log")
+    gates.passed.append("history-version-test-count")
     gates.run("ccx-smoke", [root / "Tests/CCXSmoke.sh"], cwd=root, env=env)
     gates.run("uxp-smoke", [root / "Tests/UXPSmoke.sh"], cwd=root, env=env)
     gates.run("panel-smoke", [root / "Tests/PanelSmoke.sh"], cwd=root, env=env)
@@ -605,6 +622,7 @@ def qualify(root: Path, candidate_path: Path, work: Path, output: Path) -> dict:
     env["PLUGINCRAFT_TEST_CLI"] = str(cli)
     executable = app / "Contents/MacOS/PhotoCraft"
     gates.run("candidate-signature", ["/usr/bin/codesign", "--verify", "--deep", "--strict", app])
+    gates.run("native-history-sync", [root / "Tests/PhotoCraftHistorySync.sh", executable], cwd=root, env=env)
     worker_transport(executable, work / "worker-transport", gates)
     stock = official_stock(work, candidate, gates)
     patcher = work / "PluginCraftPatcher"
@@ -613,10 +631,17 @@ def qualify(root: Path, candidate_path: Path, work: Path, output: Path) -> dict:
     gates.run("patcher-package", [root / "make-in-place-patch.sh", stock, app, patcher, work / "Package"], cwd=root, env=env)
     patcher_app = work / "Package/PhotoCraft PluginCraft Patcher.app"
     manifest = json.loads((patcher_app / "Contents/Resources/PatchManifest.json").read_text())
-    require(manifest.get("formatVersion") == 1 and manifest.get("architecture") == "arm64"
+    payload_resources = patcher_app / "Contents/Resources"
+    require(manifest.get("formatVersion") == 2 and manifest.get("architecture") == "arm64"
             and manifest.get("stockVersion") == candidate["version"]
             and manifest.get("stockExecutableSHA256") == sha256(stock / "Contents/MacOS/PhotoCraft")
-            and manifest.get("patchedExecutableSHA256") == sha256(executable), "The packaged payload manifest differs from the tested applications.")
+            and manifest.get("patchedExecutableSHA256") == sha256(executable)
+            and type(manifest.get("patchedExecutableSize")) is int
+            and manifest.get("patchedExecutableSize") == executable.stat().st_size
+            and (payload_resources / "PhotoCraft.gz").is_file() and not (payload_resources / "PhotoCraft.bsdiff").exists(),
+            "The packaged payload manifest differs from the tested applications.")
+    # Damaged format 2 packages must fail before the swap; this gate launches no app.
+    gates.run("payload-format-smoke", [root / "Tests/InPlacePatchFormatSmoke.sh", stock, patcher_app], cwd=root, env=env)
     # InPlacePatchSmoke includes the complete bridge suite; do not run a second duplicate suite.
     gates.run("inplace-and-native-bridge", [root / "Tests/InPlacePatchSmoke.sh", stock, patcher_app], cwd=root, env=env)
     gates.run("official-stock-still-signed", ["/usr/bin/codesign", "--verify", "--deep", "--strict", "-R", OFFICIAL_REQUIREMENT, stock])
@@ -635,7 +660,7 @@ def qualify(root: Path, candidate_path: Path, work: Path, output: Path) -> dict:
               "engineCommit": command_output(["git", "rev-parse", "HEAD"], engine), "passedGates": gates.passed,
               "stockExecutableSHA256": sha256(stock / "Contents/MacOS/PhotoCraft"), "patchedExecutableSHA256": sha256(executable),
               "hostSHA256": sha256(app / "Contents/Frameworks/libPluginCraftHost.dylib"), "sourcePatchSHA256": sha256(patch),
-              "nativeCliPresent": True, "workerTestCount": worker_count, "licensedPluginGuiTested": False,
+              "nativeCliPresent": True, "workerTestCount": worker_count, "historyVersionTestCount": history_version_count, "licensedPluginGuiTested": False,
               "toolchains": {"rust": command_output(["rustc", "--version"], env=env), "swift": command_output(["/usr/bin/xcrun", "swiftc", "--version"]), "python": platform.python_version()}}
     verification = output / "VERIFICATION.md"
     verification.write_text(f"# PhotoCraft {candidate['version']} compatibility qualification\n\n"
@@ -658,6 +683,7 @@ def publication_files(output: Path, expected_commit: str) -> tuple[dict, list[Pa
     candidate = report["candidate"]
     validate_candidate(candidate)
     require(REQUIRED_GATES.issubset(report.get("passedGates", [])) and report.get("workerTestCount", 0) >= 43
+            and report.get("historyVersionTestCount", 0) >= 14
             and report.get("nativeCliPresent") is True, "The required compatibility gates did not all complete.")
     names = set()
     for artifact in report["artifacts"]:

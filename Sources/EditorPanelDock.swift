@@ -11,6 +11,7 @@ final class EditorPanelDock: NSVisualEffectView {
     private let webView: WKWebView
     private let onClose: () -> Void
     private let onVisibilityChange: (Bool) -> Void
+    private let onHistoryShortcut: (() -> Void)?
     private let panelPicker: NSPopUpButton?
     private let panelMenuButton: NSButton
     private let heading: NSTextField
@@ -19,7 +20,7 @@ final class EditorPanelDock: NSVisualEffectView {
     private let close = NSButton()
     private let divider = DockDivider()
     private var frameTimer: Timer?
-    private var pasteMonitor: Any?
+    private var keyMonitor: Any?
     private var compactWidth: CGFloat = 360
     private var wideWidth: CGFloat = 960
     private var dragWidth: CGFloat = 360
@@ -36,7 +37,8 @@ final class EditorPanelDock: NSVisualEffectView {
     private var widthButtonLabel: String { usesWideLayout ? "Use compact panel layout" : "Use wide panel layout" }
 
     init(webView: WKWebView, title: String, panelPicker: NSPopUpButton?, panelMenuButton: NSButton,
-         sourceContext: (label: String, help: String)? = nil, onFirstLayout: @escaping () -> Void,
+         sourceContext: (label: String, help: String)? = nil, onHistoryShortcut: (() -> Void)? = nil,
+         onFirstLayout: @escaping () -> Void,
          onVisibilityChange: @escaping (Bool) -> Void, onClose: @escaping () -> Void) throws {
         let env = ProcessInfo.processInfo.environment
         guard let width = env["PLUGINCRAFT_HOST_DOCK_FILE"], let rect = env["PLUGINCRAFT_HOST_DOCK_RECT_FILE"] else {
@@ -50,6 +52,7 @@ final class EditorPanelDock: NSVisualEffectView {
         self.onClose = onClose
         self.onFirstLayout = onFirstLayout
         self.onVisibilityChange = onVisibilityChange
+        self.onHistoryShortcut = onHistoryShortcut
         heading = NSTextField(labelWithString: sourceContext.map { "\(title) — \($0.label)" } ?? title)
         super.init(frame: .zero)
         material = .sidebar
@@ -105,9 +108,9 @@ final class EditorPanelDock: NSVisualEffectView {
     func attach(to content: NSView) {
         isHidden = true
         content.addSubview(self, positioned: .above, relativeTo: nil)
-        pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
-            return self.handlePasteShortcut(event)
+            return self.handlePasteShortcut(event).flatMap(self.handleHistoryShortcut)
         }
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshFrame() }
@@ -119,8 +122,8 @@ final class EditorPanelDock: NSVisualEffectView {
     }
 
     func detach() {
-        if let pasteMonitor { NSEvent.removeMonitor(pasteMonitor) }
-        pasteMonitor = nil
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        keyMonitor = nil
         frameTimer?.invalidate()
         frameTimer = nil
         removeFromSuperview()
@@ -137,6 +140,50 @@ final class EditorPanelDock: NSVisualEffectView {
         guard modifiers == .command || modifiers == .control else { return event }
         // Give the focused panel AppKit's ordinary Paste action before the editor's Edit menu.
         return NSApp.sendAction(#selector(NSText.paste(_:)), to: webView, from: nil) ? nil : event
+    }
+
+    /// The editor's menu takes ⌘Z, ⇧⌘Z and ⌥⌘Z as key equivalents and gives the editor a key press
+    /// whose key-up the editor's view never pairs with it, so Z stays down and the next history
+    /// shortcuts read as repeats. While the panel is shown and the editor's own view has the keys,
+    /// that view gets the key itself, like every other key: its press and release pair, and the
+    /// editor's keymap, text fields and shortcut recorder decide what the key does. The panel's
+    /// page and AppKit text views keep their own text Undo.
+    private func handleHistoryShortcut(_ event: NSEvent) -> NSEvent? {
+        guard panelVisible, let window, let editorView = superview, window.isKeyWindow,
+              (event.window ?? NSApp.keyWindow) === window, window.firstResponder === editorView,
+              NSApp.modalWindow == nil, window.attachedSheet == nil,
+              event.charactersIgnoringModifiers?.lowercased() == "z" else { return event }
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        guard modifiers.contains(.command), !modifiers.contains(.control) else { return event }
+        editorView.keyDown(with: event)
+        // The menu no longer sends an action for this key, so tell the host to look at the history.
+        if !event.isARepeat { onHistoryShortcut?() }
+        return nil
+    }
+
+    /// Runs ⌘Z (or ⇧⌘Z) that the panel's page passed on as the editor's own key: the editor's view gets
+    /// a press, its release and the modifiers held now, so its keymap decides what the shortcut does
+    /// and no key stays down. Choosing the menu item instead, while AppKit's current event is still
+    /// that key press, leaves Z down in the editor. False while the panel is hidden or the editor
+    /// can't take keys.
+    func performHistoryShortcut(redo: Bool) -> Bool {
+        guard panelVisible, let window, let editorView = superview, window.isKeyWindow,
+              NSApp.modalWindow == nil, window.attachedSheet == nil else { return false }
+        let letter = redo ? "Z" : "z"
+        let held: NSEvent.ModifierFlags = redo ? [.command, .shift] : .command
+        func key(_ type: NSEvent.EventType, _ flags: NSEvent.ModifierFlags, _ text: String, _ code: UInt16) -> NSEvent? {
+            NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+                             windowNumber: window.windowNumber, context: nil, characters: text,
+                             charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)
+        }
+        // Key code 6 is the Z key; a modifier change with key code 0 only reports the modifiers held.
+        guard let down = key(.keyDown, held, letter, 6), let up = key(.keyUp, held, letter, 6),
+              let modifiers = key(.flagsChanged, NSEvent.modifierFlags, "", 0) else { return false }
+        editorView.keyDown(with: down)
+        editorView.keyUp(with: up)
+        editorView.flagsChanged(with: modifiers)
+        onHistoryShortcut?()
+        return true
     }
 
     override func layout() {

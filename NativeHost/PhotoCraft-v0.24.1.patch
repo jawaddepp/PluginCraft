@@ -4192,7 +4192,7 @@ index e7a5004..c1f7636 100644
 -pub(crate) trait BufferAlloc {
 +pub(crate) trait BufferAlloc: Sync {
 diff --git a/crates/compose/src/tests.rs b/crates/compose/src/tests.rs
-index be3711c..31ef5f3 100644
+index be3711c..31ef5f3d 100644
 --- a/crates/compose/src/tests.rs
 +++ b/crates/compose/src/tests.rs
 @@ -5054,0 +5055,36 @@ fn align_edges_toggle_rerenders_a_shape_under_a_layer_effect() {
@@ -7939,13 +7939,13 @@ index 6ea6d9e..80f541e 100644
 -            if let Some(recent) = automation_location(app, path) {
 +            if record_recent && let Some(recent) = origin {
 diff --git a/crates/ui-egui/src/control/inspect.rs b/crates/ui-egui/src/control/inspect.rs
-index 32718cc..c24ebe1 100644
+index 32718cc..08946ed 100644
 --- a/crates/ui-egui/src/control/inspect.rs
 +++ b/crates/ui-egui/src/control/inspect.rs
 @@ -128 +128 @@ pub fn inspect(app: &PhotocraftApp, ctx: &egui::Context) -> Value {
 -    json!({
 +    let mut inspection = json!({
-@@ -227,0 +228,42 @@ pub fn inspect(app: &PhotocraftApp, ctx: &egui::Context) -> Value {
+@@ -227,0 +228,57 @@ pub fn inspect(app: &PhotocraftApp, ctx: &egui::Context) -> Value {
 +    });
 +    if super::plugincraft::enabled(ctx) {
 +        inspection["pluginCraftGuardVersion"] = json!(1);
@@ -7957,14 +7957,20 @@ index 32718cc..c24ebe1 100644
 +
 +pub(super) fn plugincraft_content_stamps(app: &PhotocraftApp, ctx: &egui::Context) -> Vec<u64> {
 +    use std::collections::HashMap;
++    use std::sync::atomic::{AtomicU64, Ordering};
 +    use std::sync::{Arc, Weak};
 +
 +    use photocraft_doc::{DocId, Document};
 +
++    // Process-wide, so a stamp is never issued twice even if egui's temporary data is reset.
++    static LAST: AtomicU64 = AtomicU64::new(0);
++    // Live versions are held by the document or its history. More than this only drops the
++    // oldest stamps, which then read as a new version: PluginCraft refuses rather than accepts.
++    const VERSIONS_PER_DOCUMENT: usize = 256;
++
 +    #[derive(Clone, Default)]
 +    struct ContentStamps {
-+        last: u64,
-+        documents: HashMap<DocId, (Weak<Document>, u64)>,
++        documents: HashMap<DocId, Vec<(Weak<Document>, u64)>>,
 +    }
 +
 +    ctx.data_mut(|data| {
@@ -7974,17 +7980,26 @@ index 32718cc..c24ebe1 100644
 +            .documents()
 +            .iter()
 +            .map(|state| {
-+                // A selection can advance the revision without changing the document. A weak
-+                // reference detects copy-on-write and reopens without retaining any image data.
++                // A selection can advance the revision without changing the document. Undo and Redo
++                // return an earlier version itself, which keeps its stamp. While a weak reference
++                // exists, copy-on-write moves the data to a new allocation, so a stamped version
++                // never changes in place and its address is not reused. No image data is retained.
 +                let document = Arc::downgrade(&state.doc);
-+                let stamp = previous.remove(&state.doc.id).filter(|(before, _)| before.ptr_eq(&document)).map_or_else(
-+                    || {
-+                        stamps.last += 1;
-+                        stamps.last
-+                    },
-+                    |(_, existing)| existing,
-+                );
-+                stamps.documents.insert(state.doc.id, (document, stamp));
++                let mut versions = previous.remove(&state.doc.id).unwrap_or_default();
++                versions.retain(|(version, _)| version.strong_count() > 0);
++                let stamp = match versions.iter().find(|(version, _)| version.ptr_eq(&document)) {
++                    Some(&(_, existing)) => existing,
++                    None => {
++                        // 2^64 versions cannot be issued in one process, so wrapping never repeats a stamp.
++                        let fresh = LAST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
++                        versions.push((document, fresh));
++                        if versions.len() > VERSIONS_PER_DOCUMENT {
++                            versions.drain(..versions.len() - VERSIONS_PER_DOCUMENT);
++                        }
++                        fresh
++                    }
++                };
++                stamps.documents.insert(state.doc.id, versions);
 +                stamp
 +            })
 +            .collect()
@@ -8564,10 +8579,10 @@ index 0000000..42a3d38
 +    assert!(!requests_paint(&output), "the new physical-paint request is limited to verified PluginCraft handoffs");
 +}
 diff --git a/crates/ui-egui/src/control/tests.rs b/crates/ui-egui/src/control/tests.rs
-index 0c58434..5e0ca53 100644
+index 0c58434..3106c64 100644
 --- a/crates/ui-egui/src/control/tests.rs
 +++ b/crates/ui-egui/src/control/tests.rs
-@@ -53,0 +54,327 @@ fn top_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) -> Value {
+@@ -53,0 +54,434 @@ fn top_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) -> Value {
 +fn plugincraft_guard(app: &mut PhotocraftApp, ctx: &egui::Context) -> Value {
 +    let inspected = call(app, ctx, "ui.inspect", json!({}));
 +    let state = &inspected["result"];
@@ -8661,6 +8676,113 @@ index 0c58434..5e0ca53 100644
 +    let state = &reply["result"]["pluginCraftState"];
 +    assert_eq!(state["document"]["width"], 8);
 +    assert_eq!(state["pluginCraftOpenStamps"][0], plugincraft_guard(&mut app, &ctx)["documents"][0]["openStamp"]);
++}
++
++/// PluginCraft follows Undo and Redo by content stamp: a version the editor's history returns
++/// keeps its stamp, while any other version, including an edit after Undo, gets a new one.
++#[test]
++fn plugincraft_content_stamps_follow_history_versions_and_nothing_else() {
++    for visibility_undoable in [true, false] {
++        let ctx = egui::Context::default();
++        super::plugincraft::enable_for_test(&ctx);
++        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
++        app.run("history.options", json!({"makeLayerVisibilityChangesUndoable": visibility_undoable})).unwrap();
++        app.run("file.new", json!({"name": "History", "width": 16, "height": 16})).unwrap();
++        let source = app.session.active().unwrap().active_layer.unwrap();
++        app.run("file.new", json!({"name": "Filter result", "width": 16, "height": 16})).unwrap();
++        let filtered = app.session.active().unwrap().active_layer.unwrap();
++        let stamp = |app: &mut PhotocraftApp| plugincraft_guard(app, &ctx)["documents"][0]["contentStamp"].clone();
++        let opened = stamp(&mut app);
++
++        // The first Apply on a pixel layer copies the result above it and hides it in one step.
++        let apply = json!({
++            "command": "layer.copyToDocument",
++            "params": {"source": 1, "document": 0, "layers": [filtered.0], "pluginCraftHideLayers": [source.0]},
++            "pluginCraftGuard": plugincraft_guard(&mut app, &ctx),
++            "pluginCraftCommitID": "5D0C8B1E-3F59-4C3A-9E0B-6A47D2C11F08",
++        });
++        let reply = call(&mut app, &ctx, "engine.execute", apply);
++        assert_eq!(reply["ok"], true, "{reply}");
++        assert_eq!(app.session.active_index(), Some(0));
++        let applied = stamp(&mut app);
++        assert_ne!(applied, opened);
++        // Taken while the first result is current, before the next edit. The active layer is
++        // left out, so only the document entry can refuse it.
++        let mut at_applied = plugincraft_guard(&mut app, &ctx);
++        at_applied.as_object_mut().unwrap().retain(|field, _| field == "documents" || field == "active");
++        at_applied["documents"].as_array_mut().unwrap().truncate(1);
++
++        app.run("edit.undo", json!({})).unwrap();
++        assert!(app.session.active().unwrap().doc.layer(source).unwrap().visible);
++        assert_eq!(stamp(&mut app), opened, "Undo of the first Apply returns the opened version (visibility undoable: {visibility_undoable})");
++        app.run("edit.redo", json!({})).unwrap();
++        assert_eq!(stamp(&mut app), applied, "Redo returns the first result");
++
++        app.run("layer.new.layer", json!({"name": "Second"})).unwrap();
++        let second = stamp(&mut app);
++        assert!(second != opened && second != applied);
++        app.run("edit.undo", json!({})).unwrap();
++        assert_eq!(stamp(&mut app), applied);
++        app.run("edit.undo", json!({})).unwrap();
++        assert_eq!(stamp(&mut app), opened, "Undo through two steps reaches the opened version");
++        app.run("edit.redo", json!({})).unwrap();
++        app.run("edit.redo", json!({})).unwrap();
++        assert_eq!(stamp(&mut app), second);
++        app.run("edit.undo", json!({})).unwrap();
++
++        // Same version and stamp, later revision: a guard from before the Undo is still refused.
++        let current = plugincraft_guard(&mut app, &ctx);
++        let (old, now) = (&at_applied["documents"][0], &current["documents"][0]);
++        assert_eq!((&old["openStamp"], &old["contentStamp"]), (&now["openStamp"], &now["contentStamp"]));
++        assert_ne!(old["revision"], now["revision"]);
++        let resize = |guard: Value| json!({"command": "image.imageSize", "params": {"width": 8, "height": 8}, "pluginCraftGuard": guard});
++        let stale = call(&mut app, &ctx, "engine.execute", resize(at_applied));
++        assert_eq!(stale["ok"], false, "{stale}");
++        assert!(stale["error"].as_str().unwrap().contains("changed"), "{stale}");
++        assert_eq!(app.session.active().unwrap().doc.size.width, 16);
++
++        // An edit after Undo is a version of its own, and replaces the redo state.
++        app.run("layer.new.layer", json!({"name": "Instead"})).unwrap();
++        let instead = stamp(&mut app);
++        assert!(![&opened, &applied, &second].contains(&&instead));
++        let mut fresh = plugincraft_guard(&mut app, &ctx);
++        fresh.as_object_mut().unwrap().retain(|field, _| field == "documents" || field == "active");
++        fresh["documents"].as_array_mut().unwrap().truncate(1);
++        let resized = call(&mut app, &ctx, "engine.execute", resize(fresh));
++        assert_eq!(resized["ok"], true, "{resized}");
++        let resized = stamp(&mut app);
++
++        // A reopened document never reuses a stamp, even with the same name and content.
++        app.run("file.close", json!({"document": 0, "save": "discard"})).unwrap();
++        app.run("file.new", json!({"name": "History", "width": 16, "height": 16})).unwrap();
++        let reopened = &plugincraft_guard(&mut app, &ctx)["documents"];
++        for doc in reopened.as_array().unwrap() {
++            assert!(![&opened, &applied, &second, &instead, &resized].contains(&&doc["contentStamp"]), "{reopened}");
++        }
++    }
++}
++
++/// egui's temporary data can be reset (a new context): stamps it issued before must not be
++/// issued again for another version.
++#[test]
++fn plugincraft_content_stamps_are_not_reissued_after_a_context_reset() {
++    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
++    let first = egui::Context::default();
++    super::plugincraft::enable_for_test(&first);
++    let mut issued = Vec::new();
++    app.run("file.new", json!({"name": "Reset", "width": 16, "height": 16})).unwrap();
++    issued.push(plugincraft_guard(&mut app, &first)["documents"][0]["contentStamp"].clone());
++    app.run("layer.new.layer", json!({"name": "A"})).unwrap();
++    issued.push(plugincraft_guard(&mut app, &first)["documents"][0]["contentStamp"].clone());
++    app.run("layer.new.layer", json!({"name": "B"})).unwrap();
++
++    let second = egui::Context::default();
++    super::plugincraft::enable_for_test(&second);
++    let after = plugincraft_guard(&mut app, &second)["documents"][0]["contentStamp"].clone();
++    assert!(!issued.contains(&after), "{after} was already issued: {issued:?}");
++    app.run("edit.undo", json!({})).unwrap();
++    let undone = plugincraft_guard(&mut app, &second)["documents"][0]["contentStamp"].clone();
++    assert!(!issued.contains(&undone) && undone != after, "{undone}: {issued:?}, {after}");
 +}
 +
 +#[test]
@@ -8895,7 +9017,7 @@ index 0c58434..5e0ca53 100644
 +    assert_eq!(app.session.documents()[0].revision, source);
 +}
 +
-@@ -589,0 +917,16 @@ fn engine_execute_runs_with_defaults_but_menu_invoke_opens_the_dialog() {
+@@ -589,0 +1024,16 @@ fn engine_execute_runs_with_defaults_but_menu_invoke_opens_the_dialog() {
 +#[test]
 +fn social_export_refuses_an_uncommitted_visible_transform() {
 +    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
@@ -8912,7 +9034,7 @@ index 0c58434..5e0ca53 100644
 +    assert_eq!(app.session.active().unwrap().revision, before);
 +}
 +
-@@ -2396,0 +2740,54 @@ fn the_unsaved_changes_prompt_is_listed_as_discard_and_answered_by_that_id() {
+@@ -2396,0 +2847,54 @@ fn the_unsaved_changes_prompt_is_listed_as_discard_and_answered_by_that_id() {
 +
 +#[cfg(feature = "plugincraft")]
 +#[test]

@@ -510,12 +510,368 @@ async function checkGeneratorSettingsPayload() {
     assert.equal(targets.length, 3);
 }
 
+async function checkEditorHistorySync() {
+    // Original synthetic fixture: the host's editor history returns to earlier delivered effects.
+    const effect = {...pixel, id: 3, kind: 'Smart Object', name: 'Halftone'};
+    const sibling = {...pixel, id: 2, name: 'Sibling'};
+    let hostSettings = {preset: 'Marker'};
+    const log = [];
+    const replies = [];
+    const state = () => ({...root, activeLayer: effect.id, selectedLayers: [effect.id],
+        layers: [{...effect, actionProperties: {generatorSettings: copy(hostSettings)}}, sibling]});
+    const listeners = {};
+    const timers = [];
+    let clock = 1000;
+    let holdSync = null;
+    const context = vm.createContext({Uint8Array, Date: {now: () => clock}, window: {},
+        setTimeout: (callback, delay) => delay >= 150 ? timers.push([delay, callback]) : setTimeout(callback, delay),
+        addEventListener: (type, listener) => { listeners[type] = listener; },
+        pluginCraftJob: {
+            width: 2, height: 2, nativeActions: true, persistentApply: true, editorHistorySync: true,
+            editableLayer: {name: effect.name, generatorSettings: copy(hostSettings)}, editorDestinationKey: 'key B',
+            async request(operation, {command, descriptor}) {
+                if (operation === 'actionRuntime') return true;
+                if (operation === 'editorHistorySync') {
+                    log.push('sync');
+                    if (holdSync) await holdSync;
+                    const reply = replies.shift() ?? {state: 'unchanged'};
+                    if (reply instanceof Error) throw reply;
+                    if (reply.state === 'restored') hostSettings = copy(reply.editableLayer.generatorSettings);
+                    return reply;
+                }
+                assert.equal(operation, 'actionWorkspace');
+                log.push(command);
+                if (command === 'abort') return true;
+                if (command === 'begin') return {state: state()};
+                if (command === 'finish') return {editableLayer: {name: effect.name, generatorSettings: copy(hostSettings)}};
+                assert.equal(command, 'step');
+                hostSettings = copy(descriptor.to);
+                return {state: state()};
+            }
+        }});
+    vm.runInContext(fs.readFileSync(require.resolve('../PanelRuntime/photoshop.js'), 'utf8'), context);
+    const {action, app, core} = context.pluginCraftPhotoshop;
+    const settingsOf = () => copy(action.batchPlay([{_obj: 'get', _target: [{_property: 'generatorSettings'},
+        layerRef(app.activeDocument.activeLayers[0].id)]}], {synchronousExecution: true})[0].generatorSettings);
+    // A panel that shows the selected effect's settings whenever it is told about a selection.
+    const shown = [];
+    let noticed;
+    await action.addNotificationListener(['select'], () => {
+        const layer = app.activeDocument.activeLayers[0];
+        shown.push(layer.kind === 'smartObject' ? settingsOf().preset : 'captured ' + layer.name);
+        noticed?.();
+    });
+    const notice = () => new Promise(resolve => { noticed = resolve; });
+    await notice();
+    assert.deepEqual(shown, ['Marker']);
+    const choose = preset => core.executeAsModal(() => action.batchPlay([{_obj: 'set',
+        _target: [{_ref: 'property', _property: 'generatorSettings'}, active('layer')], to: {preset}}]));
+    // The worker's state on opening the restored effect, as the host passes it on.
+    const restored = (preset, key) => ({state: 'restored', editableLayer: {name: effect.name, generatorSettings: {preset}},
+        editorDestinationKey: key, editableLayerState: {...root, activeLayer: effect.id, selectedLayers: [effect.id],
+            layers: [{...effect, actionProperties: {generatorSettings: {preset}}}, sibling]}});
+    const runTimers = () => timers.splice(0).forEach(([, callback]) => callback());
+
+    // Menu Undo while idle: the panel checks after PhotoCraft's next frame, then shows the
+    // restored effect's settings without reopening.
+    replies.push(restored('Midcentury', 'key A'));
+    context.pluginCraftEditorHistoryChanged();
+    assert.deepEqual(timers.map(([delay]) => delay), [150, 700]);
+    const refreshed = notice();
+    timers.shift()[1]();
+    await refreshed;
+    assert.deepEqual(shown, ['Marker', 'Midcentury']);
+    assert.deepEqual(log, ['sync']);
+    // The later check finds nothing new and changes nothing.
+    timers.shift()[1]();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.deepEqual(log, ['sync', 'sync']);
+    assert.deepEqual(shown, ['Marker', 'Midcentury']);
+
+    // The next Apply checks again before its workspace begins, applies the chosen preset and
+    // reports only its own result afterwards.
+    log.length = 0;
+    await choose('Moonlight');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.deepEqual(log, ['sync', 'begin', 'step', 'finish']);
+    assert.equal(shown.at(-1), 'Moonlight');
+
+    // An Undo detected only when the next Apply starts: the operation edits the restored effect,
+    // and the panel's select notice describes the operation's result, not the undone version.
+    log.length = 0;
+    replies.push(restored('Original', 'key 0'));
+    let seenInOperation;
+    await core.executeAsModal(async () => {
+        seenInOperation = settingsOf().preset;
+        await action.batchPlay([{_obj: 'set', _target: [{_ref: 'property', _property: 'generatorSettings'},
+            active('layer')], to: {preset: 'Pen'}}]);
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(seenInOperation, 'Original');
+    assert.deepEqual(log, ['sync', 'begin', 'step', 'finish']);
+    assert.equal(shown.at(-1), 'Pen');
+
+    // A burst of choices keeps one check before each Apply, in call order, and ends on the last.
+    log.length = 0;
+    await Promise.all(['Poster', 'Primary', 'Plastic'].map(choose));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.deepEqual(log, Array(3).fill(['sync', 'begin', 'step', 'finish']).flat());
+    assert.equal(shown.at(-1), 'Plastic');
+
+    // Pointer entry is throttled; a version the host does not recognise changes nothing.
+    log.length = 0;
+    const count = shown.length;
+    replies.push({state: 'stale'});
+    clock += 1000;
+    listeners.pointerover({relatedTarget: null});
+    listeners.pointerover({relatedTarget: null});
+    listeners.focus();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.deepEqual(log, ['sync']);
+    assert.equal(shown.length, count);
+    assert.equal(settingsOf().preset, 'Plastic');
+
+    // A failed check does not block the Apply; the host decides whether that Apply can run.
+    log.length = 0;
+    replies.push(new Error('PhotoCraft closed or timed out on the local connection.'));
+    await choose('Orange');
+    assert.deepEqual(log, ['sync', 'begin', 'step', 'finish']);
+
+    // Menu Undo and Redo while a check is still running: their notices become one more check
+    // after it, so the panel ends on the version the editor shows last.
+    log.length = 0;
+    let releaseSync;
+    holdSync = new Promise(resolve => { releaseSync = resolve; });
+    replies.push({state: 'unchanged'}, restored('Marker', 'key M'));
+    context.pluginCraftEditorHistoryChanged();
+    runTimers();
+    context.pluginCraftEditorHistoryChanged();
+    runTimers();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.deepEqual(log, ['sync']);
+    const followed = notice();
+    holdSync = null;
+    releaseSync();
+    await followed;
+    assert.deepEqual(log, ['sync', 'sync']);
+    assert.equal(shown.at(-1), 'Marker');
+    assert.equal(settingsOf().preset, 'Marker');
+
+    // The history moved while the host read the effect: it is asked again, a bounded number of times.
+    log.length = 0;
+    replies.push(...Array(6).fill({state: 'busy'}));
+    context.pluginCraftEditorHistoryChanged();
+    timers.splice(1);
+    for (let round = 0; round < 8; round++) {
+        runTimers();
+        await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    assert.deepEqual(log, Array(5).fill('sync'));
+    replies.length = 0;
+
+    // A restored reply without the worker's state cannot describe the restored root: nothing changes.
+    const before = shown.length;
+    replies.push({state: 'restored', editableLayer: {name: effect.name, generatorSettings: {preset: 'Unproven'}},
+        editorDestinationKey: 'key U'});
+    context.pluginCraftEditorHistoryChanged();
+    runTimers();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(shown.length, before);
+    assert.equal(settingsOf().preset, 'Marker');
+
+    // Undoing the first Apply on a pixel layer removes the effect: return to the captured layer.
+    replies.push({state: 'reset'});
+    const reset = notice();
+    context.pluginCraftEditorHistoryChanged();
+    timers.splice(0).forEach(([, callback]) => callback());
+    await reset;
+    assert.equal(app.activeDocument.activeLayers[0].kind, 'pixel');
+    assert.equal(shown.at(-1), 'captured Active layer');
+}
+
+async function checkPreparedInputAcrossHistoryRestore() {
+    // An independent click may prepare explicit IDs and settings while the idle history read
+    // is in flight. Returning to an older version keeps the public ID, but rotates its key.
+    for (const outcome of ['unchanged', 'restored', 'reset']) {
+        let hostPreset = 'Marker', key = 'key Marker', calls = 0, syncCalls = 0;
+        let started, release;
+        const reading = new Promise(resolve => { started = resolve; });
+        const held = new Promise(resolve => { release = resolve; });
+        const timers = [], commands = [], phases = [];
+        const hostState = () => ({...root, layers: [{...pixel, kind: 'Smart Object',
+            actionProperties: {generatorSettings: {preset: hostPreset}}}]});
+        const context = vm.createContext({Uint8Array, Date, window: {},
+            setTimeout: (callback, delay) => delay >= 150 ? timers.push(callback) : setTimeout(callback, delay),
+            addEventListener() {}, pluginCraftJob: {
+                width: 2, height: 2, nativeActions: true, persistentApply: true, editorHistorySync: true,
+                editableLayer: {name: pixel.name, generatorSettings: {preset: hostPreset}}, editorDestinationKey: key,
+                async request(operation, {command, descriptor, phase}) {
+                    if (operation === 'actionRuntime') { phases.push(phase); return true; }
+                    if (operation === 'editorHistorySync') {
+                        if (syncCalls++ > 0) return {state: 'unchanged'};
+                        started();
+                        await held;
+                        if (outcome !== 'restored') return {state: outcome};
+                        hostPreset = 'Midcentury'; key = 'key Midcentury';
+                        return {state: 'restored', editorDestinationKey: key, editableLayerState: hostState(),
+                            editableLayer: {name: pixel.name, generatorSettings: {preset: hostPreset}}};
+                    }
+                    assert.equal(operation, 'actionWorkspace');
+                    commands.push(command);
+                    if (command === 'begin') return {state: hostState()};
+                    if (command === 'finish') return {editableLayer: {name: pixel.name,
+                        generatorSettings: {preset: hostPreset}, editorDestinationKey: key}};
+                    if (command === 'abort') return true;
+                    assert.equal(command, 'step');
+                    assert.deepEqual(copy(descriptor._target), [{_ref: 'property', _property: 'generatorSettings'}, layerRef(pixel.id)]);
+                    hostPreset = descriptor.to.preset;
+                    return {state: hostState()};
+                }
+            }});
+        vm.runInContext(fs.readFileSync(require.resolve('../PanelRuntime/photoshop.js'), 'utf8'), context);
+        const {action, app, core} = context.pluginCraftPhotoshop;
+        const original = app.activeDocument.activeLayers[0];
+        const chooseCurrent = () => {
+            context.window.event = {isTrusted: true, type: 'click'};
+            try {
+                const id = app.activeDocument.activeLayers[0].id;
+                const settings = copy(action.batchPlay([{_obj: 'get',
+                    _target: [{_property: 'generatorSettings'}, layerRef(id)]}], {synchronousExecution: true})[0].generatorSettings);
+                return core.executeAsModal(async () => {
+                    calls++;
+                    const [reply] = await action.batchPlay([{_obj: 'set',
+                        _target: [{_ref: 'property', _property: 'generatorSettings'}, layerRef(id)], to: settings}]);
+                    if (reply._obj === 'error') throw new Error(reply.message);
+                }, {commandName: 'Own prepared preset'});
+            } finally { delete context.window.event; }
+        };
+        context.pluginCraftEditorHistoryChanged();
+        timers.shift()();
+        timers.length = 0;
+        await reading;
+        const prepared = chooseCurrent();
+        release();
+        if (outcome === 'unchanged') {
+            await prepared;
+            assert.equal(calls, 1);
+            assert.equal(hostPreset, 'Marker');
+            assert.deepEqual(commands, ['begin', 'step', 'finish']);
+        } else {
+            await assert.rejects(prepared, /after this Apply was prepared/, outcome);
+            assert.equal(calls, 0, 'a stale prepared callback must not run');
+            assert.deepEqual(commands, [], 'a stale prepared turn must not open or mutate a worker');
+            assert.deepEqual(phases, ['begin', 'failed']);
+            if (outcome === 'restored') {
+                assert.equal(app.activeDocument.activeLayers[0], original, 'fresh uses keep the canonical handle');
+                assert.equal(hostPreset, 'Midcentury');
+                await chooseCurrent();
+                assert.equal(calls, 1);
+                assert.equal(hostPreset, 'Midcentury', 'fresh input reads the restored settings');
+                assert.deepEqual(commands, ['begin', 'step', 'finish']);
+            } else {
+                assert.equal(app.activeDocument.activeLayers[0].kind, 'pixel');
+            }
+        }
+    }
+}
+
+async function checkEditorHistoryAppearance() {
+    // Original synthetic fixture: two delivered effects with different appearances (worker bounds
+    // are left, top, width, height). After Undo,
+    // the panel describes the restored root itself, before any later worker opens it.
+    const looks = {
+        Opened: {opacity: 1, visible: true, blend: 'Normal', bounds: [0, 0, 2, 2], hasMask: false},
+        A: {opacity: 0.4, visible: true, blend: 'multiply', bounds: [0, 0, 1, 2], hasMask: true},
+        B: {opacity: 0.9, visible: false, blend: 'screen', bounds: [1, 0, 1, 2], hasMask: false}
+    };
+    let host = 'Opened';
+    const hostState = preset => ({...root, activeLayer: 3, selectedLayers: [3], layers: [
+        {...pixel, id: 3, kind: 'Smart Object', name: 'Halftone', ...looks[preset],
+         actionProperties: {generatorSettings: {preset}, fillOpacity: 200}},
+        {...pixel, id: 2, name: 'Sibling'}]});
+    const replies = [];
+    const timers = [];
+    const log = [];
+    const context = vm.createContext({Uint8Array, Date, window: {},
+        setTimeout: (callback, delay) => delay >= 150 ? timers.push(callback) : setTimeout(callback, delay),
+        addEventListener: () => {},
+        pluginCraftJob: {
+            width: 2, height: 2, nativeActions: true, persistentApply: true, editorHistorySync: true,
+            editableLayer: {name: 'Halftone', generatorSettings: {preset: 'Opened'}}, editorDestinationKey: 'key 0',
+            pixels: async () => source,
+            async request(operation, {command, descriptor}) {
+                if (operation === 'actionRuntime') return true;
+                if (operation === 'editorHistorySync') return replies.shift() ?? {state: 'unchanged'};
+                assert.equal(operation, 'actionWorkspace');
+                log.push(command);
+                if (command === 'abort') return true;
+                if (command === 'begin') return {state: hostState(host)};
+                if (command === 'finish') {
+                    return {editableLayer: {name: 'Halftone', generatorSettings: {preset: host}, editorDestinationKey: 'key 0'}};
+                }
+                assert.equal(command, 'step');
+                host = descriptor.to.preset;
+                return {state: hostState(host)};
+            }
+        }});
+    vm.runInContext(fs.readFileSync(require.resolve('../PanelRuntime/photoshop.js'), 'utf8'), context);
+    const {action, app, core, imaging} = context.pluginCraftPhotoshop;
+    const layer = () => app.activeDocument.activeLayers[0];
+    const get = () => action.batchPlay([{_obj: 'get', _target: [layerRef(layer().id)]}], {synchronousExecution: true})[0];
+    let noticed;
+    await action.addNotificationListener(['select'], () => noticed?.());
+    const notice = () => new Promise(resolve => { noticed = resolve; });
+    const choose = preset => core.executeAsModal(() => action.batchPlay([{_obj: 'set',
+        _target: [{_ref: 'property', _property: 'generatorSettings'}, active('layer')], to: {preset}}]));
+    function looksLike(preset) {
+        const look = looks[preset];
+        const dom = layer(), read = get();
+        assert.equal(read.generatorSettings.preset, preset);
+        assert.equal(dom.opacity, look.opacity * 100);
+        assert.equal(read.opacity, Math.round(look.opacity * 255));
+        assert.equal(dom.visible, look.visible);
+        assert.equal(read.visible, look.visible);
+        assert.equal(dom.blendMode, look.blend === 'Normal' ? 'normal' : look.blend);
+        assert.equal(dom.bounds.left, look.bounds[0]);
+        assert.equal(read.bounds.right._value, look.bounds[0] + look.bounds[2]);
+        assert.equal(read.hasUserMask, look.hasMask);
+        assert.equal(read.fillOpacity, 200);
+    }
+    await choose('A');
+    await choose('B');
+    looksLike('B');
+    const begins = log.filter(command => command === 'begin').length;
+
+    // Undo to A: the restored root's own appearance, read from the worker's state.
+    host = 'A';
+    replies.push({state: 'restored', editableLayer: {name: 'Halftone', generatorSettings: {preset: 'A'}},
+        editorDestinationKey: 'key A', editableLayerState: hostState('A')});
+    const restored = notice();
+    context.pluginCraftEditorHistoryChanged();
+    timers.splice(0).forEach(callback => callback());
+    await restored;
+    assert.equal(log.filter(command => command === 'begin').length, begins, 'no worker opened the effect');
+    looksLike('A');
+    // Unqualified reads still composite the original capture with its own appearance.
+    assert.deepEqual(await (await imaging.getPixels()).imageData.getData(), source);
+
+    // An edit the panel did not deliver stays stale: nothing about the restored root changes.
+    replies.push({state: 'stale'});
+    context.pluginCraftEditorHistoryChanged();
+    timers.splice(0).forEach(callback => callback());
+    await new Promise(resolve => setTimeout(resolve, 0));
+    looksLike('A');
+}
+
 async function main() {
     await checkEditableCapturePixels();
     await checkNativeResultIDs();
     await checkRetainedEditableLayer();
     await checkReservedEditableDestination();
     await checkGeneratorSettingsPayload();
+    await checkEditorHistorySync();
+    await checkPreparedInputAcrossHistoryRestore();
+    await checkEditorHistoryAppearance();
     const requests = [];
     const pixelReads = [];
     const pixelWrites = [];
@@ -947,4 +1303,12 @@ async function main() {
     console.log('Native Photoshop modal routing, stable IDs, scoped PSD tokens, pixel transfers, and rollback passed.');
 }
 
-main().catch(error => { console.error(error); process.exitCode = 1; });
+let finished = false;
+main().then(() => { finished = true; }, error => { console.error(error); process.exitCode = 1; });
+// A check that awaits an event which never comes leaves Node nothing to run, and it would exit 0.
+process.on('exit', () => {
+    if (!finished && !process.exitCode) {
+        console.error('PanelNativeActions stopped before every check finished.');
+        process.exitCode = 1;
+    }
+});

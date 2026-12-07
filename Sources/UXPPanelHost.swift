@@ -101,6 +101,16 @@ struct UXPPanelHost {
         let source = session.actionSource()
         let editorDestinationKey = session.editorDestinationKey()
         let editableLayer: NativeActionWorkspace.EditableLayer?
+        // Undo and Redo in the editor can return to a version this session delivered. Follow it
+        // by opening the re-exported effect the same way the next Apply's worker will.
+        let synchronizeHistory: (@Sendable () throws -> PhotoCraftBridge.LayerSession.HistorySync)? =
+            session.supportsEditable && !session.usesComposite ? { @Sendable in
+                try session.synchronizeHistory { source in
+                    let workspace = try NativeActionWorkspace(executable: executable, source: source)
+                    let state = try workspace.perform([:], command: "begin").result?.state
+                    return .init(layer: try NativeActionWorkspace.EditableLayer(state: state), state: state)
+                }
+            } : nil
         if source.layerIndex != nil {
             let workspace = try NativeActionWorkspace(executable: executable, source: source)
             let answer = try workspace.perform([:], command: "begin")
@@ -113,7 +123,7 @@ struct UXPPanelHost {
                         sourceContext: session.sourceContext, editorWindowNumber: editorWindowNumber,
                         editableLayer: editableLayer, editorDestinationKey: editorDestinationKey,
                         supportsEditable: session.supportsEditable, usesComposite: session.usesComposite,
-                        actionSource: { session.actionSource() }, apply: { rgba in
+                        actionSource: { session.actionSource() }, synchronizeHistory: synchronizeHistory, apply: { rgba in
                 defer { try? FileManager.default.removeItem(at: session.output) }
                 try image.save(rgba: rgba, output: session.output)
                 try session.apply()
@@ -219,6 +229,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private let supportsEditable: Bool
     private let usesComposite: Bool
     private let actionSource: (@Sendable () -> NativeActionWorkspace.Source)?
+    private let synchronizeHistory: (@Sendable () throws -> PhotoCraftBridge.LayerSession.HistorySync)?
     private let actionExecutable: URL?
     private let apply: (@Sendable (Data) throws -> Void)?
     private let applyActionResult: (@Sendable (NativeActionWorkspace.Answer) throws -> JSONValue)?
@@ -263,6 +274,9 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private var actionPixels: Data?
     private var pixelUpload: PixelUpload?
     private var applyInFlight = false
+    /// A history synchronization holds the session's Apply lock off the main thread. No
+    /// workspace may begin meanwhile, because reading the action source would wait for it.
+    private var historySyncInFlight = false
     private var pendingFinish: Result<Data?, Error>?
     private var finished = false
 
@@ -271,6 +285,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
          editableLayer: NativeActionWorkspace.EditableLayer? = nil, editorDestinationKey: String? = nil,
          supportsEditable: Bool = false, usesComposite: Bool = false,
          actionSource: (@Sendable () -> NativeActionWorkspace.Source)? = nil,
+         synchronizeHistory: (@Sendable () throws -> PhotoCraftBridge.LayerSession.HistorySync)? = nil,
          apply: (@Sendable (Data) throws -> Void)? = nil,
          applyActionResult: (@Sendable (NativeActionWorkspace.Answer) throws -> JSONValue)? = nil,
          placeAsset: (@Sendable (NativeActionWorkspace.Asset) throws -> JSONValue)? = nil,
@@ -289,6 +304,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         self.supportsEditable = supportsEditable
         self.usesComposite = usesComposite
         self.actionSource = actionSource
+        self.synchronizeHistory = synchronizeHistory
         actionExecutable = actionSource.map { _ in Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/PhotoCraft") }
         self.apply = apply
         self.applyActionResult = applyActionResult
@@ -338,6 +354,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             let editorShortcuts: Bool
             let editableLayer: NativeActionWorkspace.EditableLayer?
             let editorDestinationKey: String?
+            let editorHistorySync: Bool
             let assetDownloadURL: String?
         }
         let paths = panel.assetPaths
@@ -350,6 +367,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                                    nativeActions: actionExecutable != nil, directPlacement: placeAsset != nil,
                                    editorShortcuts: editorWindowNumber != nil, editableLayer: editableLayer,
                                    editorDestinationKey: editorDestinationKey,
+                                   editorHistorySync: synchronizeHistory != nil && actionExecutable != nil,
                                    assetDownloadURL: PanelNetworkPolicy.assetDownloadURL(packageID: panel.id))
         let json = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
         controller.addUserScript(WKUserScript(source: "globalThis.pluginCraftConfig = \(json);", injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -463,8 +481,10 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     }
 
     private func embed(_ webView: WKWebView, url: URL, in content: NSView, editor: NSWindow) throws {
+        // The dock gives the editor's view ⌘Z and ⇧⌘Z itself, so no menu notification follows them.
         let dock = try EditorPanelDock(webView: webView, title: panel.name, panelPicker: panelPicker, panelMenuButton: panelMenuButton,
                                        sourceContext: sourceContext,
+                                       onHistoryShortcut: { [weak self] in self?.notifyEditorHistoryChanged() },
                                        onFirstLayout: { [weak editor, weak webView] in
             NSApp.activate(ignoringOtherApps: true)
             editor?.makeKeyAndOrderFront(nil)
@@ -479,6 +499,23 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         embeddedView = dock
         NotificationCenter.default.addObserver(self, selector: #selector(editorWillClose),
                                                name: NSWindow.willCloseNotification, object: editor)
+        if synchronizeHistory != nil {
+            // Menu Undo, Redo and history commands, chosen with the mouse or their shortcuts.
+            NotificationCenter.default.addObserver(self, selector: #selector(editorMenuAction),
+                                                   name: NSMenu.didSendActionNotification, object: nil)
+        }
+    }
+
+    @objc private func editorMenuAction(_ notification: Notification) {
+        notifyEditorHistoryChanged()
+    }
+
+    /// Asks the panel to check the editor's history once its current operation, if any, ends.
+    /// The panel throttles these checks and runs them in its operation order.
+    private func notifyEditorHistoryChanged() {
+        guard synchronizeHistory != nil, !finished, loadedNavigation != nil else { return }
+        webView?.callAsyncJavaScript("globalThis.pluginCraftEditorHistoryChanged?.()", arguments: [:],
+                                     in: nil, in: .page, completionHandler: nil)
     }
 
     @objc private func panelPicked(_ sender: NSPopUpButton) {
@@ -692,10 +729,57 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             handleActionWorkspace(parameters, replyHandler: replyHandler)
             return
         }
+        if operation == "editorHistorySync" {
+            synchronizeEditorHistory(replyHandler)
+            return
+        }
         do {
             let answer = try handle(operation, parameters: parameters)
             replyHandler(answer, nil)
         } catch { replyHandler(nil, error.localizedDescription) }
+    }
+
+    /// Reports whether the editor's document returned to a version this session delivered, and
+    /// adopts that version for the next Apply. It never waits on PhotoCraft on the main thread.
+    private func synchronizeEditorHistory(_ replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
+        guard let synchronizeHistory else {
+            replyHandler(["state": "unchanged"], nil)
+            return
+        }
+        guard !applyInFlight, !actionInFlight, actionWorkspace == nil, commitBuffer == nil, pendingPlacement == nil,
+              !historySyncInFlight else {
+            replyHandler(["state": "busy"], nil)
+            return
+        }
+        historySyncInFlight = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome = Result { try synchronizeHistory() }
+            DispatchQueue.main.async {
+                self.historySyncInFlight = false
+                guard !self.finished else {
+                    replyHandler(nil, "The panel was closed.")
+                    return
+                }
+                do {
+                    switch try outcome.get() {
+                    case .unchanged: replyHandler(["state": "unchanged"], nil)
+                    case .pending: replyHandler(["state": "pending"], nil)
+                    case .stale: replyHandler(["state": "stale"], nil)
+                    case .busy: replyHandler(["state": "busy"], nil)
+                    case .reset: replyHandler(["state": "reset"], nil)
+                    case .restored(let effect, let key):
+                        let metadata = try JSONSerialization.jsonObject(with: JSONEncoder().encode(effect.layer))
+                        // The panel reads the restored root's appearance from the worker's state, as
+                        // it does after its own Apply.
+                        var reply: [String: Any] = ["state": "restored", "editableLayer": metadata, "editorDestinationKey": key]
+                        reply["editableLayerState"] = effect.state
+                        replyHandler(reply, nil)
+                    }
+                } catch {
+                    replyHandler(nil, error.localizedDescription)
+                }
+            }
+        }
     }
 
     private func readSubjectMask(_ parameters: [String: Any],
@@ -822,7 +906,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         do {
             guard let actionSource, let executable = actionExecutable,
                   let command = parameters["command"] as? String, !actionInFlight, !applyInFlight,
-                  commitBuffer == nil else {
+                  !historySyncInFlight, commitBuffer == nil else {
                 throw PanelError("The Photoshop action workspace is unavailable or busy.")
             }
             if command == "abort" {
@@ -1050,9 +1134,14 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         case "editorHistory":
             guard let redo = p["redo"] as? Bool, let editorWindowNumber,
                   NSApp.keyWindow?.windowNumber == editorWindowNumber, desiredVisibility,
-                  !applyInFlight, !actionInFlight, actionWorkspace == nil, commitBuffer == nil,
-                  let menu = NSApp.mainMenu else { return false }
-            return Self.invokeHistoryShortcut(in: menu, redo: redo)
+                  !applyInFlight, !actionInFlight, actionWorkspace == nil, commitBuffer == nil else { return false }
+            // Docked, the editor's own view takes the key, and the dock reports it for the history check.
+            if let embeddedView { return embeddedView.performHistoryShortcut(redo: redo) }
+            guard let menu = NSApp.mainMenu else { return false }
+            let invoked = Self.invokeHistoryShortcut(in: menu, redo: redo)
+            // A direct send to the menu item's target posts no menu notification.
+            if invoked { notifyEditorHistoryChanged() }
+            return invoked
         case "remoteWebView": return try remoteWebViews?.handle(p) ?? false
         case "actionWorkspacePixels": return try workspacePixels(p)
         case "actionRuntime":

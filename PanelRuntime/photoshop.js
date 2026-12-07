@@ -133,6 +133,96 @@
     }
     if (editableLayer) setEditableLayer(editableLayer, undefined, job.editorDestinationKey);
 
+    // Undo and Redo in the editor can return the document to an earlier delivered result. The
+    // host adopts only a version it delivered itself and re-exports that effect; the panel then
+    // shows its settings and its own appearance, and the next Apply edits it. Each check runs in
+    // the operation order. Returns the host's state, or 'failed' when nothing could be learned.
+    async function synchronizeEditorHistory() {
+        if (!job.editorHistorySync || committed) return 'unchanged';
+        let reply;
+        try { reply = await job.request('editorHistorySync', {}); }
+        catch (_) { return 'failed'; /* The next Apply reports a document it cannot use. */ }
+        if (committed) return 'unchanged';
+        if (reply?.state === 'restored' && typeof reply.editableLayer?.name === 'string' &&
+            typeof reply.editorDestinationKey === 'string') {
+            // The worker's state is the restored root as the next Apply will open it: its
+            // visibility, opacity, blending, bounds and mask, not the undone result's.
+            let restored = null;
+            try {
+                const workspace = { documents: new Map(), documentAliases: new Map(), activeID: null };
+                const doc = captureWorkspaceState(workspace, reply.editableLayerState);
+                if (isRootSmartObject(doc.layers.get(doc.activeLayerID))) restored = doc;
+            } catch (_) { /* Handled below. */ }
+            if (!restored) {
+                // The host already moved to the restored effect. Never bind references made
+                // against the undone one, and never describe the effect with the wrong root.
+                editorDestination = null;
+                return 'failed';
+            }
+            setEditableLayer(reply.editableLayer, restored, reply.editorDestinationKey);
+        } else if (reply?.state === 'reset') {
+            editableLayer = null;
+            setSource(capturedSourceID, capturedLayer);
+        } else {
+            return typeof reply?.state === 'string' ? reply.state : 'failed';
+        }
+        pixelSelection = null;
+        for (const listener of notificationListeners.keys()) notifyEditableSelection(listener);
+        return reply.state;
+    }
+
+    // Editor menu commands and the pointer entering the panel ask for a check. While a check or
+    // an operation runs, a menu command's check is remembered once and runs after it, so an Undo
+    // or Redo made meanwhile is never left behind; the throttled pointer and focus hints are
+    // dropped then. A busy host is asked again a few times, not polled.
+    const historySyncInterval = 250;
+    const maxBusyHistorySyncs = 4;
+    let idleHistorySync = null;
+    let historySyncPending = false;
+    let busyHistorySyncs = 0;
+    let lastHistorySync = -Infinity;
+    function requestIdleHistorySync(force) {
+        if (!job.editorHistorySync || committed) return;
+        if (idleHistorySync || transaction || waitingOperations !== 0) {
+            if (force) historySyncPending = true;
+            return;
+        }
+        if (!force && Date.now() - lastHistorySync < historySyncInterval) return;
+        historySyncPending = false;
+        lastHistorySync = Date.now();
+        const previous = turns;
+        let release;
+        turns = new Promise(resolve => { release = resolve; });
+        idleHistorySync = (async () => {
+            let outcome = 'failed';
+            try {
+                await previous;
+                while (transaction) await whenIdle();
+                outcome = await synchronizeEditorHistory();
+            } finally {
+                idleHistorySync = null;
+                release();
+            }
+            if (outcome === 'busy' && busyHistorySyncs < maxBusyHistorySyncs) {
+                busyHistorySyncs++;
+                setTimeout(() => requestIdleHistorySync(true), historySyncInterval);
+            } else if (outcome !== 'busy') {
+                busyHistorySyncs = 0;
+            }
+            if (historySyncPending) requestIdleHistorySync(true);
+        })();
+    }
+    if (job.editorHistorySync) {
+        // PhotoCraft runs a menu command on its next frame; check soon, and once more later.
+        globalThis.pluginCraftEditorHistoryChanged = () => {
+            for (const delay of [150, 700]) setTimeout(() => requestIdleHistorySync(true), delay);
+        };
+        globalThis.addEventListener?.('focus', () => requestIdleHistorySync(false));
+        globalThis.addEventListener?.('pointerover', event => {
+            if (event.relatedTarget == null) requestIdleHistorySync(false);
+        }, true);
+    }
+
     function rectangle(left, top, right, bottom) {
         return { left, top, right, bottom, width: right - left, height: bottom - top };
     }
@@ -1134,6 +1224,14 @@
 
     async function runOperation(fn, options, inputEvent, reservedDestination) {
         if (committed) throw new Error('The panel has finished applying its result.');
+        // This operation owns its turn, so nothing else changes the virtual document meanwhile.
+        // Its check covers every earlier history notice; a busy host (the history moved during
+        // the check) is asked again a few times before the Apply lets the host decide.
+        if (job.editorHistorySync) {
+            historySyncPending = false;
+            for (let attempt = 0; attempt < 3 && await synchronizeEditorHistory() === 'busy'; attempt++);
+            if (committed) throw new Error('The panel has finished applying its result.');
+        }
         const saved = snapshot();
         const name = String(options.commandName || 'PluginCraft');
         const preview = /(?:^|\bcanvas )preview$/i.test(name);
@@ -1193,6 +1291,11 @@
         });
         try {
             await reportRuntime('begin');
+            // History restoration can retain the public layer ID while changing its version.
+            // Reject the old prepared turn before its callback or worker can use stale settings.
+            if (reservedDestination && reservedDestination.key !== editorDestination?.key) {
+                throw new Error('The referenced native layer is unavailable. The document changed after this Apply was prepared; choose the preset again.');
+            }
             if (editableLayer && job.nativeActions) {
                 transaction.workspaceRequested = true;
                 await startWorkspace(transaction);
@@ -1279,6 +1382,8 @@
                 if (id !== capturedSourceID && !records.has(id)) handles.delete(id);
             }
             for (const resume of idleWaiters.splice(0)) resume();
+            // A history notice during this operation: check once it is the last one waiting.
+            if (historySyncPending && waitingOperations === 0) setTimeout(() => requestIdleHistorySync(true), 0);
         }
     }
 

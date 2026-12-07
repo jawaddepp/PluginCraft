@@ -153,6 +153,10 @@ struct PhotoCraftBridge {
         // of IDs assigned while a worker unpacks and rebuilds its temporary layer tree.
         private var editableDestinationKey: String?
         private var nativeSource: NativeActionWorkspace.Source?
+        // Document versions this session confirmed itself: the opening state and each delivered
+        // result. Undo and Redo return to one of them only through the editor's own history.
+        private var checkpoints: [EditorCheckpoint] = []
+        private static let checkpointLimit = 64
         // The separate RGB document from the latest composite Apply, as PluginCraft left it.
         private var compositeResult: PhotoCraftTab?
         private var compositeResultLayer: UInt64?
@@ -179,6 +183,49 @@ struct PhotoCraftBridge {
             self.supportsEditable = supportsEditable
             input = folder.appendingPathComponent("source.png")
             output = folder.appendingPathComponent("result.png")
+            if supportsEditable && compositeReason == nil { recordCheckpoint(original, effect: nil) }
+        }
+
+        /// One document version that this session produced or opened on, and the editable effect
+        /// layer it holds (`nil` when no effect exists yet, as before the first Apply on a pixel layer).
+        private struct EditorCheckpoint {
+            let openStamp: UInt64
+            let contentStamp: UInt64
+            let effect: UInt64?
+        }
+
+        /// The restored effect as the native worker opens it: its name and generator settings,
+        /// and the worker's document state, from which the panel takes the root layer's own
+        /// appearance (visibility, opacity, blending, bounds, mask) instead of the undone one's.
+        struct RestoredEffect: @unchecked Sendable {
+            let layer: NativeActionWorkspace.EditableLayer
+            /// The worker's `begin` state, immutable JSON as the worker reported it.
+            let state: Any?
+        }
+
+        /// The panel's view of the editor after a history change, from `synchronizeHistory`.
+        enum HistorySync: Sendable {
+            /// The document is the version the session already follows, or is not the active tab.
+            case unchanged
+            /// A version of this session's history, but the effect layer is not the sole selection.
+            case pending
+            /// Not a version this session confirmed: an Apply refuses until the panel reopens.
+            case stale
+            /// An Apply or another synchronization is running, or the editor's history moved while
+            /// the effect was exported. Nothing was adopted; check again.
+            case busy
+            /// The editor's history returned to before the first effect existed.
+            case reset
+            /// The editor's history returned to this effect; it has a new destination key.
+            case restored(RestoredEffect, String)
+        }
+
+        // Called with applyLock held, or from init.
+        private func recordCheckpoint(_ tab: PhotoCraftTab, effect: UInt64?) {
+            guard let open = tab.openStamp, let content = tab.contentStamp else { return }
+            checkpoints.removeAll { $0.openStamp == open && $0.contentStamp == content }
+            checkpoints.append(EditorCheckpoint(openStamp: open, contentStamp: content, effect: effect))
+            if checkpoints.count > Self.checkpointLimit { checkpoints.removeFirst(checkpoints.count - Self.checkpointLimit) }
         }
 
         deinit { try? FileManager.default.removeItem(at: folder) }
@@ -188,7 +235,69 @@ struct PhotoCraftBridge {
                 editableLayerID = layer
                 editableDestinationKey = UUID().uuidString
                 nativeSource = NativeActionWorkspace.Source(file: initialPSD, layerIndex: 0)
+                recordCheckpoint(baseline, effect: layer)
             }
+        }
+
+        /// Follows Undo and Redo in the editor. PhotoCraft gives a history version its content
+        /// stamp back when that exact version returns, so only a version this session confirmed
+        /// itself matches a checkpoint; any other edit stays stale. The restored Smart Object is
+        /// exported again, as when the panel opens, so the next Apply edits what the user sees.
+        /// `readEffect` opens the exported effect as the next Apply's worker would.
+        func synchronizeHistory(
+            readEffect: (NativeActionWorkspace.Source) throws -> RestoredEffect
+        ) throws -> HistorySync {
+            guard !usesComposite, supportsEditable else { return .unchanged }
+            guard applyLock.try() else { return .busy }
+            defer { applyLock.unlock() }
+            let control = try PhotoCraftControl(port: bridge.port, tokenFile: bridge.tokenFile, allowsLegacyControl: false)
+            let current = try control.snapshot()
+            guard current.supportsGuards, !current.hasDialog, let shown = current.active,
+                  shown.identifiesSameDocument(as: baseline), !shown.identifiesOriginalVersion(as: baseline) else {
+                return .unchanged
+            }
+            guard let open = shown.openStamp, let content = shown.contentStamp,
+                  let checkpoint = checkpoints.last(where: { $0.openStamp == open && $0.contentStamp == content }),
+                  try current.filterFormat() == format, (current.document["resolution"] as? Double) == resolution else {
+                return .stale
+            }
+            guard let effect = checkpoint.effect else {
+                if let nativeSource { try? FileManager.default.removeItem(at: nativeSource.file) }
+                nativeSource = nil
+                editableLayerID = nil
+                editableDestinationKey = nil
+                lastResult = nil
+                baseline = shown
+                return .reset
+            }
+            guard (try? current.validateSource(layerID: effect, allowsEditable: true)) != nil,
+                  current.layer(effect)?["kind"] as? String == "Smart Object" else { return .pending }
+            try control.requireIdleActions()
+            let file = folder.appendingPathComponent("history-\(UUID().uuidString).psd")
+            var adopted = false
+            defer { if !adopted { try? FileManager.default.removeItem(at: file) } }
+            try bridge.exportSmartObject(effect, from: shown, format: format, to: file, using: control)
+            let confirmed = try control.activateOriginal(shown, layerID: effect, lastResult: nil, allowsEditable: true)
+            let restored = try confirmed.requireActive()
+            // The history moved during the export: not an unknown edit, so check again.
+            guard restored.identifiesOriginalVersion(as: shown) else { return .busy }
+            let source = NativeActionWorkspace.Source(file: file, layerIndex: 0)
+            let effectState = try readEffect(source)
+            // Reading a large effect takes time, and more Undo or Redo can arrive meanwhile. Adopt
+            // it only if the editor still shows the exact version that was exported.
+            let settled = try control.snapshot()
+            guard !settled.hasDialog, let latest = settled.active, latest.identifiesOriginalVersion(as: restored),
+                  (try? settled.validateSource(layerID: effect, allowsEditable: true)) != nil else { return .busy }
+            if let nativeSource { try? FileManager.default.removeItem(at: nativeSource.file) }
+            nativeSource = source
+            adopted = true
+            editableLayerID = effect
+            // References the panel prepared against the undone version must not address this one.
+            let key = UUID().uuidString
+            editableDestinationKey = key
+            lastResult = nil
+            baseline = latest
+            return .restored(effectState, key)
         }
 
         func editorDestinationKey() -> String? {
@@ -247,7 +356,10 @@ struct PhotoCraftBridge {
             }
             // The original capture stays stale if an edit preceded placement. A composite capture
             // also becomes stale when its visible layers change.
-            if !usesComposite, target.identifiesOriginalVersion(as: baseline) { baseline = edited }
+            if !usesComposite, target.identifiesOriginalVersion(as: baseline) {
+                baseline = edited
+                if supportsEditable { recordCheckpoint(edited, effect: editableLayerID) }
+            }
             return .object(["placedAsset": .boolean(true)])
         }
 
@@ -367,6 +479,7 @@ struct PhotoCraftBridge {
                 editableDestinationKey = UUID().uuidString
             }
             baseline = edited
+            recordCheckpoint(edited, effect: editableLayerID)
         }
 
         func apply() throws {
