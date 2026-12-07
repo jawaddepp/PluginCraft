@@ -323,6 +323,108 @@ async function checkProgrammaticControlActivation() {
     }
 }
 
+async function checkAwaitedDialogApply() {
+    // An interactive operation shows a dialog and waits for its Apply button. The event
+    // arrives from outside the running callback. Queuing it behind the outer turn deadlocks.
+    for (const deferred of [false, true]) {
+        const host = makeHost();
+        let show, close;
+        const shown = new Promise(resolve => { show = resolve; });
+        const closed = new Promise(resolve => { close = resolve; });
+        const dialog = { localName: 'dialog' };
+        const button = { localName: 'button', parentElement: dialog };
+        host.setInputEvent({ type: 'click', isTrusted: true, target: { localName: 'button' } });
+        const outer = host.ps.core.executeAsModal(async () => {
+            await host.ps.action.batchPlay([op('set', 'opened')]);
+            show();
+            await closed;
+            await host.ps.action.batchPlay([op('set', 'closed')]);
+        }, { commandName: 'Own dialog', interactive: true });
+        host.setInputEvent(null);
+        await shown;
+        host.setInputEvent({ type: 'click', isTrusted: true, target: button, composedPath: () => [button, dialog] });
+        const confirm = (async () => {
+            if (deferred) await new Promise(resolve => host.context.setTimeout(resolve, 0));
+            await host.ps.core.executeAsModal(() => host.ps.action.batchPlay([op('set', 'confirmed')]),
+                { commandName: 'Own dialog confirmation' });
+            close();
+        })();
+        host.setInputEvent(null);
+        await Promise.all([outer, confirm]);
+        assert.equal(host.commits, 1);
+        assert.deepEqual(steps(host), ['1:opened', '1:confirmed', '1:closed']);
+    }
+}
+
+async function checkPaintOwnership() {
+    // Original two-swatch fixture. Fold only delivered native descriptors: callback completion
+    // alone doesn't establish which fill the host committed with the layer's settings.
+    // A distinct noninteractive input has our independent-Apply guarantee. Interactive or
+    // dispatch-ended callers have no equivalent causal identity: nested scopes share state.
+    // Do not demand separate snapshots for an arbitrary same-plugin global invocation.
+    // https://developer.adobe.com/photoshop/uxp/2022/ps-reference/media/executeasmodal
+    const swatches = [{ s: 1, fill: 'black' }, { s: 2, fill: 'white' }];
+    for (const mode of ['noninteractive click', 'interactive click', 'click after timer']) {
+        const host = makeHost();
+        let entered, release;
+        const ready = new Promise(resolve => { entered = resolve; });
+        const held = new Promise(resolve => { release = resolve; });
+        const choose = async (swatch, first) => {
+            if (mode === 'click after timer') await new Promise(resolve => host.context.setTimeout(resolve, 0));
+            const set = { _obj: 'set', _target: [{ _property: 'generatorSettings' }, { _ref: 'layer', _enum: 'ordinal', _value: 'targetEnum' }],
+                to: { _obj: 'generatorSettings', s: swatch.s } };
+            const fill = { _obj: 'fill', using: { _enum: 'fillContents', _value: swatch.fill } };
+            const result = host.ps.core.executeAsModal(async () => {
+                if (first) {
+                    await host.ps.action.batchPlay([set]);
+                    entered();
+                    await held;
+                    await host.ps.action.batchPlay([fill]);
+                } else {
+                    await host.ps.action.batchPlay([set, fill]);
+                }
+            }, { commandName: `Own swatch ${swatch.s}`, interactive: mode === 'interactive click' });
+            if (!first) release();
+            await result;
+        };
+        const click = (swatch, first) => {
+            host.setInputEvent({ type: 'click', isTrusted: true, target: { localName: 'button' } });
+            try { return choose(swatch, first); }
+            finally { host.setInputEvent(null); }
+        };
+        const first = click(swatches[0], true);
+        await ready;
+        await Promise.all([first, click(swatches[1], false)]);
+        const edits = host.log.filter(e => e.command === 'step' && e.out === 'ok');
+        const label = edit => edit.obj === 'set' ? `set:${edit.descriptor.to.s}` : `fill:${edit.descriptor.using._value}`;
+        assert.deepEqual(edits.map(label).sort(), ['fill:black', 'fill:white', 'set:1', 'set:2'],
+            `${mode}: every successful settings and pixel edit reaches the worker exactly once`);
+        for (const swatch of swatches) {
+            assert.ok(edits.findIndex(e => label(e) === `set:${swatch.s}`) <
+                edits.findIndex(e => label(e) === `fill:${swatch.fill}`),
+            `${mode}: each callback's awaited settings write precedes its fill`);
+        }
+        const deliveries = host.log.filter(e => e.command === 'finish' && e.out === 'delivered');
+        const owners = new Set(deliveries.map(e => e.owner));
+        assert.equal(owners.size, deliveries.length, `${mode}: each workspace is delivered once`);
+        assert.ok(edits.every(e => owners.has(e.owner)), `${mode}: no successful edit is left in an undelivered workspace`);
+        const results = deliveries.map(commit => {
+            const edits = host.log.filter(e => e.owner === commit.owner && e.command === 'step' && e.out === 'ok');
+            return { s: edits.findLast(e => e.obj === 'set')?.descriptor.to.s,
+                fill: edits.findLast(e => e.obj === 'fill')?.descriptor.using._value };
+        });
+        if (mode === 'noninteractive click') {
+            assert.deepEqual(results, swatches, 'identified independent Applies preserve each settings/pixel pair in order');
+        } else {
+            // If these calls join, B completes its writes before the held A resumes its fill.
+            // If a future host can distinguish their scopes, separate deliveries are valid too.
+            assert.ok(results.length === 1 || results.length === 2, `${mode}: both callbacks finish`);
+            assert.deepEqual(results, results.length === 1 ? [{ s: 2, fill: 'black' }] : swatches,
+                `${mode}: delivery contains the final state implied by its awaited native writes`);
+        }
+    }
+}
+
 async function main() {
     // ActionJSON name references search the visual stack from the bottom, independently of
     // the active layer and Map insertion order. Native snapshots arrive top-first; nested
@@ -1077,6 +1179,14 @@ async function main() {
         });
         assert.equal(host.commits, 1);
     }
+    // Node can exit successfully with an unsettled Promise and no pending I/O.
+    let watchdog;
+    try {
+        await Promise.race([(async () => { await checkAwaitedDialogApply(); await checkPaintOwnership(); })(),
+            new Promise((_, reject) => {
+                watchdog = setTimeout(() => reject(new Error('A modal ownership test did not settle.')), 5000);
+            })]);
+    } finally { clearTimeout(watchdog); }
     console.log('Native action failures, recoverable reads, overlapping Applies, and nested operations passed.');
 }
 
