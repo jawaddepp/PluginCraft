@@ -151,14 +151,28 @@ final class EditorPanelDock: NSVisualEffectView {
     private func handleHistoryShortcut(_ event: NSEvent) -> NSEvent? {
         guard panelVisible, let window, let editorView = superview, window.isKeyWindow,
               (event.window ?? NSApp.keyWindow) === window, window.firstResponder === editorView,
-              NSApp.modalWindow == nil, window.attachedSheet == nil,
-              event.charactersIgnoringModifiers?.lowercased() == "z" else { return event }
+              NSApp.modalWindow == nil, window.attachedSheet == nil else { return event }
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
-        guard modifiers.contains(.command), !modifiers.contains(.control) else { return event }
+        guard modifiers.contains(.command), !modifiers.contains(.control), Self.editorReadsZ(event) else { return event }
         editorView.keyDown(with: event)
         // The menu no longer sends an action for this key, so tell the host to look at the history.
         if !event.isARepeat { onHistoryShortcut?() }
         return nil
+    }
+
+    /// Whether the editor reads this ⌘ key press as Z, naming the key the way its keymap and the menu do
+    /// rather than by `charactersIgnoringModifiers`, which ignores the layout's ⌘ table: an Arabic layout
+    /// gives "ظ" there for ⌘Z (and "'" for ⇧⌘Z) while the menu still takes the key as Undo. With ⌘ held,
+    /// `characters` is the letter from the layout's ⌘ table ("z", "Z" with Shift; on "Dvorak – QWERTY ⌘"
+    /// the QWERTY letter). Option changes `characters`, so with ⌥ the key's own letter is used. A letter
+    /// outside ASCII names no key for the editor, which then reads the key where it sits: Z for the key
+    /// where QWERTY has Z. A Latin letter on that key (W on AZERTY, where ⌘W closes the window) is that letter.
+    static func editorReadsZ(_ event: NSEvent) -> Bool {
+        let name = event.modifierFlags.contains(.option) ? event.charactersIgnoringModifiers : event.characters
+        guard let name, !name.isEmpty, name.unicodeScalars.allSatisfy(\.isASCII) else {
+            return event.keyCode == 6 // The ANSI Z key.
+        }
+        return name.lowercased() == "z"
     }
 
     /// Runs ⌘Z (or ⇧⌘Z) that the panel's page passed on as the editor's own key: the editor's view gets
