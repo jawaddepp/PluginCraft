@@ -5,6 +5,71 @@ import UniformTypeIdentifiers
 import Vision
 import WebKit
 
+/// One panel operation's notice. Native errors arrive before the SDK observes the rejection;
+/// a later callback wrapper must not replace that first cause, nor may an old owner clear it.
+struct PanelActionNoticeState {
+    enum Update: Equatable {
+        case ignore
+        case clear
+        case show(String)
+    }
+
+    private var owner: Int64?
+    private var ended = false
+    private var firstFailure: String?
+
+    mutating func receive(_ parameters: [String: Any]) throws -> Update {
+        guard let rawOwner = parameters["transaction"], case .integer(let owner) = try JSONValue(shallow: rawOwner),
+              owner > 0, owner <= 9_007_199_254_740_991,
+              let phase = parameters["phase"] as? String,
+              parameters.keys.allSatisfy({ ["transaction", "phase", "message"].contains($0) }) else {
+            throw PanelError("Invalid panel operation notice.")
+        }
+        switch phase {
+        case "begin", "succeeded":
+            guard parameters["message"] == nil else { throw PanelError("Invalid panel operation notice.") }
+            return phase == "begin" ? begin(owner) : succeed(owner)
+        case "failed":
+            guard let message = parameters["message"] as? String, !message.isEmpty,
+                  message.utf8.count <= 2 * 1_024, message.utf16.count <= 480 else {
+                throw PanelError("Invalid panel operation failure notice.")
+            }
+            return fail(owner, message: message)
+        default: throw PanelError("Invalid panel operation notice phase.")
+        }
+    }
+
+    mutating func begin(_ next: Int64) -> Update {
+        guard next > 0, owner.map({ next > $0 }) ?? true else { return .ignore }
+        owner = next
+        ended = false
+        firstFailure = nil
+        return .clear
+    }
+
+    mutating func fail(_ current: Int64, message: String) -> Update {
+        guard owner == current, !ended else { return .ignore }
+        ended = true
+        guard firstFailure == nil else { return .ignore }
+        firstFailure = message
+        return .show(message)
+    }
+
+    mutating func succeed(_ current: Int64) -> Update {
+        guard owner == current, !ended else { return .ignore }
+        ended = true
+        firstFailure = nil
+        return .clear
+    }
+
+    mutating func nativeFailure(_ message: String) -> String {
+        guard owner != nil, !ended else { return message }
+        if let firstFailure { return firstFailure }
+        firstFailure = message
+        return message
+    }
+}
+
 struct UXPPanelHost {
     static let maxPixels = UXPPixels.maxPixelCount
     let panel: CCXPackage.Panel
@@ -188,6 +253,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     /// The failure that ended the current operation's workspace. Later requests of that operation
     /// report it instead of a closed workspace, and show no further notice.
     private var actionFailure: String?
+    private var actionNotice = PanelActionNoticeState()
     private var actionInFlight = false
     private var actionHasMutation = false
     private var pendingPlacement: NativeActionWorkspace.Asset?
@@ -544,6 +610,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         remoteWebViews?.reset()
         clearActionWorkspace()
+        actionNotice = PanelActionNoticeState()
         loadedNavigation = nil
         deliveredVisibility = nil
         visibilityInFlight = false
@@ -947,8 +1014,9 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     }
 
     private func showActionFailure(_ message: String, title: String? = nil) {
+        let message = actionNotice.nativeFailure(String(message.prefix(480)))
         webView?.callAsyncJavaScript("globalThis.pluginCraftShowActionError(title, message)",
-            arguments: ["title": title ?? "\(panel.name) could not finish Apply", "message": String(message.prefix(480))],
+            arguments: ["title": title ?? "\(panel.name) could not finish Apply", "message": message],
             in: nil, in: .page, completionHandler: nil)
     }
 
@@ -980,6 +1048,14 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             return Self.invokeHistoryShortcut(in: menu, redo: redo)
         case "remoteWebView": return try remoteWebViews?.handle(p) ?? false
         case "actionWorkspacePixels": return try workspacePixels(p)
+        case "actionRuntime":
+            let update = try actionNotice.receive(p)
+            switch update {
+            case .ignore: return false
+            case .clear: clearActionFailure()
+            case .show(let message): showActionFailure(message)
+            }
+            return true
         case "stackedPanelLayout":
             if panel.entrypoints.count > 1, let minimumWidth = panel.entrypoints.compactMap(\.minimumWidth).max() {
                 embeddedView?.setMinimumContentWidth(minimumWidth)

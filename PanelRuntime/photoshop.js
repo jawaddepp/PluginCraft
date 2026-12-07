@@ -1036,6 +1036,15 @@
             workspace: null, workspaceRequested: false, workspaceAttempted: false, workspaceFinished: false,
             workspaceQueue: Promise.resolve(), workspaceFailure: null, tasks: 0, busy: 0, joined: new Set() };
         const modal = transaction;
+        const reportRuntime = async (phase, error) => {
+            if (!job.request) return;
+            try {
+                const message = typeof error?.message === 'string' ? error.message :
+                    typeof error === 'string' ? error : 'The Photoshop operation could not finish.';
+                await job.request('actionRuntime', {transaction: modal.owner, phase,
+                    ...(phase === 'failed' ? {message: (message || 'The Photoshop operation could not finish.').slice(0, 480)} : {})});
+            } catch (_) { /* Failure reporting must not change the operation's result. */ }
+        };
         const requireHistoryOwner = () => {
             if (transaction !== modal || modal.finishing) throw new Error('The history suspension belongs to an ended operation.');
             if (foreignModalInput()) throw new Error('The history suspension belongs to another input operation.');
@@ -1076,6 +1085,7 @@
             }
         });
         try {
+            await reportRuntime('begin');
             if (editableLayer && job.nativeActions) {
                 transaction.workspaceRequested = true;
                 await startWorkspace(transaction);
@@ -1125,6 +1135,7 @@
                     }
                 }
             }
+            await reportRuntime('succeeded');
             return result;
         } catch (error) {
             transaction.finishing = true;
@@ -1134,6 +1145,7 @@
                     name: transaction.unsupportedAction.name
                 }).catch(() => {});
             }
+            await reportRuntime('failed', modal.workspaceFailure ?? modal.unsupportedAction ?? error);
             throw error;
         } finally {
             transaction.finishing = true;

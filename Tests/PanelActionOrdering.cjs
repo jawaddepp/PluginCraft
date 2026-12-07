@@ -16,9 +16,17 @@ const BUSY = 'The Photoshop action workspace is unavailable or busy.';
 const copy = value => JSON.parse(JSON.stringify(value));
 const tick = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-function makeHost({ stateAfterStep, failStep, workerDelay = 1, deliveryDelay = 1, requestGate, deliveryGate, settingsForResult = () => ({ s: 1 }) } = {}) {
+function makeHost({ stateAfterStep, failStep, workerDelay = 1, deliveryDelay = 1, requestGate, deliveryGate,
+    settingsForResult = () => ({ s: 1 }), nativeActions = true, runtimeBridgeFailure = false } = {}) {
     const log = [];
     const notices = [];
+    const runtimeReports = [];
+    let runtimeOwner = null, runtimeEnded = false, firstFailure = null, visibleNotice = null;
+    const noteFailure = message => {
+        notices.push(message);
+        if (runtimeOwner != null && !runtimeEnded) firstFailure ??= message;
+        visibleNotice = firstFailure ?? message;
+    };
     let workspace = null, owner = null, failure = null, inFlight = false, applyInFlight = false, generation = 0;
     let commits = 0;
     const layer = { id: 7, name: 'Result', kind: 'Smart Object', visible: true, opacity: 1, blend: 'Normal', bounds: [0, 0, 2, 2],
@@ -46,7 +54,7 @@ function makeHost({ stateAfterStep, failStep, workerDelay = 1, deliveryDelay = 1
             }
             current = workspace;
         } catch (error) {
-            if (!error.quiet) { notices.push(error.message); entry.out = 'ERR(sync,notice): ' + error.message; }
+            if (!error.quiet) { noteFailure(error.message); entry.out = 'ERR(sync,notice): ' + error.message; }
             throw error;
         }
         inFlight = true;
@@ -65,7 +73,7 @@ function makeHost({ stateAfterStep, failStep, workerDelay = 1, deliveryDelay = 1
         if (workspace !== current) { entry.out = 'ERR(stale completion): ' + CLOSED; throw new Error(CLOSED); }
         if (outcome?.recoverable) { entry.out = 'ERR(read, kept): ' + outcome.message; throw new Error(outcome.message); }
         if (outcome) {
-            workspace = null; failure = outcome.message; notices.push(outcome.message);
+            workspace = null; failure = outcome.message; noteFailure(outcome.message);
             entry.out = 'ERR(notice): ' + outcome.message;
             throw new Error(outcome.message);
         }
@@ -84,8 +92,23 @@ function makeHost({ stateAfterStep, failStep, workerDelay = 1, deliveryDelay = 1
     }
     async function postMessage(message) {
         const { operation, params } = copy(message);
+        if (operation === 'actionRuntime') {
+            runtimeReports.push(params);
+            if (runtimeBridgeFailure) throw new Error('Own unavailable notice bridge');
+            const {transaction: id, phase, message: text} = params;
+            if (phase === 'begin') {
+                if (runtimeOwner != null && id <= runtimeOwner) return false;
+                runtimeOwner = id; runtimeEnded = false; firstFailure = null; visibleNotice = null;
+                return true;
+            }
+            if (id !== runtimeOwner || runtimeEnded) return false;
+            runtimeEnded = true;
+            if (phase === 'succeeded') { firstFailure = null; visibleNotice = null; }
+            else if (firstFailure == null) { firstFailure = text; visibleNotice = text; }
+            return true;
+        }
         if (operation === 'actionWorkspace') return actionWorkspace(params);
-        if (operation === 'unsupportedPhotoshopAction') { notices.push('unsupported ' + params.name); return true; }
+        if (operation === 'unsupportedPhotoshopAction') { noteFailure('unsupported ' + params.name); return true; }
         if (operation === 'storageEntry') return null;
         if (operation === 'pixels') return { size: 16, base64: Buffer.alloc(16).toString('base64') };
         throw new Error('unexpected ' + operation);
@@ -95,7 +118,7 @@ function makeHost({ stateAfterStep, failStep, workerDelay = 1, deliveryDelay = 1
         location: new URL('plugincraft://panel/index.html'), URL, Request, Response, TextEncoder, TextDecoder, crypto: webcrypto,
         Uint8Array, atob, btoa, setTimeout, navigator: { language: 'en' },
         pluginCraftConfig: { width: 2, height: 2, dpi: 72, documentName: 'Doc', layerName: 'Result', pluginID: 't',
-            nativeActions: true, persistentApply: true, assets: [], panels: [{ id: 't' }],
+            nativeActions, persistentApply: true, assets: [], panels: [{ id: 't' }],
             editableLayer: { name: 'Result', generatorSettings: { s: 1 } } }
     };
     vm.createContext(context);
@@ -103,7 +126,8 @@ function makeHost({ stateAfterStep, failStep, workerDelay = 1, deliveryDelay = 1
         const path = require.resolve('../PanelRuntime/' + file);
         vm.runInContext(fs.readFileSync(path, 'utf8'), context, { filename: path });
     }
-    return { context, ps: context.require('photoshop'), log, notices,
+    return { context, ps: context.require('photoshop'), log, notices, runtimeReports,
+        report: params => postMessage({operation: 'actionRuntime', params}), get visibleNotice() { return visibleNotice; },
         setInputEvent(event) { context.window.event = event; }, get commits() { return commits; } };
 }
 
@@ -303,6 +327,55 @@ async function main() {
     const refuse = d => d._obj === 'transform' ? REFUSED : null;
     await checkOwnedControlOrigins();
     await checkProgrammaticControlActivation();
+
+    // A panel can ignore executeAsModal's rejection. A callback-side SDK failure must still
+    // reach its notice, including without a native worker; the next successful operation clears
+    // it, while delayed reports from older or already completed owners cannot change the UI.
+    for (const nativeActions of [false, true]) {
+        const host = makeHost({nativeActions});
+        await host.ps.core.executeAsModal(() => { throw new Error('Own SDK callback failure'); }).catch(() => {});
+        assert.equal(host.visibleNotice, 'Own SDK callback failure');
+        assert.deepEqual(host.runtimeReports.map(report => report.phase), ['begin', 'failed']);
+        await host.ps.core.executeAsModal(async () => {});
+        assert.equal(host.visibleNotice, null);
+        await host.report({transaction: 1, phase: 'failed', message: 'Own late error'});
+        await host.report({transaction: 1, phase: 'begin'});
+        await host.report({transaction: 2, phase: 'failed', message: 'Own already completed error'});
+        assert.equal(host.visibleNotice, null, 'old failures cannot resurrect a notice after success');
+        await host.ps.core.executeAsModal(() => { throw 'Own newer failure'; }).catch(() => {});
+        await host.report({transaction: 2, phase: 'succeeded'});
+        await host.report({transaction: 3, phase: 'failed', message: 'Own duplicate wrapper'});
+        assert.equal(host.visibleNotice, 'Own newer failure');
+        assert.equal(host.commits, 0);
+    }
+
+    // The first native cause is already visible when a panel wraps it in its own exception.
+    // Reporting the callback rejection must neither replace it nor add another native notice.
+    {
+        const host = makeHost({failStep: () => REFUSED});
+        await assert.rejects(host.ps.core.executeAsModal(async () => {
+            const [result] = await host.ps.action.batchPlay([op('transform', 1)]);
+            assert.equal(result._obj, 'error');
+            throw new Error('Own generic Apply wrapper');
+        }), /Own generic Apply wrapper/);
+        assert.equal(host.visibleNotice, REFUSED);
+        assert.equal(host.runtimeReports.at(-1).message, REFUSED.slice(0, 480));
+        assert.deepEqual(host.notices, [REFUSED]);
+        await host.report({transaction: 1, phase: 'failed', message: 'Own later wrapper'});
+        assert.equal(host.visibleNotice, REFUSED);
+    }
+
+    // Reports carry a bounded reason rather than a stack trace, and an unavailable notice
+    // bridge is best effort: it cannot turn a successful Apply into an error or mask a failure.
+    {
+        const host = makeHost({nativeActions: false});
+        await host.ps.core.executeAsModal(() => { throw new Error('x'.repeat(1000)); }).catch(() => {});
+        assert.equal(host.runtimeReports.at(-1).message.length, 480);
+        const unavailable = makeHost({runtimeBridgeFailure: true});
+        await unavailable.ps.core.executeAsModal(() => unavailable.ps.action.batchPlay([op('set', 1)]));
+        assert.equal(unavailable.commits, 1);
+        await assert.rejects(unavailable.ps.core.executeAsModal(() => { throw new Error('Own actual failure'); }), /Own actual failure/);
+    }
 
     // The public modal state remains true through awaits and nested scopes, and clears after
     // either success or failure, so a UI can defer another change until its Apply has ended.

@@ -36,6 +36,7 @@ async function main() {
 
     async function postMessage(message) {
         const {operation, params} = copy(message);
+        if (operation === 'actionRuntime') return true;
         if (operation === 'unsupportedPhotoshopAction') {
             unsupportedNotices.push(params.name);
             return true;

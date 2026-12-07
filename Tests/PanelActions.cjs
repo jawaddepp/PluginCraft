@@ -13,7 +13,10 @@ async function main() {
     const context = {Uint8Array, pluginCraftJob: {width, height, dpi: 300, zoom: .5,
         documentName: 'Portrait', layerName: 'Subject', persistentApply: true,
         pixels: async () => sourcePixels,
-        request: async (operation, {name}) => notices.push({operation, name}),
+        request: async (operation, {name}) => {
+            if (operation === 'actionRuntime') return true;
+            notices.push({operation, name});
+        },
         commit: async bytes => commits.push(bytes)
     }};
     vm.runInNewContext(fs.readFileSync(runtime, 'utf8'), context, {filename: runtime});
