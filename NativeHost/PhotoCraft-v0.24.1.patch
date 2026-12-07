@@ -7379,10 +7379,10 @@ index 32718cc..c24ebe1 100644
 +            .collect()
 diff --git a/crates/ui-egui/src/control/plugincraft.rs b/crates/ui-egui/src/control/plugincraft.rs
 new file mode 100644
-index 0000000..beb0ed8
+index 0000000..616ebbd
 --- /dev/null
 +++ b/crates/ui-egui/src/control/plugincraft.rs
-@@ -0,0 +1,380 @@
+@@ -0,0 +1,394 @@
 +//! Atomic compare-and-edit handoff for the embedded PluginCraft host.
 +
 +use super::inspect::plugincraft_content_stamps;
@@ -7560,6 +7560,16 @@ index 0000000..beb0ed8
 +        }
 +        Ok(result_state(app, ctx, result))
 +    });
++    if let Reply::Done(reply) = &outcome
++        && reply.get("ok").and_then(Value::as_bool) == Some(true)
++    {
++        // Native handoffs can commit directly to the session while a covered editor runs
++        // logic without UI passes. Publish the committed pixels and active tab once; an
++        // ordinary repaint can be consumed by another hidden logic tick. Refused guards
++        // and replayed commits never reach this successful-execution path.
++        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
++        ctx.request_repaint();
++    }
 +    if let Some(id) = commit_id {
 +        remember(ctx, id, &req.params, &outcome);
 +    }
@@ -7762,6 +7772,185 @@ index 0000000..beb0ed8
 +        *result = result_state(app, ctx, result.take());
 +    }
 +    outcome
++}
++
++#[cfg(test)]
++#[path = "plugincraft_paint_tests.rs"]
++mod paint_tests;
+diff --git a/crates/ui-egui/src/control/plugincraft_paint_tests.rs b/crates/ui-egui/src/control/plugincraft_paint_tests.rs
+new file mode 100644
+index 0000000..42a3d38
+--- /dev/null
++++ b/crates/ui-egui/src/control/plugincraft_paint_tests.rs
+@@ -0,0 +1,169 @@
++//! Guarded native handoffs can arrive while an occluded editor runs only its logic pass.
++//! The committed pixels and active tab must reach a physical paint without input or capture.
++
++use crate::{ControlRequest, PhotocraftApp, Services};
++use eframe::App as _;
++use egui::{Context, RawInput, ViewportCommand, ViewportId};
++use photocraft_doc::Document;
++use photocraft_engine::Session;
++use serde_json::{Value, json};
++use std::sync::{Arc, mpsc};
++
++fn requests_paint(output: &egui::LogicOutput) -> bool {
++    output.viewport_commands.get(&ViewportId::ROOT).is_some_and(|commands| commands.contains(&ViewportCommand::RequestPaintWhileHidden))
++}
++
++fn host_input() -> RawInput {
++    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
++    let mut raw = RawInput { viewport_id: ViewportId::ROOT, screen_rect: Some(rect), focused: false, ..Default::default() };
++    raw.viewports.insert(
++        ViewportId::ROOT,
++        egui::ViewportInfo { inner_rect: Some(rect), native_pixels_per_point: Some(1.0), minimized: Some(false), ..Default::default() },
++    );
++    raw
++}
++
++fn guard(app: &mut PhotocraftApp, ctx: &Context) -> Value {
++    let inspected = super::super::inspect(app, ctx);
++    let documents = inspected["session"]["documents"]
++        .as_array()
++        .unwrap()
++        .iter()
++        .enumerate()
++        .map(|(i, doc)| {
++            json!({"index":i,"revision":doc["revision"],"openStamp":inspected["pluginCraftOpenStamps"][i],
++                   "contentStamp":inspected["pluginCraftContentStamps"][i]})
++        })
++        .collect::<Vec<_>>();
++    json!({"documents":documents,"active":inspected["session"]["active"],"activeLayer":inspected["document"]["activeLayer"]})
++}
++
++fn tick(
++    app: &mut PhotocraftApp,
++    ctx: &Context,
++    transport: &mpsc::Sender<ControlRequest>,
++    frame: &mut eframe::Frame,
++    request: Value,
++) -> (egui::LogicOutput, Value) {
++    let (request, reply) = ControlRequest::new("engine.execute", request);
++    transport.send(request).unwrap();
++    let output = ctx.run_logic(&host_input(), |ctx| app.logic(ctx, frame));
++    (output, reply.try_recv().expect("the guarded handoff completes during its logic pass"))
++}
++
++fn pixels(app: &PhotocraftApp) -> Vec<u8> {
++    photocraft_compose::flatten(&app.session.active().unwrap().doc).to_rgba8().pixels
++}
++
++fn documents(app: &PhotocraftApp) -> Vec<(u64, u64, usize, Arc<Document>)> {
++    app.session.documents().iter().map(|state| (state.revision, state.saved_revision, state.history.past_len(), state.doc.clone())).collect()
++}
++
++#[test]
++fn hidden_logic_guarded_handoffs_publish_pixels_and_tabs_without_input_or_capture() {
++    use photocraft_codecs::{ChannelLayout, EncodeOptions, Format, Image};
++
++    for kind in ["hide", "replace", "release", "composite", "place", "duplicate", "activate"] {
++        let image = Image::from_u8(4, 4, ChannelLayout::Rgb, [190, 50, 20].repeat(16)).unwrap();
++        let png = photocraft_codecs::encode(&image, Format::Png, &EncodeOptions::default()).unwrap();
++        let services = Services {
++            automation_read: Some(Box::new(move |path| {
++                assert_eq!(path, "own.png");
++                Ok(crate::AutomationReadResult { name: "own.png".into(), bytes: png.clone(), save_path: None })
++            })),
++            ..Default::default()
++        };
++        let mut app = PhotocraftApp::new(Session::new(), services);
++        app.session.edit_prefs(|prefs| prefs.general.automatically_check_updates = false);
++        app.run("file.new", json!({"width":16,"height":12,"background":"transparent"})).unwrap();
++        app.run("edit.fill", json!({"color":"#336699"})).unwrap();
++        if kind == "release" {
++            app.run("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
++        }
++        let destination = app.session.active().unwrap().active_layer.unwrap();
++        app.run("file.new", json!({"width":16,"height":12,"background":"transparent"})).unwrap();
++        app.run("edit.fill", json!({"color":"#cc8844"})).unwrap();
++        let source = app.session.active().unwrap().active_layer.unwrap();
++        let source_before = app.session.active().unwrap().doc.clone();
++        let source_revision = app.session.active().unwrap().revision;
++        if kind == "place" {
++            app.run("document.activate", json!({"document":0})).unwrap();
++        }
++        let ctx = app.ctx().clone();
++        super::enable_for_test(&ctx);
++        let (transport, requests) = mpsc::channel();
++        app = app.with_control(requests);
++        let mut frame = eframe::Frame::_new_kittest();
++        let idle = ctx.run_logic(&host_input(), |ctx| app.logic(ctx, &mut frame));
++        assert!(!requests_paint(&idle), "{kind}: an idle hidden window must not force a paint");
++        let before_pixels = pixels(&app);
++        let before_active = app.session.active_index();
++        let before_count = app.session.documents().len();
++        let mut request = match kind {
++            "hide" | "replace" | "release" => {
++                let mut params = json!({"source":1,"document":0,"layers":[source.0]});
++                params[match kind {
++                    "hide" => "pluginCraftHideLayers",
++                    "replace" => "pluginCraftReplaceLayer",
++                    _ => "pluginCraftReleaseLayer",
++                }] = if kind == "hide" { json!([destination.0]) } else { json!(destination.0) };
++                json!({"command":"layer.copyToDocument","params":params})
++            }
++            "composite" => json!({"command":"image.duplicate","params":{"name":"Own capture","pluginCraftComposite":true}}),
++            "place" => json!({"command":"file.placeEmbedded","params":{"path":"own.png","pluginCraftPlaceAsset":true}}),
++            "duplicate" => json!({"command":"image.duplicate","params":{"name":"Own result","pluginCraftUnsaved":true}}),
++            "activate" => json!({"command":"document.activate","params":{"document":0}}),
++            _ => unreachable!(),
++        };
++        request["pluginCraftGuard"] = guard(&mut app, &ctx);
++        if !matches!(kind, "composite" | "activate") {
++            request["pluginCraftCommitID"] = json!("33017B49-13C1-4DE1-B34F-E53D6A3942B1");
++        }
++        let (paint, reply) = tick(&mut app, &ctx, &transport, &mut frame, request.clone());
++        assert_eq!(reply["ok"], true, "{kind}: {reply}");
++        assert!(
++            pixels(&app) != before_pixels || app.session.active_index() != before_active || app.session.documents().len() != before_count,
++            "{kind}: the handoff must change visible pixels or the active document"
++        );
++        assert!(requests_paint(&paint), "{kind}: a committed native handoff must publish its pixels and active tab during a hidden logic tick");
++        assert_eq!(app.session.documents()[1].revision, source_revision, "{kind}: the source revision is unchanged");
++        assert_eq!(app.session.documents()[1].doc, source_before, "{kind}: the source pixels and editable content are unchanged");
++
++        if request.get("pluginCraftCommitID").is_some() {
++            let before = (app.session.active_index(), documents(&app), pixels(&app));
++            let (replay, repeated) = tick(&mut app, &ctx, &transport, &mut frame, request.clone());
++            assert_eq!(repeated, reply, "{kind}: a lost-reply retry returns the original committed result");
++            assert_eq!((app.session.active_index(), documents(&app), pixels(&app)), before, "{kind}: replay adds no history or edit");
++            assert!(!requests_paint(&replay), "{kind}: replay does not run the native mutation or continuously wake the hidden window");
++        }
++        let before = (app.session.active_index(), documents(&app), pixels(&app));
++        request.as_object_mut().unwrap().remove("pluginCraftCommitID");
++        request["pluginCraftGuard"]["documents"][0]["revision"] = json!(u64::MAX);
++        let (refused, reply) = tick(&mut app, &ctx, &transport, &mut frame, request);
++        assert_eq!(reply["ok"], false, "{kind}: a stale guard must be refused");
++        assert_eq!((app.session.active_index(), documents(&app), pixels(&app)), before, "{kind}: a stale guard changes no document, selection or history");
++        assert!(!requests_paint(&refused), "{kind}: a refused handoff does not force a hidden paint");
++        let idle = ctx.run_logic(&host_input(), |ctx| app.logic(ctx, &mut frame));
++        assert!(!requests_paint(&idle), "{kind}: a successful handoff's paint request is one-shot");
++    }
++}
++
++#[test]
++fn ordinary_unguarded_edits_do_not_gain_the_native_handoff_hidden_paint_policy() {
++    let mut app = PhotocraftApp::new(Session::new(), Services::default());
++    app.session.edit_prefs(|prefs| prefs.general.automatically_check_updates = false);
++    app.run("file.new", json!({"width":16,"height":12,"background":"transparent"})).unwrap();
++    app.run("edit.fill", json!({"color":"#336699"})).unwrap();
++    let layer = app.session.active().unwrap().active_layer.unwrap();
++    let ctx = app.ctx().clone();
++    super::enable_for_test(&ctx);
++    let (transport, requests) = mpsc::channel();
++    app = app.with_control(requests);
++    let mut frame = eframe::Frame::_new_kittest();
++    let _ = ctx.run_logic(&host_input(), |ctx| app.logic(ctx, &mut frame));
++    let before = pixels(&app);
++    let (output, reply) = tick(&mut app, &ctx, &transport, &mut frame, json!({"command":"layer.setProps","params":{"layer":layer.0,"opacity":0.5}}));
++    assert_eq!(reply["ok"], true, "{reply}");
++    assert_ne!(pixels(&app), before);
++    assert!(!requests_paint(&output), "the new physical-paint request is limited to verified PluginCraft handoffs");
 +}
 diff --git a/crates/ui-egui/src/control/tests.rs b/crates/ui-egui/src/control/tests.rs
 index 0c58434..5e0ca53 100644
