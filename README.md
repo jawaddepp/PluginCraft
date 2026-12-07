@@ -50,7 +50,7 @@ The exporter uses PhotoCraft's native PNG, JPEG and WebP encoders. It does not r
 3. Build and launch. The first build needs internet access and can take several minutes.
 
    ```sh
-   ./install-native.sh --version 0.24.2
+   ./install-native.sh --version 0.24.3
    open "$HOME/Applications/PhotoCraft with PluginCraft.app"
    ```
 
@@ -69,16 +69,18 @@ For automatic subject selection on an opaque image, Rim Light uses Apple Vision 
 
 ### Check source-build compatibility
 
-Run `./install-native.sh --check` to compare your official PhotoCraft version with the bundled source patches. Pass `--app "/path/to/PhotoCraft.app"` to check a different official copy. The source registry pins PhotoCraft 0.23.1, 0.24.1, and 0.24.2 to immutable upstream commits and patch hashes. The graphical patcher also searches published compatibility releases.
+Run `./install-native.sh --check` to compare your official PhotoCraft version with the bundled source patches. Pass `--app "/path/to/PhotoCraft.app"` to check a different official copy. The source registry pins PhotoCraft 0.23.1, 0.24.1, 0.24.2, and 0.24.3 to immutable upstream commits and patch hashes. The graphical patcher also searches published compatibility releases.
 
 To update a separate source-built app, save your work, quit **PhotoCraft with PluginCraft**, and run the installer from the newer PluginCraft source.
 
 ### Build from a local PhotoCraft checkout
 
 ```sh
-git clone --depth 1 --branch v0.24.2 https://github.com/storytold/photocraft.git ../PhotoCraft-PluginCraft
-git -C ../PhotoCraft-PluginCraft apply --unidiff-zero "$PWD/NativeHost/PhotoCraft-v0.24.2.patch"
-./build-native.sh ../PhotoCraft-PluginCraft
+git clone --depth 1 --branch v0.24.3 https://github.com/storytold/photocraft.git ../PhotoCraft-PluginCraft &&
+test "$(git -C ../PhotoCraft-PluginCraft rev-parse HEAD)" = 618d1b93812fb266ce4be52c345dc55b2d26bccd &&
+git -C ../PhotoCraft-PluginCraft apply --check --unidiff-zero "$PWD/NativeHost/PhotoCraft-v0.24.3.patch" &&
+git -C ../PhotoCraft-PluginCraft apply --unidiff-zero "$PWD/NativeHost/PhotoCraft-v0.24.3.patch" &&
+./build-native.sh ../PhotoCraft-PluginCraft &&
 open '.build/PhotoCraft with PluginCraft.app'
 ```
 
