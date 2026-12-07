@@ -42,7 +42,7 @@ printf '%s\n' "$stock_version" | LC_ALL=C /usr/bin/awk '/^[0-9]+\.[0-9]+\.[0-9]+
 /usr/bin/codesign --verify --strict \
     -R '=anchor apple generic and identifier "ai.storyteller.photocraft" and certificate leaf[subject.OU] = "DJ6XS33FX8"' "$stock_app"
 /usr/bin/codesign --verify --deep --strict "$patched_app"
-/usr/bin/lipo -verify_arch arm64 "$stock_editor"
+/usr/bin/lipo "$stock_editor" -verify_arch arm64
 for executable in "$patched_editor" "$host" "$patcher"; do
     [ "$(/usr/bin/lipo -archs "$executable")" = arm64 ] ||
         fail "Expected an arm64 executable at $executable."

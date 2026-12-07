@@ -12,7 +12,7 @@ version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.pl
 build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)
 bundle="$output/PhotoCraft PluginCraft Patcher.app"
 [ ! -e "$bundle" ] && [ ! -L "$bundle" ] || { printf '%s\n' 'Choose a new output directory.' >&2; exit 1; }
-/usr/bin/lipo -verify_arch arm64 "$patcher"
+/usr/bin/lipo "$patcher" -verify_arch arm64
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp "$patcher" "$bundle/Contents/MacOS/PluginCraftPatcher"
 cp LICENSE "$bundle/Contents/Resources/LICENSE-PluginCraft"

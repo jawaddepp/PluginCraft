@@ -59,7 +59,7 @@ enum PatchResolver {
             },
             verifyLibrary: { library in
                 try verifySignature(library, requirement: nil)
-                try runTool("/usr/bin/lipo", ["-verify_arch", "arm64", library.path])
+                try runTool("/usr/bin/lipo", [library.path, "-verify_arch", "arm64"])
             }
         )
     }
