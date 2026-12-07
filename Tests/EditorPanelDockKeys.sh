@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Own AppKit fixture for the dock's history shortcuts. Run from the repository root.
+# Own AppKit fixture for the editor window's history shortcuts once a dock was attached to it. Run from the repository root.
 # The fixture editor view pairs a key-up only with a key-down it received itself, and its Edit menu,
 # like PhotoCraft's, turns a ⌘Z key equivalent into a key press with no key-up. Through the menu a
 # second ⌘Z is therefore a repeat; given to the editor's view, every history shortcut pairs.
@@ -7,6 +7,8 @@
 # between them clears a stuck key), also as a non-Latin layout reports them: with ⌘ held AppKit names
 # the key by the layout's ⌘ table ("z"), while `charactersIgnoringModifiers` gives the layout's own
 # letter (Arabic "ظ"), and as a Latin layout that moves Z (AZERTY) reports them.
+# The window keeps this routing after its panel is hidden, closed and reopened (the usual Undo after
+# Apply and close), until the window closes; a window that never had a panel keeps the menu's routing.
 set -euo pipefail
 work=$(mktemp -d "${TMPDIR:-/tmp}/plugincraft-dock-keys.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -20,8 +22,10 @@ import WebKit
     var fresh: [String] = []
     var menuPresses = 0
     var repeats = 0
+    var presses = 0
     override var acceptsFirstResponder: Bool { true }
     override func keyDown(with event: NSEvent) {
+        presses += 1
         if event.isARepeat { repeats += 1 }
         if !event.isARepeat && !down.contains(event.keyCode) { fresh.append(event.charactersIgnoringModifiers ?? "") }
         down.insert(event.keyCode)
@@ -113,25 +117,28 @@ final class KeyWindow: NSWindow {
     menu.addItem(editItem)
     app.mainMenu = menu
 
+    func makeDock(_ web: WKWebView = WKWebView(frame: .zero), notify: @escaping () -> Void) throws -> EditorPanelDock {
+        try EditorPanelDock(webView: web, title: "Fixture", panelPicker: nil, panelMenuButton: NSButton(),
+                            onHistoryShortcut: notify, onFirstLayout: {}, onVisibilityChange: { _ in }, onClose: {})
+    }
     let web = WKWebView(frame: .zero)
     var notified = 0
-    let dock = try EditorPanelDock(webView: web, title: "Fixture", panelPicker: nil, panelMenuButton: NSButton(),
-                                   onHistoryShortcut: { notified += 1 },
-                                   onFirstLayout: {}, onVisibilityChange: { _ in }, onClose: {})
+    let dock = try makeDock(web) { notified += 1 }
     dock.attach(to: editor)
 
     func pump(_ seconds: TimeInterval = 0.02) {
         let end = Date().addingTimeInterval(seconds)
         while let event = app.nextEvent(matching: .any, until: end, inMode: .default, dequeue: true) {
             // Like the editor's window library, give the key window the key-ups AppKit drops while ⌘ is held.
-            if event.type == .keyUp, event.modifierFlags.contains(.command) { window.sendEvent(event) } else { app.sendEvent(event) }
+            if event.type == .keyUp, event.modifierFlags.contains(.command) { (event.window ?? window).sendEvent(event) } else { app.sendEvent(event) }
         }
     }
-    func key(_ flags: NSEvent.ModifierFlags, repeating: Bool = false, letter: String? = nil, ignoring: String? = nil, code: UInt16 = 6) {
+    func key(_ flags: NSEvent.ModifierFlags, repeating: Bool = false, letter: String? = nil, ignoring: String? = nil, code: UInt16 = 6,
+             in target: NSWindow? = nil) {
         let letter = letter ?? (flags.contains(.shift) ? "Z" : "z")
         for type in [NSEvent.EventType.keyDown, .keyUp] {
             let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
-                                         windowNumber: window.windowNumber, context: nil, characters: letter,
+                                         windowNumber: (target ?? window).windowNumber, context: nil, characters: letter,
                                          charactersIgnoringModifiers: ignoring ?? letter, isARepeat: repeating && type == .keyDown, keyCode: code)!
             app.postEvent(event, atStart: false)
             pump()
@@ -201,19 +208,122 @@ final class KeyWindow: NSWindow {
     check(editor.modifiers == NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask), "the editor kept the shortcut's modifiers")
     check(notified == 15, "the host heard of \(notified) history shortcuts instead of 15")
 
-    // With the panel hidden, the dock leaves the editor's keys alone.
-    window.makeFirstResponder(editor)
+    // Apply is clicked in the panel's page, then the panel is hidden: the page gives the keys back to the
+    // editor's view, which keeps taking the history shortcuts as paired presses, and since no menu
+    // notification follows them the host still hears of each. The page can't send one.
+    window.makeFirstResponder(web)
     try "bad\n".write(to: rect, atomically: true, encoding: .utf8)
     pump(0.3)
-    let menuBefore = editor.menuPresses
-    key(.command)
-    check(editor.menuPresses == menuBefore + 1 && notified == 15, "the hidden dock still took ⌘Z")
+    check(window.firstResponder === editor, "hiding the panel left the keys with \(String(describing: window.firstResponder))")
+    let menuBefore = editor.menuPresses, hiddenStart = editor.fresh.count
+    key(.command); key(.command); key([.command, .shift]); key([.command, .shift])
+    check(editor.menuPresses == menuBefore && Array(editor.fresh.dropFirst(hiddenStart)) == ["z", "z", "Z", "Z"] && editor.down.isEmpty,
+          "with the panel hidden the editor read \(Array(editor.fresh.dropFirst(hiddenStart))) and the menu took \(editor.menuPresses - menuBefore)")
+    check(notified == 19, "with the panel hidden the host heard of \(notified - 15) history shortcuts instead of 4")
     check(!dock.performHistoryShortcut(redo: false), "the hidden dock ran a history shortcut from its page")
+
+    // Apply is clicked in the shown panel's page, then the panel is closed, which detaches its dock and gives
+    // the keys back to the editor's view. Undo and Redo, pressed again and again without refocus, each reach
+    // the editor's view once and the menu takes none; nothing calls the closed panel's host. Other shortcuts
+    // and a focused text field keep AppKit's routing.
+    try "600 0 400 600 1000 600\n".write(to: rect, atomically: true, encoding: .utf8)
+    pump(0.3)
+    window.makeFirstResponder(web)
+    check(window.firstResponder === web && notified == 19, "the fixture could not focus the shown panel's page")
     dock.detach()
-    print("Dock history shortcuts reached the editor's view as paired key presses, repeated without refocus and with non-Latin and AZERTY layouts; the page's shortcuts reached it the same way; other ⌘ shortcuts, text entry and a hidden dock kept AppKit's routing.")
+    check(window.firstResponder === editor, "closing the panel left the keys with \(String(describing: window.firstResponder))")
+    let closedStart = editor.fresh.count, closedPresses = editor.presses
+    key(.command); key(.command); key([.command, .shift]); key([.command, .shift])
+    key(.command, ignoring: "ظ"); key([.command, .shift], ignoring: "'")
+    check(editor.menuPresses == menuBefore && Array(editor.fresh.dropFirst(closedStart)) == ["z", "z", "Z", "Z", "ظ", "'"]
+          && editor.presses == closedPresses + 6 && editor.down.isEmpty,
+          "after the panel closed the editor read \(Array(editor.fresh.dropFirst(closedStart))) and the menu took \(editor.menuPresses - menuBefore)")
+    check(notified == 19 && !dock.performHistoryShortcut(redo: false), "the closed panel's host heard of a history shortcut")
+    key(.command, letter: "y", code: 16)
+    check(target.custom == 3 && editor.presses == closedPresses + 6, "after the panel closed the routing of a custom ⌘Y binding changed")
+    window.makeFirstResponder(field)
+    key(.command)
+    check(editor.menuPresses == menuBefore + 1 && editor.presses == closedPresses + 6, "after the panel closed ⌘Z left a focused text field")
+
+    // Reopening a panel in the window adds no second route: each shortcut reaches the editor's view once and
+    // only the open panel's host hears of it.
+    try "600 0 400 600 1000 600\n".write(to: rect, atomically: true, encoding: .utf8)
+    var reopenedNotified = 0
+    let reopened = try makeDock { reopenedNotified += 1 }
+    reopened.attach(to: editor)
+    pump(0.2)
+    window.makeFirstResponder(editor)
+    let reopenedPresses = editor.presses
+    key(.command); key([.command, .shift])
+    check(editor.presses == reopenedPresses + 2 && editor.down.isEmpty && reopenedNotified == 2 && notified == 19,
+          "after reopening, the editor took \(editor.presses - reopenedPresses) presses and the hosts heard \(reopenedNotified), \(notified - 19)")
+    // Apply is clicked in the reopened panel's page, then the panel is collapsed to its rail: the keys go
+    // back to the editor's view and the history shortcuts keep reaching it.
+    window.makeFirstResponder(reopened.subviews.first { $0 is WKWebView })
+    let collapse = reopened.subviews.compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == "Collapse PluginCraft panel" }
+    check(collapse != nil && window.firstResponder is WKWebView, "the fixture could not focus the reopened page or find its collapse button")
+    let collapseMenu = editor.menuPresses
+    collapse?.performClick(nil)
+    reopened.layoutSubtreeIfNeeded()
+    check(window.firstResponder === editor, "collapsing the panel left the keys with \(String(describing: window.firstResponder))")
+    key(.command); key([.command, .shift])
+    check(editor.presses == reopenedPresses + 4 && editor.down.isEmpty && reopenedNotified == 4 && editor.menuPresses == collapseMenu,
+          "after collapsing, the editor took \(editor.presses - reopenedPresses - 2) presses and the menu \(editor.menuPresses - collapseMenu)")
+
+    // A sheet on the window keeps AppKit's routing for the window's ⌘Z; once it ends, the route is back.
+    let sheet = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 200, height: 100), styleMask: .titled, backing: .buffered, defer: false)
+    window.beginSheet(sheet)
+    pump(0.2)
+    check(window.attachedSheet === sheet, "the fixture could not attach a sheet")
+    let sheetMenu = editor.menuPresses
+    key(.command)
+    check(editor.menuPresses == sheetMenu + 1 && editor.presses == reopenedPresses + 4 && reopenedNotified == 4,
+          "with a sheet on the window the route took ⌘Z")
+    window.endSheet(sheet)
+    pump(0.2)
+    window.makeFirstResponder(editor)
+    key(.command)
+    check(editor.presses == reopenedPresses + 5 && editor.menuPresses == sheetMenu + 1 && reopenedNotified == 5,
+          "after the sheet ended ⌘Z did not reach the editor's view")
+    reopened.detach()
+    key(.command)
+    check(editor.presses == reopenedPresses + 6 && reopenedNotified == 5, "the second closed panel changed the window's ⌘Z")
+
+    // Another editor window: never docked, it keeps the menu's routing; docked, its keys reach its own view and
+    // its own panel's host only. Closed, it leaves the routing, which keeps neither the window nor its view.
+    weak var closedWindow: NSWindow?
+    weak var closedEditor: NSView?
+    try autoreleasepool {
+        let editor2 = EditorView(frame: editor.frame)
+        let window2 = KeyWindow(contentRect: editor2.frame, styleMask: .titled, backing: .buffered, defer: false)
+        window2.isReleasedWhenClosed = false
+        window2.contentView = editor2
+        window2.makeFirstResponder(editor2)
+        let menuBefore = editor.menuPresses, presses = editor.presses
+        key(.command, in: window2)
+        check(editor.menuPresses == menuBefore + 1 && editor2.presses == 0, "a window that never had a panel lost the menu's ⌘Z")
+        var notified2 = 0
+        let dock2 = try makeDock { notified2 += 1 }
+        dock2.attach(to: editor2)
+        pump(0.2)
+        key(.command, in: window2); key(.command, in: window2); key([.command, .shift], in: window2)
+        check(editor2.fresh == ["z", "z", "Z"] && editor2.presses == 3 && editor2.down.isEmpty && notified2 == 3,
+              "the second window's editor read \(editor2.fresh) and its host heard \(notified2)")
+        check(editor.presses == presses && editor.menuPresses == menuBefore + 1 && reopenedNotified == 5,
+              "the second window's history shortcuts reached the first window")
+        key(.command)
+        check(editor.presses == presses + 1 && editor2.presses == 3 && notified2 == 3, "the first window's ⌘Z reached the second window")
+        dock2.detach()
+        window2.close()
+        closedWindow = window2
+        closedEditor = editor2
+    }
+    pump(0.2)
+    check(closedWindow == nil && closedEditor == nil, "a closed editor window or its view stayed alive")
+    print("History shortcuts reached the editor's view as paired key presses, repeated without refocus and with non-Latin and AZERTY layouts, also with the panel hidden, closed and reopened; the page's shortcuts reached it the same way; other ⌘ shortcuts, text entry and windows without a panel kept AppKit's routing.")
 }
 
 MainActor.assumeIsolated { do { try run() } catch { FileHandle.standardError.write(Data("FAIL: \(error)\n".utf8)); exit(1) } }
 SWIFT
-xcrun swiftc -swift-version 6 "$source" "$work/main.swift" -o "$work/check"
+xcrun swiftc -swift-version 6 -warnings-as-errors "$source" "$work/main.swift" -o "$work/check"
 "$work/check" "$work"

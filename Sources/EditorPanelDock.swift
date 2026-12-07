@@ -108,9 +108,10 @@ final class EditorPanelDock: NSVisualEffectView {
     func attach(to content: NSView) {
         isHidden = true
         content.addSubview(self, positioned: .above, relativeTo: nil)
+        if let window = content.window { EditorHistoryKeys.shared.route(window, editorView: content, listener: self) }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
-            return self.handlePasteShortcut(event).flatMap(self.handleHistoryShortcut)
+            return self.handlePasteShortcut(event)
         }
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshFrame() }
@@ -122,10 +123,12 @@ final class EditorPanelDock: NSVisualEffectView {
     }
 
     func detach() {
+        EditorHistoryKeys.shared.resign(self)
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         keyMonitor = nil
         frameTimer?.invalidate()
         frameTimer = nil
+        returnKeysToEditor()
         removeFromSuperview()
         try? FileManager.default.removeItem(at: requestedWidth)
     }
@@ -142,23 +145,19 @@ final class EditorPanelDock: NSVisualEffectView {
         return NSApp.sendAction(#selector(NSText.paste(_:)), to: webView, from: nil) ? nil : event
     }
 
-    /// The editor's menu takes ⌘Z, ⇧⌘Z and ⌥⌘Z as key equivalents and gives the editor a key press
-    /// whose key-up the editor's view never pairs with it, so Z stays down and the next history
-    /// shortcuts read as repeats. While the panel is shown and the editor's own view has the keys,
-    /// that view gets the key itself, like every other key: its press and release pair, and the
-    /// editor's keymap, text fields and shortcut recorder decide what the key does. The panel's
-    /// page and AppKit text views keep their own text Undo.
-    private func handleHistoryShortcut(_ event: NSEvent) -> NSEvent? {
-        guard panelVisible, let window, let editorView = superview, window.isKeyWindow,
-              (event.window ?? NSApp.keyWindow) === window, window.firstResponder === editorView,
-              NSApp.modalWindow == nil, window.attachedSheet == nil else { return event }
-        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
-        guard modifiers.contains(.command), !modifiers.contains(.control), Self.editorReadsZ(event) else { return event }
-        editorView.keyDown(with: event)
-        // The menu no longer sends an action for this key, so tell the host to look at the history.
-        if !event.isARepeat { onHistoryShortcut?() }
-        return nil
+    /// The panel's page or a dock control is about to leave sight with the keys (the usual case: Apply was
+    /// clicked in the page, then the panel is closed or collapsed). AppKit would leave the window itself
+    /// with the keys, so the editor's view would get no key until a click on the canvas; give the keys back
+    /// to the editor's view, as that click would. Collapsing keeps a focused dock button focused.
+    private func returnKeysToEditor(from leaving: [NSView]? = nil) {
+        guard let window, let editorView = superview, let responder = window.firstResponder as? NSView,
+              (leaving ?? [self]).contains(where: { responder.isDescendant(of: $0) }) else { return }
+        window.makeFirstResponder(editorView)
     }
+
+    /// The window's history-key route took a shortcut while this dock was attached: tell the host to look
+    /// at the history, since the menu sends no action for it.
+    fileprivate func historyShortcutTaken() { onHistoryShortcut?() }
 
     /// Whether the editor reads this ⌘ key press as Z, naming the key the way its keymap and the menu do
     /// rather than by `charactersIgnoringModifiers`, which ignores the layout's ⌘ table: an Arabic layout
@@ -232,6 +231,7 @@ final class EditorPanelDock: NSVisualEffectView {
         toggle.isEnabled = panelLimit >= Self.minimumPanelWidth
         toggle.toolTip = toggle.isEnabled ? collapseButtonLabel : "Widen the PhotoCraft window to show the panel"
         toggle.setAccessibilityHelp(toggle.toolTip)
+        if rail && !webView.isHidden { returnKeysToEditor(from: [webView, divider]) }
         divider.isHidden = rail
         webView.isHidden = rail
         if !rail, let minimumContentWidth {
@@ -247,6 +247,7 @@ final class EditorPanelDock: NSVisualEffectView {
               let value = try? String(contentsOf: allocatedRect, encoding: .utf8),
               let rect = DockGeometry(value), let adjusted = rect.frame(in: content.bounds, flipped: content.isFlipped),
               adjusted.width >= 24 else {
+            if !isHidden { returnKeysToEditor() }
             isHidden = true
             updatePanelVisibility()
             return
@@ -348,6 +349,72 @@ final class EditorPanelDock: NSVisualEffectView {
     }
 
     @objc private func closeDock() { onClose() }
+}
+
+/// The editor's menu takes ⌘Z, ⇧⌘Z and ⌥⌘Z as key equivalents and gives the editor a key press whose
+/// key-up the editor's view never pairs with it, so Z stays down and the next history shortcuts read as
+/// repeats. Once a dock was attached to an editor window, and until that window closes, the window's own
+/// view gets these keys itself while it has the keys, like every other key: its press and release pair,
+/// and the editor's keymap, text fields and shortcut recorder decide what the key does. The route stays
+/// after the panel is hidden or closed, because the usual Undo and Redo come right after Apply and
+/// closing the panel. The panel's page, AppKit text views, sheets and modal windows keep their own
+/// routing, and so does a window that never had a panel. The route holds the window, its view and the
+/// attached dock weakly, so it keeps no panel, page or host alive; one monitor serves every window.
+@MainActor
+final class EditorHistoryKeys: NSObject {
+    static let shared = EditorHistoryKeys()
+
+    private struct Route {
+        weak var window: NSWindow?
+        weak var editorView: NSView?
+        weak var listener: EditorPanelDock?
+    }
+
+    private var routes: [ObjectIdentifier: Route] = [:]
+    private var monitor: Any?
+
+    /// Routes the window's history shortcuts to `editorView`; `listener` hears of each until it resigns.
+    func route(_ window: NSWindow, editorView: NSView, listener: EditorPanelDock) {
+        let id = ObjectIdentifier(window)
+        if routes[id]?.window !== window {
+            NotificationCenter.default.addObserver(self, selector: #selector(windowWillClose(_:)),
+                                                   name: NSWindow.willCloseNotification, object: window)
+        }
+        routes[id] = Route(window: window, editorView: editorView, listener: listener)
+        if monitor == nil {
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self else { return event }
+                return self.handle(event)
+            }
+        }
+    }
+
+    /// The dock is going away: its window keeps the route, and nothing calls the dock again.
+    func resign(_ listener: EditorPanelDock) {
+        for (id, route) in routes where route.listener === listener { routes[id]?.listener = nil }
+    }
+
+    @objc private func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: window)
+        routes[ObjectIdentifier(window)] = nil
+        routes = routes.filter { $0.value.window != nil }
+        if routes.isEmpty, let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+    }
+
+    private func handle(_ event: NSEvent) -> NSEvent? {
+        guard let window = event.window ?? NSApp.keyWindow, let route = routes[ObjectIdentifier(window)],
+              route.window === window, let editorView = route.editorView, window.isKeyWindow,
+              window.firstResponder === editorView, NSApp.modalWindow == nil, window.attachedSheet == nil else { return event }
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        guard modifiers.contains(.command), !modifiers.contains(.control), EditorPanelDock.editorReadsZ(event) else { return event }
+        editorView.keyDown(with: event)
+        if !event.isARepeat { route.listener?.historyShortcutTaken() }
+        return nil
+    }
 }
 
 private struct DockGeometry {
