@@ -1,5 +1,5 @@
 diff --git a/apps/photocraft/Cargo.toml b/apps/photocraft/Cargo.toml
-index 88d9cc8c1..a73c2bdc1 100644
+index 88d9cc8..a73c2bd 100644
 --- a/apps/photocraft/Cargo.toml
 +++ b/apps/photocraft/Cargo.toml
 @@ -13,0 +14,2 @@ heif = ["photocraft-codecs/heif"]
@@ -7,16 +7,19 @@ index 88d9cc8c1..a73c2bdc1 100644
 +plugincraft = ["photocraft-ui-egui/plugincraft"]
 diff --git a/apps/photocraft/src/actionjson.rs b/apps/photocraft/src/actionjson.rs
 new file mode 100644
-index 000000000..42e4825db
+index 0000000..2cdd70a
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson.rs
-@@ -0,0 +1,1069 @@
+@@ -0,0 +1,1066 @@
 +//! A disposable engine session. Only the host supplies exchange paths.
 +mod adjust;
 +mod assets;
 +mod effects;
++#[cfg(test)]
++mod layered_transfer_tests;
 +mod mapper;
 +mod pixels;
++mod transfer;
 +use photocraft_engine::{
 +    EngineError, Session,
 +    doc::{Document, LayerContent, LayerId},
@@ -384,8 +387,10 @@ index 000000000..42e4825db
 +    .into())
 +}
 +
++type SessionFingerprint = (Option<usize>, Vec<(usize, Option<LayerId>, Vec<LayerId>)>);
++
 +/// What a read-only request must leave as it was for the worker to keep serving after it fails.
-+fn session_fingerprint(s: &Session) -> (Option<usize>, Vec<(usize, Option<LayerId>, Vec<LayerId>)>) {
++fn session_fingerprint(s: &Session) -> SessionFingerprint {
 +    let docs = s.documents().iter().map(|d| (std::sync::Arc::as_ptr(&d.doc) as usize, d.active_layer, d.selected_layers().to_vec())).collect();
 +    (s.active_index(), docs)
 +}
@@ -402,11 +407,17 @@ index 000000000..42e4825db
 +    limit: u64,
 +    /// The worker's resident bytes now.
 +    resident: fn() -> u64,
++    /// The largest layered result the session hands over, encoded.
++    transfer: usize,
 +}
 +
 +impl Memory {
 +    fn of_this_mac() -> Self {
-+        Self { limit: memory_limit(photocraft_engine::memory::physical_memory()), resident: || photocraft_raster::memory::measure().process_resident_bytes }
++        Self {
++            limit: memory_limit(photocraft_engine::memory::physical_memory()),
++            resident: || photocraft_raster::memory::measure().process_resident_bytes,
++            transfer: MAX_NATIVE_BYTES,
++        }
 +    }
 +}
 +
@@ -587,22 +598,8 @@ index 000000000..42e4825db
 +                    if layered {
 +                        // Native bundles retain the layer tree and embedded Smart Objects
 +                        // without rendering a compatibility composite or encoding a thumbnail.
-+                        let (name, size_key, bytes) = if req["preferLayeredResult"] == true || retain_source {
-+                            let encoded = photocraft_format::PcraftWriter::save_transfer(&state.doc, MAX_NATIVE_BYTES);
-+                            let bytes = if retain_source {
-+                                encoded.map_err(|e| {
-+                                    format!("could not retain the filter's editable source within the 384 MiB limit: {e}. No result has been applied")
-+                                })?
-+                            } else {
-+                                encoded?
-+                            };
-+                            ("result.pcraft", "nativeBytes", bytes)
-+                        } else {
-+                            ("result.psd", "psdBytes", photocraft_io::export(&state.doc, "psd", &options)?.bytes)
-+                        };
-+                        if bytes.len() > MAX_NATIVE_BYTES {
-+                            return Err("layered result too large".into());
-+                        }
++                        // Files of a PSD source that no layer uses any more are not transferred.
++                        let (name, size_key, bytes) = transfer::encode(&state.doc, req["preferLayeredResult"] == true, retain_source, memory.transfer)?;
 +                        let mut file = std::fs::File::create_new(dir.join(name))?;
 +                        file.write_all(&bytes)?;
 +                        file.flush()?;
@@ -716,11 +713,11 @@ index 000000000..42e4825db
 +    }
 +
 +    fn exchange(dir: &std::path::Path, requests: &[Value]) -> Vec<Value> {
-+        exchange_within(dir, requests, Memory { limit: 8 << 30, resident: || 0 })
++        exchange_within(dir, requests, Memory { limit: 8 << 30, resident: || 0, transfer: MAX_NATIVE_BYTES })
 +    }
 +
 +    /// The transform budget a session sets is process-wide: sessions in this test binary take turns.
-+    static SESSIONS: std::sync::Mutex<()> = std::sync::Mutex::new(());
++    pub(super) static SESSIONS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 +
 +    fn exchange_within(dir: &std::path::Path, requests: &[Value], memory: Memory) -> Vec<Value> {
 +        let _turn = SESSIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -810,7 +807,7 @@ index 000000000..42e4825db
 +    /// plug-ins send as different descriptors) meet the same limit.
 +    #[test]
 +    fn a_transform_that_does_not_fit_is_refused_before_allocation_and_retry_succeeds() {
-+        let tight = Memory { limit: 0, resident: || 0 };
++        let tight = Memory { limit: 0, resident: || 0, transfer: MAX_NATIVE_BYTES };
 +        let dir = tempfile::tempdir().unwrap();
 +        filled_png(dir.path(), 64, 64);
 +        let replies = exchange_within(dir.path(), &[json!({"command":"begin","id":1}), scale(2, 4000.), scale(3, 25.)], tight);
@@ -844,7 +841,7 @@ index 000000000..42e4825db
 +    fn a_worker_past_its_memory_limit_stops_with_a_clear_reason() {
 +        let dir = tempfile::tempdir().unwrap();
 +        source_png(dir.path());
-+        let full = Memory { limit: 64 << 20, resident: || 65 << 20 };
++        let full = Memory { limit: 64 << 20, resident: || 65 << 20, transfer: MAX_NATIVE_BYTES };
 +        let replies =
 +            exchange_within(dir.path(), &[json!({"command":"begin","id":1}), json!({"command":"step","id":2,"descriptor":{"_obj":"newPlacedLayer"}})], full);
 +        assert_eq!(replies.len(), 1, "{replies:?}");
@@ -1082,7 +1079,7 @@ index 000000000..42e4825db
 +}
 diff --git a/apps/photocraft/src/actionjson/adjust.rs b/apps/photocraft/src/actionjson/adjust.rs
 new file mode 100644
-index 000000000..56fb7cffa
+index 0000000..56fb7cf
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/adjust.rs
 @@ -0,0 +1,652 @@
@@ -1740,7 +1737,7 @@ index 000000000..56fb7cffa
 +}
 diff --git a/apps/photocraft/src/actionjson/assets.rs b/apps/photocraft/src/actionjson/assets.rs
 new file mode 100644
-index 000000000..59ac90dac
+index 0000000..59ac90d
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/assets.rs
 @@ -0,0 +1,242 @@
@@ -1988,7 +1985,7 @@ index 000000000..59ac90dac
 +}
 diff --git a/apps/photocraft/src/actionjson/effects.rs b/apps/photocraft/src/actionjson/effects.rs
 new file mode 100644
-index 000000000..8ebe978ed
+index 0000000..8ebe978
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/effects.rs
 @@ -0,0 +1,533 @@
@@ -2525,9 +2522,367 @@ index 000000000..8ebe978ed
 +        assert_eq!(s.active().unwrap().revision, before);
 +    }
 +}
+diff --git a/apps/photocraft/src/actionjson/layered_transfer_tests.rs b/apps/photocraft/src/actionjson/layered_transfer_tests.rs
+new file mode 100644
+index 0000000..a625c03
+--- /dev/null
++++ b/apps/photocraft/src/actionjson/layered_transfer_tests.rs
+@@ -0,0 +1,352 @@
++//! Layered results after the host re-exports a restored effect as PSD (Undo or Redo, then Apply).
++//!
++//! Fixtures are generated here: a gradient/checker source and pseudo-random "dot" layers with
++//! fully transparent pixels. The steps are our own model of a panel Apply (edit the Smart
++//! Object's contents, replace its pixel layers, save, store generator settings), not a capture.
++use super::transport_tests::SESSIONS;
++use super::*;
++use photocraft_doc::SmartSource;
++use std::io::{BufReader, PipeWriter};
++use std::path::{Path, PathBuf};
++
++const W: u32 = 256;
++const H: u32 = 160;
++const DOT_LAYERS: usize = 4;
++const TARGET: &str = r#"{"_ref":"layer","_enum":"ordinal","_value":"targetEnum"}"#;
++
++fn target() -> Value {
++    serde_json::from_str(TARGET).unwrap()
++}
++
++fn gradient_checker_png() -> Vec<u8> {
++    let mut rgba = Vec::with_capacity((W * H * 4) as usize);
++    for y in 0..H {
++        for x in 0..W {
++            let check = ((x / 16) + (y / 16)) % 2 == 0;
++            rgba.extend_from_slice(&[(x * 255 / W) as u8, (y * 255 / H) as u8, if check { 220 } else { 40 }, 255]);
++        }
++    }
++    let mut surface = photocraft_raster::Surface::new(photocraft_color::PixelFormat::RGBA8);
++    surface.write_interleaved(photocraft_geom::Rect::new(0, 0, W as i32, H as i32), &rgba);
++    let mut session = Session::new();
++    session.execute("file.new", json!({"width":W,"height":H,"background":"transparent"})).unwrap();
++    session
++        .edit("Own fixture", |doc, _| {
++            let id = doc.layers[0].id;
++            doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?.content = LayerContent::Raster(surface);
++            Ok(())
++        })
++        .unwrap();
++    photocraft_io::export(&session.active().unwrap().doc, "png", &photocraft_io::ExportOptions::default()).unwrap().bytes
++}
++
++/// Poorly compressible RGBA with about half the pixels fully transparent.
++fn dots(seed: u32) -> Vec<u8> {
++    let mut state = seed.wrapping_mul(2_654_435_761) | 1;
++    let mut rgba = vec![0u8; (W * H * 4) as usize];
++    for px in rgba.chunks_exact_mut(4) {
++        state ^= state << 13;
++        state ^= state >> 17;
++        state ^= state << 5;
++        let [r, g, b, a] = state.to_le_bytes();
++        px.copy_from_slice(&if a & 1 == 0 { [r, g, b, 255] } else { [0, 0, 0, 0] });
++    }
++    rgba
++}
++
++/// A worker session served on its own thread, so each pixel write can be staged before its request.
++struct Worker {
++    dir: PathBuf,
++    input: Option<PipeWriter>,
++    output: BufReader<std::io::PipeReader>,
++    thread: Option<std::thread::JoinHandle<()>>,
++    next: u64,
++    _turn: std::sync::MutexGuard<'static, ()>,
++}
++
++impl Worker {
++    fn start(dir: &Path, transfer: usize) -> Self {
++        let turn = SESSIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++        let (request_reader, input) = std::io::pipe().unwrap();
++        let (reply_reader, mut replies) = std::io::pipe().unwrap();
++        let root = dir.canonicalize().unwrap();
++        let memory = Memory { limit: 8 << 30, resident: || 0, transfer };
++        let thread = std::thread::spawn(move || serve_session(root, &mut BufReader::new(request_reader), &mut replies, memory).unwrap());
++        Self { dir: dir.into(), input: Some(input), output: BufReader::new(reply_reader), thread: Some(thread), next: 0, _turn: turn }
++    }
++
++    fn send(&mut self, mut request: Value) -> Value {
++        self.next += 1;
++        request["id"] = json!(self.next);
++        writeln!(self.input.as_mut().unwrap(), "{request}").unwrap();
++        let mut line = String::new();
++        self.output.read_line(&mut line).unwrap();
++        assert!(!line.is_empty(), "the worker ended before answering {request}");
++        serde_json::from_str(&line).unwrap()
++    }
++
++    fn ok(&mut self, request: Value) -> Value {
++        let reply = self.send(request.clone());
++        assert_eq!(reply["ok"], true, "{request} -> {reply}");
++        reply["result"].clone()
++    }
++
++    fn step(&mut self, descriptor: Value) -> Value {
++        self.ok(json!({"command":"step","descriptor":descriptor}))
++    }
++
++    /// Replaces a raster layer's pixels through the staged-buffer protocol.
++    fn write(&mut self, document: &Value, layer: &Value, rgba: &[u8]) {
++        std::fs::write(self.dir.join("write.rgba"), rgba).unwrap();
++        let options = json!({"documentID":document,"layerID":layer,"width":W,"height":H,"components":4,"replace":true});
++        self.ok(json!({"command":"writePixels","file":"write.rgba","options":options}));
++        std::fs::remove_file(self.dir.join("write.rgba")).unwrap();
++    }
++}
++
++impl Drop for Worker {
++    fn drop(&mut self) {
++        drop(self.input.take());
++        if let Some(thread) = self.thread.take() {
++            let _ = thread.join();
++        }
++    }
++}
++
++fn settings(name: &str) -> Value {
++    json!({"_obj":"generatorSettings","preset":name,"scale":50})
++}
++
++fn set_settings(name: &str) -> Value {
++    json!({"_obj":"set","_target":[{"_ref":"property","_property":"generatorSettings"},target()],"to":settings(name)})
++}
++
++/// One modelled Apply: the source's Smart Object (or, from the PNG capture, a new one) gets
++/// [`DOT_LAYERS`] pixel layers of fresh dots and generator settings `name`. Returns the finish reply.
++fn panel_apply(dir: &Path, source_index: Option<u64>, name: &str, seed: u32, transfer: usize) -> Value {
++    let mut worker = Worker::start(dir, transfer);
++    let mut begin = json!({"command":"begin","documentName":"own gradient checker"});
++    if let Some(index) = source_index {
++        begin["sourceLayerIndex"] = json!(index);
++    }
++    worker.ok(begin);
++    if source_index.is_none() {
++        worker.step(json!({"_obj":"newPlacedLayer"}));
++    }
++    finish_edit(worker, name, seed)
++}
++
++fn finish_edit(mut worker: Worker, name: &str, seed: u32) -> Value {
++    let contents = worker.step(json!({"_obj":"placedLayerEditContents","forceNotify":true}))["state"].clone();
++    let document = contents["documentId"].clone();
++    // Every layer above the contents' bottom layer is a dot layer of an earlier Apply.
++    let existing: Vec<Value> = contents["layers"].as_array().unwrap().iter().rev().skip(1).map(|layer| layer["id"].clone()).collect();
++    for k in 0..DOT_LAYERS {
++        let layer = match existing.get(k) {
++            Some(id) => id.clone(),
++            None => worker.step(json!({"_obj":"copyToLayer"}))["state"]["activeLayer"].clone(),
++        };
++        worker.write(&document, &layer, &dots(seed + k as u32));
++    }
++    worker.step(json!({"_obj":"save"}));
++    worker.step(json!({"_obj":"close"}));
++    worker.step(set_settings(name));
++    worker.send(json!({"command":"finish","preferLayeredResult":true}))
++}
++
++fn native_bytes(reply: &Value) -> usize {
++    assert_eq!(reply["ok"], true, "{reply}");
++    reply["result"]["value"]["nativeBytes"].as_u64().unwrap() as usize
++}
++
++fn open(bytes: &[u8], ext: &str) -> Session {
++    let mut session = Session::new();
++    photocraft_engine::file_cmds::open_bytes_as(&mut session, &format!("delivered.{ext}"), bytes, Some(ext), None).unwrap();
++    session
++}
++
++/// The host's restore after Undo: the effect layer duplicated into a new document, saved as PSD
++/// by the editor's writer (linked files are never read).
++fn history_export(result: &Path, index: usize) -> Vec<u8> {
++    let mut session = open(&std::fs::read(result).unwrap(), "pcraft");
++    let layer = session.active().unwrap().doc.layers[index].id;
++    session.execute("layer.duplicate", json!({"layer":layer.0,"document":"new"})).unwrap();
++    let options = photocraft_io::ExportOptions { read_linked_files: false, ..Default::default() };
++    photocraft_io::export(&session.active().unwrap().doc, "psd", &options).unwrap().bytes
++}
++
++/// A delivered result as the editor and the next Apply see it: its composite, the contents' layer
++/// count, the generator settings, and the preserved linked-layer files with whether any is unused.
++struct Delivered {
++    composite: Vec<u8>,
++    content_layers: usize,
++    /// The contents' pixel layers above the bottom one, bottom first, as straight RGBA.
++    dot_layers: Vec<Vec<u8>>,
++    settings: Option<Value>,
++    linked_bytes: usize,
++    unused_links: bool,
++}
++
++fn delivered(dir: &Path, index: usize) -> Delivered {
++    let mut session = open(&std::fs::read(dir.join("result.pcraft")).unwrap(), "pcraft");
++    let doc = session.active().unwrap().doc.clone();
++    let layer = &doc.layers[index];
++    let LayerContent::Smart(smart) = &layer.content else { panic!("the result must stay an editable Smart Object") };
++    let linked: Vec<_> = doc.metadata.psd_global_blocks.iter().filter(|(_, key, _)| matches!(key, b"lnk2" | b"lnk3" | b"lnkD" | b"lnkE")).collect();
++    let referenced = match &smart.source {
++        SmartSource::Linked { path } => vec![path.clone()],
++        SmartSource::Embedded { .. } => vec![],
++    };
++    let unused_links = linked.iter().flat_map(|(_, _, data)| photocraft_io::linked::block_uuids(data)).any(|id| !referenced.contains(&id));
++    let linked_bytes = linked.iter().map(|(_, _, data)| data.len()).sum();
++    session.execute("layer.select", json!({"layer":layer.id.0,"mode":"replace"})).unwrap();
++    apply(&mut session, &json!({"_obj":"placedLayerEditContents"})).unwrap();
++    let contents = session.active().unwrap().doc.clone();
++    let area = photocraft_geom::Rect::new(0, 0, W as i32, H as i32);
++    let dot_layers = contents
++        .layers
++        .iter()
++        .skip(1)
++        .map(|layer| {
++            let LayerContent::Raster(surface) = &layer.content else { panic!("dot layers stay pixel layers") };
++            let mut pixels = vec![[0u8; 4]; (W * H) as usize];
++            surface.read_rgba8_into(area, &mut pixels);
++            pixels.concat()
++        })
++        .collect();
++    Delivered {
++        composite: photocraft_compose::flatten(&doc).to_rgba8().pixels,
++        content_layers: contents.layers.len(),
++        dot_layers,
++        settings: generator_settings(layer),
++        linked_bytes,
++        unused_links,
++    }
++}
++
++fn copy_source(from: &Path, to: &Path) {
++    std::fs::copy(from.join("result.pcraft"), to.join("source.pcraft")).unwrap();
++}
++
++fn names(dir: &Path) -> Vec<String> {
++    let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
++    names.sort();
++    names
++}
++
++/// Several native Applies, then Undo (the host re-exports the restored effect as PSD), then a new
++/// Apply. The edited contents replace the PSD's embedded file, which no layer uses any more: it is
++/// not transferred, so the result is as large as the native one, renders the same pixels with the
++/// same settings and layers, and the following Apply does not grow. Before the fix the same Apply
++/// carried the old file too and failed with "layered result too large" within this budget.
++#[test]
++fn apply_after_a_psd_history_restore_transfers_only_what_the_layers_use() {
++    let generous = MAX_NATIVE_BYTES;
++    let first = tempfile::tempdir().unwrap();
++    std::fs::write(first.path().join("source.png"), gradient_checker_png()).unwrap();
++    let one = panel_apply(first.path(), None, "First", 100, generous);
++    let index = one["result"]["value"]["resultLayerIndex"].as_u64().unwrap();
++    let second = tempfile::tempdir().unwrap();
++    copy_source(first.path(), second.path());
++    let native = native_bytes(&panel_apply(second.path(), Some(index), "Repeat", 200, generous));
++    assert!(native_bytes(&one).abs_diff(native) < native / 10, "native Applies keep their size");
++
++    // Undo returns to the second Apply's version; the host exports it again as PSD.
++    let psd = history_export(&second.path().join("result.pcraft"), index as usize);
++    let budget = native * 3 / 2;
++    let restored = tempfile::tempdir().unwrap();
++    std::fs::write(restored.path().join("source.psd"), &psd).unwrap();
++    let reply = panel_apply(restored.path(), Some(0), "After undo", 300, budget);
++    let after_undo = native_bytes(&reply);
++    assert!(after_undo < budget && after_undo.abs_diff(native) < native / 10, "{after_undo} vs native {native}");
++
++    // The same Apply from the native version delivers the same document.
++    let reference = tempfile::tempdir().unwrap();
++    copy_source(second.path(), reference.path());
++    native_bytes(&panel_apply(reference.path(), Some(index), "After undo", 300, generous));
++    let (from_psd, from_native) = (delivered(restored.path(), 0), delivered(reference.path(), index as usize));
++    assert!(!from_psd.unused_links && from_psd.linked_bytes == 0, "no unused PSD file is transferred");
++    assert_eq!(from_psd.settings, Some(settings("After undo")));
++    assert_eq!(from_psd.settings, from_native.settings);
++    assert_eq!(from_psd.content_layers, DOT_LAYERS + 1);
++    assert_eq!(from_psd.content_layers, from_native.content_layers);
++    // Each dot layer holds exactly the pixels written, fully transparent ones included.
++    let written: Vec<Vec<u8>> = (0..DOT_LAYERS as u32).map(|k| dots(300 + k)).collect();
++    assert!(from_psd.dot_layers == written, "the delivered dot layers differ from the written pixels");
++    assert!(written[0].chunks_exact(4).any(|px| px[3] == 0));
++    assert_eq!(from_psd.dot_layers, from_native.dot_layers);
++    assert_eq!(from_psd.composite, from_native.composite);
++
++    // Later Applies from that result stay the same size.
++    let next = tempfile::tempdir().unwrap();
++    copy_source(restored.path(), next.path());
++    let again = native_bytes(&panel_apply(next.path(), Some(0), "Again", 400, budget));
++    assert!(again.abs_diff(native) < native / 10, "{again} vs native {native}");
++}
++
++/// A PSD source whose Smart Object the Apply does not edit still uses its embedded file: it is
++/// transferred and the next Apply can still open the contents.
++#[test]
++fn an_unedited_psd_source_keeps_the_embedded_file_its_layer_uses() {
++    let first = tempfile::tempdir().unwrap();
++    std::fs::write(first.path().join("source.png"), gradient_checker_png()).unwrap();
++    let index = panel_apply(first.path(), None, "First", 100, MAX_NATIVE_BYTES)["result"]["value"]["resultLayerIndex"].as_u64().unwrap();
++    let psd = history_export(&first.path().join("result.pcraft"), index as usize);
++    let restored = tempfile::tempdir().unwrap();
++    std::fs::write(restored.path().join("source.psd"), &psd).unwrap();
++    let mut worker = Worker::start(restored.path(), MAX_NATIVE_BYTES);
++    worker.ok(json!({"command":"begin","sourceLayerIndex":0}));
++    worker.step(set_settings("Settings only"));
++    let reply = worker.send(json!({"command":"finish","preferLayeredResult":true}));
++    drop(worker);
++    native_bytes(&reply);
++    let result = delivered(restored.path(), 0);
++    assert!(result.linked_bytes > 0 && !result.unused_links, "the layer's own embedded file is kept");
++    assert_eq!(result.settings, Some(settings("Settings only")));
++    assert_eq!(result.content_layers, DOT_LAYERS + 1);
++}
++
++/// A result that does not fit even without unused files is refused with its size and writes
++/// nothing; the source stays as it was, and the same Apply succeeds within a larger budget.
++#[test]
++fn a_result_over_the_transfer_budget_is_refused_without_output_and_retry_succeeds() {
++    let first = tempfile::tempdir().unwrap();
++    std::fs::write(first.path().join("source.png"), gradient_checker_png()).unwrap();
++    let index = panel_apply(first.path(), None, "First", 100, MAX_NATIVE_BYTES)["result"]["value"]["resultLayerIndex"].as_u64().unwrap();
++    let psd = history_export(&first.path().join("result.pcraft"), index as usize);
++    let restored = tempfile::tempdir().unwrap();
++    std::fs::write(restored.path().join("source.psd"), &psd).unwrap();
++    let reply = panel_apply(restored.path(), Some(0), "Too large", 300, 64 << 10);
++    assert_eq!(reply["ok"], false, "{reply}");
++    let error = reply["error"].as_str().unwrap();
++    assert!(error.starts_with("layered result too large: ") && error.contains("65536-byte limit"), "{error}");
++    assert!(error.ends_with("No result has been applied"), "{error}");
++    assert_eq!(names(restored.path()), ["source.psd"]);
++    assert_eq!(std::fs::read(restored.path().join("source.psd")).unwrap(), psd);
++    let retry = panel_apply(restored.path(), Some(0), "Too large", 300, MAX_NATIVE_BYTES);
++    assert!(native_bytes(&retry) > 64 << 10);
++    assert_eq!(delivered(restored.path(), 0).settings, Some(settings("Too large")));
++}
++
++/// Unused embedded files are dropped only when every placed layer names its file in a record we
++/// read: a record we cannot read might name any of them, so all are kept, as a PSD save keeps them.
++#[test]
++fn unused_links_are_kept_when_a_placed_record_cannot_be_read() {
++    let first = tempfile::tempdir().unwrap();
++    std::fs::write(first.path().join("source.png"), gradient_checker_png()).unwrap();
++    let index = panel_apply(first.path(), None, "First", 100, MAX_NATIVE_BYTES)["result"]["value"]["resultLayerIndex"].as_u64().unwrap();
++    let psd = history_export(&first.path().join("result.pcraft"), index as usize);
++    let doc: Document = (*open(&psd, "psd").active().unwrap().doc).clone();
++    let id = doc.layers[0].id;
++    assert!(matches!(transfer::without_unreferenced_links(&doc), std::borrow::Cow::Borrowed(_)), "a used file stays");
++    let mut stale = doc.clone();
++    let LayerContent::Smart(smart) = &mut stale.layer_mut(id).unwrap().content else { panic!("expected the Smart Object") };
++    smart.source = SmartSource::Embedded { file_name: "Contents.pcraft".into(), bytes: std::sync::Arc::new(Vec::new()) };
++    smart.psd_raw = None;
++    let pruned = transfer::without_unreferenced_links(&stale);
++    assert!(pruned.metadata.psd_global_blocks.iter().all(|(_, key, _)| !matches!(key, b"lnk2" | b"lnk3" | b"lnkD" | b"lnkE")));
++    assert_eq!(pruned.layers, stale.layers);
++    let LayerContent::Smart(smart) = &mut stale.layer_mut(id).unwrap().content else { panic!("expected the Smart Object") };
++    smart.psd_raw = Some(std::sync::Arc::new(b"not a placed-layer record".to_vec()));
++    assert!(matches!(transfer::without_unreferenced_links(&stale), std::borrow::Cow::Borrowed(_)));
++}
 diff --git a/apps/photocraft/src/actionjson/mapper.rs b/apps/photocraft/src/actionjson/mapper.rs
 new file mode 100644
-index 000000000..bcb2f469e
+index 0000000..48a13b4
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/mapper.rs
 @@ -0,0 +1,351 @@
@@ -2686,7 +3041,7 @@ index 000000000..bcb2f469e
 +    {
 +        params.insert("layer".into(), json!(id));
 +    }
-+    (!params.is_empty()).then(|| ("layer.setProps", Value::Object(params)))
++    (!params.is_empty()).then_some(("layer.setProps", Value::Object(params)))
 +}
 +
 +fn group(descriptor: &Value) -> Option<(&'static str, Value)> {
@@ -2884,7 +3239,7 @@ index 000000000..bcb2f469e
 +mod tests;
 diff --git a/apps/photocraft/src/actionjson/mapper/tests.rs b/apps/photocraft/src/actionjson/mapper/tests.rs
 new file mode 100644
-index 000000000..bebd854cc
+index 0000000..bebd854
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/mapper/tests.rs
 @@ -0,0 +1,406 @@
@@ -3296,7 +3651,7 @@ index 000000000..bebd854cc
 +}
 diff --git a/apps/photocraft/src/actionjson/pixels.rs b/apps/photocraft/src/actionjson/pixels.rs
 new file mode 100644
-index 000000000..7e2192ec6
+index 0000000..7e2192e
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/pixels.rs
 @@ -0,0 +1,395 @@
@@ -3695,8 +4050,105 @@ index 000000000..7e2192ec6
 +        assert_eq!(fs::read(foreign).unwrap(), [3, 1, 4]);
 +    }
 +}
+diff --git a/apps/photocraft/src/actionjson/transfer.rs b/apps/photocraft/src/actionjson/transfer.rs
+new file mode 100644
+index 0000000..7a92208
+--- /dev/null
++++ b/apps/photocraft/src/actionjson/transfer.rs
+@@ -0,0 +1,91 @@
++//! The document a layered result transfers to the host.
++//!
++//! A source the host exported as PSD (after Undo or Redo it re-exports the restored Smart
++//! Object) opens with each placed layer's file kept in the preserved PSD global linked-layer
++//! blocks (`lnk2`, `lnk3`, `lnkD`, `lnkE`; Adobe PSD file format specification, "Linked Layer").
++//! Saving edited contents gives the Smart Object new embedded bytes, but the old file stays in
++//! those blocks although no layer refers to it. A PSD save drops such files; a native transfer
++//! kept them, and the next Apply's result carried the whole previous source a second time.
++
++use photocraft_doc::{Document, LayerContent, SmartSource};
++use std::{borrow::Cow, collections::HashSet, sync::Arc};
++
++/// The global blocks that hold placed layers' files, keyed by each file's unique id.
++const LINK_KEYS: [&[u8; 4]; 4] = [b"lnk2", b"lnk3", b"lnkD", b"lnkE"];
++
++fn too_large(detail: String) -> String {
++    format!("layered result too large: {detail}. No result has been applied")
++}
++
++fn native_error(error: photocraft_format::FormatError) -> String {
++    match error {
++        photocraft_format::FormatError::LimitExceeded(detail) => too_large(detail),
++        other => other.to_string(),
++    }
++}
++
++/// Encode the editable layer tree, refusing an over-budget result before any output is created.
++pub(super) fn encode(doc: &Document, prefer_native: bool, retain_source: bool, cap: usize) -> Result<(&'static str, &'static str, Vec<u8>), super::Error> {
++    let doc = without_unreferenced_links(doc);
++    let (name, size_key, bytes) = if prefer_native || retain_source {
++        let encoded = photocraft_format::PcraftWriter::save_transfer(&doc, cap);
++        let bytes = if retain_source {
++            encoded.map_err(|e| format!("could not retain the filter's editable source within the 384 MiB limit: {e}. No result has been applied"))?
++        } else {
++            encoded.map_err(native_error)?
++        };
++        ("result.pcraft", "nativeBytes", bytes)
++    } else {
++        let options = photocraft_io::ExportOptions { read_linked_files: false, ..Default::default() };
++        ("result.psd", "psdBytes", photocraft_io::export(&doc, "psd", &options)?.bytes)
++    };
++    if bytes.len() > cap {
++        return Err(too_large(format!("{} bytes, more than the {cap}-byte transfer limit", bytes.len())).into());
++    }
++    Ok((name, size_key, bytes))
++}
++
++/// `doc` without the preserved linked-layer files that no layer refers to, by the same rule as a
++/// PSD save. Every file is kept when a placed layer has a record that does not name its file in
++/// a form we read, and so are records without a readable id. Borrowed when nothing changes.
++pub(super) fn without_unreferenced_links(doc: &Document) -> Cow<'_, Document> {
++    let blocks = &doc.metadata.psd_global_blocks;
++    if !blocks.iter().any(|(_, key, _)| LINK_KEYS.contains(&key)) {
++        return Cow::Borrowed(doc);
++    }
++    let mut used = HashSet::<String>::new();
++    for (_, _, layer) in doc.walk() {
++        let LayerContent::Smart(smart) = &layer.content else { continue };
++        if let SmartSource::Linked { path } = &smart.source {
++            used.insert(path.clone());
++        }
++        if let Some(record) = &smart.psd_raw {
++            let Some(placed) = photocraft_io::smart_map::parse_sold(record) else { return Cow::Borrowed(doc) };
++            used.insert(placed.idnt);
++        }
++    }
++    let keep = |id: &str| used.contains(id);
++    let mut kept = Vec::with_capacity(blocks.len());
++    let mut changed = false;
++    for (signature, key, data) in blocks {
++        if !LINK_KEYS.contains(&key) {
++            kept.push((*signature, *key, data.clone()));
++            continue;
++        }
++        match photocraft_io::linked::rebuild_block(data, &keep, &[]) {
++            None => kept.push((*signature, *key, data.clone())),
++            Some(rest) => {
++                changed = true;
++                if !rest.is_empty() {
++                    kept.push((*signature, *key, Arc::new(rest)));
++                }
++            }
++        }
++    }
++    if !changed {
++        return Cow::Borrowed(doc);
++    }
++    let mut pruned = doc.clone();
++    pruned.metadata.psd_global_blocks = kept;
++    Cow::Owned(pruned)
++}
 diff --git a/apps/photocraft/src/external_svg.rs b/apps/photocraft/src/external_svg.rs
-index 32d76f560..f223c4fb2 100644
+index 32d76f5..f223c4f 100644
 --- a/apps/photocraft/src/external_svg.rs
 +++ b/apps/photocraft/src/external_svg.rs
 @@ -1388 +1388,4 @@ mod native {
@@ -3706,7 +4158,7 @@ index 32d76f560..f223c4fb2 100644
 +            let made = std::process::Command::new("mkfifo").args(["-m", "600"]).arg(&owned.file).status().unwrap();
 +            assert!(made.success(), "mkfifo failed: {made}");
 diff --git a/apps/photocraft/src/main.rs b/apps/photocraft/src/main.rs
-index 4e58f0962..6f04888ed 100644
+index 4e58f09..6f04888 100644
 --- a/apps/photocraft/src/main.rs
 +++ b/apps/photocraft/src/main.rs
 @@ -372,6 +372,4 @@ fn control_setup_in(
@@ -3799,7 +4251,7 @@ index 4e58f0962..6f04888ed 100644
 +        std::process::exit(actionjson::serve());
 +    }
 diff --git a/apps/photocraft/src/services.rs b/apps/photocraft/src/services.rs
-index 70cb79cdb..3dbc52b83 100644
+index 70cb79c..3dbc52b 100644
 --- a/apps/photocraft/src/services.rs
 +++ b/apps/photocraft/src/services.rs
 @@ -536,0 +537 @@ pub fn automation(workspace: Option<photocraft_automation::AuthorizedWorkspace>)
@@ -3815,7 +4267,7 @@ index 70cb79cdb..3dbc52b83 100644
 +        automation_write_new: automation.write_new,
 +        automation_write_root: automation.write_root,
 diff --git a/crates/algo/src/resample.rs b/crates/algo/src/resample.rs
-index 11e990aba..a41cacb35 100644
+index 11e990a..a41cacb 100644
 --- a/crates/algo/src/resample.rs
 +++ b/crates/algo/src/resample.rs
 @@ -391,0 +392,16 @@ pub fn resize_surface_with_interrupt(
@@ -3836,7 +4288,7 @@ index 11e990aba..a41cacb35 100644
 +}
 +
 diff --git a/crates/automation/src/headless.rs b/crates/automation/src/headless.rs
-index a2a435d94..9477064da 100644
+index a2a435d..9477064 100644
 --- a/crates/automation/src/headless.rs
 +++ b/crates/automation/src/headless.rs
 @@ -204 +204 @@ impl Headless {
@@ -3889,7 +4341,7 @@ index a2a435d94..9477064da 100644
 +    }
 +
 diff --git a/crates/automation/src/rpc/tests.rs b/crates/automation/src/rpc/tests.rs
-index a61d684ca..31aa8e0f7 100644
+index a61d684..31aa8e0 100644
 --- a/crates/automation/src/rpc/tests.rs
 +++ b/crates/automation/src/rpc/tests.rs
 @@ -6,0 +7,80 @@ fn session() -> Mutex<Headless> {
@@ -3974,7 +4426,7 @@ index a61d684ca..31aa8e0f7 100644
 +}
 +
 diff --git a/crates/automation/src/server.rs b/crates/automation/src/server.rs
-index 0cab17748..2c352bf05 100644
+index 0cab177..2c352bf 100644
 --- a/crates/automation/src/server.rs
 +++ b/crates/automation/src/server.rs
 @@ -1068 +1068,5 @@ impl PhotocraftMcp {
@@ -3985,7 +4437,7 @@ index 0cab17748..2c352bf05 100644
 +                    true
 +                } else if headless {
 diff --git a/crates/automation/src/workspace.rs b/crates/automation/src/workspace.rs
-index 9f8a5f956..05b712c89 100644
+index 9f8a5f9..05b712c 100644
 --- a/crates/automation/src/workspace.rs
 +++ b/crates/automation/src/workspace.rs
 @@ -190,0 +191,30 @@ impl AuthorizedWorkspace {
@@ -4032,7 +4484,7 @@ index 9f8a5f956..05b712c89 100644
 +    });
 +    if (id.starts_with("image.mode.") && !safe_mode) || id == "measurementLog.export" {
 diff --git a/crates/automation/src/workspace/tests.rs b/crates/automation/src/workspace/tests.rs
-index 90b4cc125..12e7764b6 100644
+index 90b4cc1..12e7764 100644
 --- a/crates/automation/src/workspace/tests.rs
 +++ b/crates/automation/src/workspace/tests.rs
 @@ -13,0 +14,26 @@ fn roots(name: &str) -> (PathBuf, PathBuf, AuthorizedWorkspace) {
@@ -4075,7 +4527,7 @@ index 90b4cc125..12e7764b6 100644
 +}
 +
 diff --git a/crates/compose/src/ctx.rs b/crates/compose/src/ctx.rs
-index cada57212..4e3a79116 100644
+index cada572..4e3a791 100644
 --- a/crates/compose/src/ctx.rs
 +++ b/crates/compose/src/ctx.rs
 @@ -221,0 +222,3 @@ where
@@ -4151,7 +4603,7 @@ index cada57212..4e3a79116 100644
 +    }
 +}
 diff --git a/crates/compose/src/extents.rs b/crates/compose/src/extents.rs
-index 587689e9b..c972fb129 100644
+index 587689e..c972fb1 100644
 --- a/crates/compose/src/extents.rs
 +++ b/crates/compose/src/extents.rs
 @@ -1 +1 @@
@@ -4195,14 +4647,14 @@ index 587689e9b..c972fb129 100644
 +}
 +
 diff --git a/crates/compose/src/lib.rs b/crates/compose/src/lib.rs
-index e7a50048a..c1f763611 100644
+index e7a5004..c1f7636 100644
 --- a/crates/compose/src/lib.rs
 +++ b/crates/compose/src/lib.rs
 @@ -193 +193 @@ impl Buffer {
 -pub(crate) trait BufferAlloc {
 +pub(crate) trait BufferAlloc: Sync {
 diff --git a/crates/compose/src/tests.rs b/crates/compose/src/tests.rs
-index 280ecd0a7..205a9f75f 100644
+index 280ecd0..205a9f7 100644
 --- a/crates/compose/src/tests.rs
 +++ b/crates/compose/src/tests.rs
 @@ -5055,0 +5056,36 @@ fn align_edges_toggle_rerenders_a_shape_under_a_layer_effect() {
@@ -4243,7 +4695,7 @@ index 280ecd0a7..205a9f75f 100644
 +}
 +
 diff --git a/crates/engine-core/src/cmd/adjust_cmds/tests.rs b/crates/engine-core/src/cmd/adjust_cmds/tests.rs
-index 04833b089..f666fa90e 100644
+index 04833b0..f666fa9 100644
 --- a/crates/engine-core/src/cmd/adjust_cmds/tests.rs
 +++ b/crates/engine-core/src/cmd/adjust_cmds/tests.rs
 @@ -1223,0 +1224,22 @@ fn black_white_auto_spreads_the_greys() {
@@ -4270,7 +4722,7 @@ index 04833b089..f666fa90e 100644
 +}
 +
 diff --git a/crates/engine-core/src/cmd/file_cmds.rs b/crates/engine-core/src/cmd/file_cmds.rs
-index dad390bdd..d775e99b7 100644
+index dad390b..d775e99 100644
 --- a/crates/engine-core/src/cmd/file_cmds.rs
 +++ b/crates/engine-core/src/cmd/file_cmds.rs
 @@ -52 +52,3 @@ use info::{exposure_text, find_element};
@@ -4279,7 +4731,7 @@ index dad390bdd..d775e99b7 100644
 +    PLACE_EMBEDDED, RAW_LAYOUT_KEYS, open_bytes_as, open_bytes_as_with_options, place_bytes, place_plugincraft_asset, raw_defaults, raw_layout_param,
 +};
 diff --git a/crates/engine-core/src/cmd/file_cmds/open.rs b/crates/engine-core/src/cmd/file_cmds/open.rs
-index 5a17afae8..fe1c2e747 100644
+index 5a17afa..fe1c2e7 100644
 --- a/crates/engine-core/src/cmd/file_cmds/open.rs
 +++ b/crates/engine-core/src/cmd/file_cmds/open.rs
 @@ -3,0 +4 @@ use crate::color_cmds::ColorExt;
@@ -4338,13 +4790,13 @@ index 5a17afae8..fe1c2e747 100644
 +            let slot = slot.unwrap_or_else(|| place_slot(doc, *active));
 +            crate::layer_place::insert_new(doc, *active, layer, slot);
 diff --git a/crates/engine-core/src/cmd/file_cmds/place_steps.rs b/crates/engine-core/src/cmd/file_cmds/place_steps.rs
-index 1ec8fd433..fa517aceb 100644
+index 1ec8fd4..fa517ac 100644
 --- a/crates/engine-core/src/cmd/file_cmds/place_steps.rs
 +++ b/crates/engine-core/src/cmd/file_cmds/place_steps.rs
 @@ -293,0 +294 @@ impl PlaceSteps {
 +            slot: input.slot,
 diff --git a/crates/engine-core/src/cmd/image_cmds.rs b/crates/engine-core/src/cmd/image_cmds.rs
-index 38781647f..b037e811a 100644
+index 3878164..b037e81 100644
 --- a/crates/engine-core/src/cmd/image_cmds.rs
 +++ b/crates/engine-core/src/cmd/image_cmds.rs
 @@ -1648,0 +1649,50 @@ fn duplicate_with_source(s: &mut Session, p: &Value) -> Result<Value> {
@@ -4399,7 +4851,7 @@ index 38781647f..b037e811a 100644
 +}
 +
 diff --git a/crates/engine-core/src/cmd/image_cmds/tests.rs b/crates/engine-core/src/cmd/image_cmds/tests.rs
-index 155013c97..86e533db9 100644
+index 155013c..86e533d 100644
 --- a/crates/engine-core/src/cmd/image_cmds/tests.rs
 +++ b/crates/engine-core/src/cmd/image_cmds/tests.rs
 @@ -1149,0 +1150,45 @@ fn trim_and_duplicate_merged_on_too_large_document_fail_gracefully_without_panic
@@ -4449,7 +4901,7 @@ index 155013c97..86e533db9 100644
 +    assert!(!doc(&s).layers[0].locks.transparency);
 +}
 diff --git a/crates/engine-core/src/cmd/layer_copy_cmds.rs b/crates/engine-core/src/cmd/layer_copy_cmds.rs
-index 436192d77..d526b189f 100644
+index 436192d..d526b18 100644
 --- a/crates/engine-core/src/cmd/layer_copy_cmds.rs
 +++ b/crates/engine-core/src/cmd/layer_copy_cmds.rs
 @@ -15 +15 @@ use std::sync::Arc;
@@ -4627,7 +5079,7 @@ index 436192d77..d526b189f 100644
 @@ -403,0 +558 @@ pub(crate) fn duplicate_to_new_document(s: &mut Session, p: &Value) -> Result<Va
 +    crate::smart_cmds::embed_psd_smart_sources(&sdoc.metadata, &mut nd.layers);
 diff --git a/crates/engine-core/src/cmd/layer_copy_cmds/tests.rs b/crates/engine-core/src/cmd/layer_copy_cmds/tests.rs
-index ebb5d0a11..b848d8e3c 100644
+index ebb5d0a..b848d8e 100644
 --- a/crates/engine-core/src/cmd/layer_copy_cmds/tests.rs
 +++ b/crates/engine-core/src/cmd/layer_copy_cmds/tests.rs
 @@ -0,0 +1,2 @@
@@ -4748,13 +5200,13 @@ index ebb5d0a11..b848d8e3c 100644
 +}
 +
 diff --git a/crates/engine-core/src/cmd/smart_cmds.rs b/crates/engine-core/src/cmd/smart_cmds.rs
-index e59f98003..9d4cad038 100644
+index e59f980..9d4cad0 100644
 --- a/crates/engine-core/src/cmd/smart_cmds.rs
 +++ b/crates/engine-core/src/cmd/smart_cmds.rs
 @@ -250,0 +251 @@ pub(crate) use source::{restore_unrendered, take_caches};
 +pub(crate) use unpack::embed_psd_smart_sources;
 diff --git a/crates/engine-core/src/cmd/smart_cmds/tests.rs b/crates/engine-core/src/cmd/smart_cmds/tests.rs
-index 0c899663b..a318ee6fc 100644
+index 0c89966..a318ee6 100644
 --- a/crates/engine-core/src/cmd/smart_cmds/tests.rs
 +++ b/crates/engine-core/src/cmd/smart_cmds/tests.rs
 @@ -1065,0 +1066,47 @@ fn convert_to_layers(s: &mut Session) -> Value {
@@ -4806,7 +5258,7 @@ index 0c899663b..a318ee6fc 100644
 +}
 +
 diff --git a/crates/engine-core/src/cmd/smart_cmds/unpack.rs b/crates/engine-core/src/cmd/smart_cmds/unpack.rs
-index 2bb946a0a..c7aa0e69e 100644
+index 2bb946a..c7aa0e6 100644
 --- a/crates/engine-core/src/cmd/smart_cmds/unpack.rs
 +++ b/crates/engine-core/src/cmd/smart_cmds/unpack.rs
 @@ -7 +7 @@
@@ -4983,7 +5435,7 @@ index 2bb946a0a..c7aa0e69e 100644
 +mod unpack_identity_tests;
 diff --git a/crates/engine-core/src/cmd/smart_cmds/unpack_identity_tests.rs b/crates/engine-core/src/cmd/smart_cmds/unpack_identity_tests.rs
 new file mode 100644
-index 000000000..96c9275a8
+index 0000000..96c9275
 --- /dev/null
 +++ b/crates/engine-core/src/cmd/smart_cmds/unpack_identity_tests.rs
 @@ -0,0 +1,122 @@
@@ -5110,14 +5562,14 @@ index 000000000..96c9275a8
 +    assert_eq!(incoming, expected, "freshening changes identity only, including in nested hidden layers");
 +}
 diff --git a/crates/engine-core/src/cmd/table/image/adjustments.rs b/crates/engine-core/src/cmd/table/image/adjustments.rs
-index a8637fb9a..644a19498 100644
+index a8637fb..644a194 100644
 --- a/crates/engine-core/src/cmd/table/image/adjustments.rs
 +++ b/crates/engine-core/src/cmd/table/image/adjustments.rs
 @@ -36 +36 @@ pub fn specs() -> Vec<CommandSpec> {
 -            r##"{"reds":-200..300=40,"yellows":-200..300=60,"greens":-200..300=40,"cyans":-200..300=60,"blues":-200..300=20,"magentas":-200..300=80,"tint":bool=false,"tintColor":"#rrggbb"}"##,
 +            r##"{"reds":-200..300=40,"yellows":-200..300=60,"greens":-200..300=40,"cyans":-200..300=60,"blues":-200..300=20,"magentas":-200..300=80,"tint":bool=false,"tintColor":color} (tintColor: \"#rrggbb\" or [r,g,b] in 0..1; fractional components retain their precision)"##,
 diff --git a/crates/engine-core/src/cmd/transform_cmds.rs b/crates/engine-core/src/cmd/transform_cmds.rs
-index 77f94050e..d180ce88d 100644
+index 77f9405..d180ce8 100644
 --- a/crates/engine-core/src/cmd/transform_cmds.rs
 +++ b/crates/engine-core/src/cmd/transform_cmds.rs
 @@ -395,0 +396,14 @@ pub fn budget() -> u64 {
@@ -5143,7 +5595,7 @@ index 77f94050e..d180ce88d 100644
 +            budget >> 20,
 +            budget_source()
 diff --git a/crates/engine-core/src/doc_state.rs b/crates/engine-core/src/doc_state.rs
-index 93683f2af..f1a7cad1f 100644
+index 93683f2..f1a7cad 100644
 --- a/crates/engine-core/src/doc_state.rs
 +++ b/crates/engine-core/src/doc_state.rs
 @@ -0,0 +1,2 @@
@@ -5169,7 +5621,7 @@ index 93683f2af..f1a7cad1f 100644
 @@ -154,0 +169 @@ impl DocState {
 +            source_path: path.clone(),
 diff --git a/crates/engine-core/src/inspect.rs b/crates/engine-core/src/inspect.rs
-index dbca3b7d5..137b2ad13 100644
+index dbca3b7..137b2ad 100644
 --- a/crates/engine-core/src/inspect.rs
 +++ b/crates/engine-core/src/inspect.rs
 @@ -134,0 +135,5 @@ fn layer_sel(
@@ -5191,19 +5643,19 @@ index dbca3b7d5..137b2ad13 100644
 +    }
 +
 diff --git a/crates/engine-core/src/install.rs b/crates/engine-core/src/install.rs
-index 4d09f8dc7..dc6666ced 100644
+index 4d09f8d..dc6666c 100644
 --- a/crates/engine-core/src/install.rs
 +++ b/crates/engine-core/src/install.rs
 @@ -100,0 +101 @@ const TABLES: &[Table] = &[
 +    ("social_export", crate::social_export::specs),
 diff --git a/crates/engine-core/src/lib.rs b/crates/engine-core/src/lib.rs
-index 5f0f432a6..88b709773 100644
+index 5f0f432..88b7097 100644
 --- a/crates/engine-core/src/lib.rs
 +++ b/crates/engine-core/src/lib.rs
 @@ -161,0 +162 @@ pub use cmd::web_cmds;
 +pub mod social_export;
 diff --git a/crates/engine-core/src/memory_gate.rs b/crates/engine-core/src/memory_gate.rs
-index 67fc6816f..9db971394 100644
+index 67fc681..9db9713 100644
 --- a/crates/engine-core/src/memory_gate.rs
 +++ b/crates/engine-core/src/memory_gate.rs
 @@ -78 +78 @@ pub(crate) fn source_pixels(bytes: &[u8]) -> u64 {
@@ -5231,7 +5683,7 @@ index 67fc6816f..9db971394 100644
 +                0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => return Some((be16(at + 7)?, be16(at + 5)?)),
 diff --git a/crates/engine-core/src/social_export.rs b/crates/engine-core/src/social_export.rs
 new file mode 100644
-index 000000000..31520c746
+index 0000000..31520c7
 --- /dev/null
 +++ b/crates/engine-core/src/social_export.rs
 @@ -0,0 +1,849 @@
@@ -6086,7 +6538,7 @@ index 000000000..31520c746
 +mod tests;
 diff --git a/crates/engine-core/src/social_export/tests.rs b/crates/engine-core/src/social_export/tests.rs
 new file mode 100644
-index 000000000..386364bc3
+index 0000000..386364b
 --- /dev/null
 +++ b/crates/engine-core/src/social_export/tests.rs
 @@ -0,0 +1,443 @@
@@ -6534,14 +6986,14 @@ index 000000000..386364bc3
 +    assert_eq!(std::fs::read(&saved).unwrap(), b"saved source");
 +}
 diff --git a/crates/engine/src/install/command_ids.txt b/crates/engine/src/install/command_ids.txt
-index 8ef835502..dea9c7539 100644
+index 8ef8355..dea9c75 100644
 --- a/crates/engine/src/install/command_ids.txt
 +++ b/crates/engine/src/install/command_ids.txt
 @@ -939,0 +940,2 @@ file.export.quickExport
 +file.export.social
 +file.export.socialPresets
 diff --git a/crates/engine/tests/it/smart_duplicates.rs b/crates/engine/tests/it/smart_duplicates.rs
-index dd9f2c7b8..be2353f9e 100644
+index dd9f2c7..be2353f 100644
 --- a/crates/engine/tests/it/smart_duplicates.rs
 +++ b/crates/engine/tests/it/smart_duplicates.rs
 @@ -299,0 +300,74 @@ fn photoshop_placed_copies_import_as_shared_instances() {
@@ -6620,7 +7072,7 @@ index dd9f2c7b8..be2353f9e 100644
 +    assert_eq!(s.active().unwrap().doc, before);
 +}
 diff --git a/crates/format/Cargo.toml b/crates/format/Cargo.toml
-index d22c66704..2174b1ca5 100644
+index d22c667..2174b1c 100644
 --- a/crates/format/Cargo.toml
 +++ b/crates/format/Cargo.toml
 @@ -20,0 +21,2 @@ craft-zip = { workspace = true }
@@ -6630,7 +7082,7 @@ index d22c66704..2174b1ca5 100644
 -ruzstd = "0.9.1"
 -blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 diff --git a/crates/format/src/convert.rs b/crates/format/src/convert.rs
-index fea228a05..5a28906ef 100644
+index fea228a..5a28906 100644
 --- a/crates/format/src/convert.rs
 +++ b/crates/format/src/convert.rs
 @@ -49,0 +50,10 @@ pub(crate) trait Fetch {
@@ -6736,7 +7188,7 @@ index fea228a05..5a28906ef 100644
 +        if let Some(error) = invalid {
 +            return Err(error);
 diff --git a/crates/format/src/store.rs b/crates/format/src/store.rs
-index c1a353a3a..0cd764b8f 100644
+index c1a353a..3a58391 100644
 --- a/crates/format/src/store.rs
 +++ b/crates/format/src/store.rs
 @@ -3,3 +3 @@
@@ -6944,7 +7396,7 @@ index c1a353a3a..0cd764b8f 100644
 +
 @@ -1126,0 +1308 @@ impl PcraftWriter {
 +        self.prehash(doc)?;
-@@ -1149,0 +1332,58 @@ impl PcraftWriter {
+@@ -1149,0 +1332,61 @@ impl PcraftWriter {
 +    /// Hash the document's uncached tiles on worker threads before the manifest pass, which then
 +    /// takes every hash from the caches. The objects and hashes are those of a sequential save.
 +    fn prehash(&mut self, doc: &Document) -> Result<()> {
@@ -6973,7 +7425,9 @@ index c1a353a3a..0cd764b8f 100644
 +    }
 +
 +    /// Encode a short-lived, preview-free exchange bundle. Store raw Zstandard blocks
-+    /// when they fit the transport budget. Larger documents use ordinary compression.
++    /// when they fit the transport budget. Larger documents use ordinary compression; one that
++    /// still exceeds `max_bytes` is refused with [`FormatError::LimitExceeded`] once its objects
++    /// are compressed, before the archive is assembled.
 +    pub fn save_transfer(doc: &Document, max_bytes: usize) -> Result<Vec<u8>> {
 +        use ruzstd::encoding::CompressionLevel;
 +        let mut writer = Self::new();
@@ -6991,7 +7445,8 @@ index c1a353a3a..0cd764b8f 100644
 +        let bound = sizes.fold(22usize, |sum, (name, len)| sum.saturating_add(76 + 2 * name.len()).saturating_add(len));
 +        if bound > max_bytes {
 +            drop(p);
-+            return writer.save_zip(doc, &SaveOptions::default()).map(|(bytes, _)| bytes);
++            let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX);
++            return writer.save_zip_capped(doc, &SaveOptions::default(), ZIP_LIMIT, cap).map(|(bytes, _)| bytes);
 +        }
 +        let mut zip = ZipWriter::with_capacity(bound)?;
 +        zip.add(MANIFEST, &p.manifest)?;
@@ -7003,7 +7458,32 @@ index c1a353a3a..0cd764b8f 100644
 +        zip.finish()
 +    }
 +
-@@ -1619,0 +1860,16 @@ fn parallel_previews_preserve_conversion_blobs_and_propagate_report_limits() {
+@@ -1157,0 +1401,6 @@ impl PcraftWriter {
++        self.save_zip_capped(doc, opts, limit, u64::MAX)
++    }
++
++    /// [`Self::save_zip_within`] that refuses an archive of more than `cap` bytes before it is
++    /// assembled, when only the compressed objects are held.
++    fn save_zip_capped(&mut self, doc: &Document, opts: &SaveOptions, limit: (u64, usize), cap: u64) -> Result<(Vec<u8>, SaveStats)> {
+@@ -1196,2 +1445,3 @@ impl PcraftWriter {
+-        // directory record plus its name again; the archive ends with a 22-byte end record. The
+-        // full-size composite is left out rather than fail a save that fits without it.
++        // directory record plus its name again; the archive ends with a 22-byte end record and,
++        // above 65,535 entries, a 76-byte ZIP64 end record and locator. The full-size composite is
++        // left out rather than fail a save that fits without it.
+@@ -1199 +1449,2 @@ impl PcraftWriter {
+-        let total = 22
++        let end = |count: usize| if count > u16::MAX as usize { 98_u64 } else { 22 };
++        let total = end(1 + previews.len() + entries.len())
+@@ -1210,0 +1462,7 @@ impl PcraftWriter {
++        let archive = end(1 + previews.len() + entries.len())
++            + stored(MANIFEST, manifest.len())
++            + previews.iter().map(|(name, data)| stored(name, data.len())).sum::<u64>()
++            + entries.iter().map(|(path, _, data)| stored(path, data.len())).sum::<u64>();
++        if archive > cap {
++            return Err(FormatError::LimitExceeded(format!("the compressed bundle needs {archive} bytes, more than the {cap}-byte limit")));
++        }
+@@ -1619,0 +1878,31 @@ fn parallel_previews_preserve_conversion_blobs_and_propagate_report_limits() {
 +#[cfg(test)]
 +#[test]
 +fn transfer_frames_round_trip_and_fall_back_to_compression() {
@@ -7020,20 +7500,35 @@ index c1a353a3a..0cd764b8f 100644
 +    assert_eq!(PcraftWriter::save_transfer(&doc, compressed.len()).unwrap(), compressed);
 +}
 +
-@@ -1787 +2043 @@ fn an_incompressible_blob_at_its_limit_still_loads() {
++#[cfg(test)]
++#[test]
++fn transfer_past_its_budget_is_refused_after_compression() {
++    use photocraft_doc::{Layer, LayerContent};
++    let mut doc = Document::new("transfer", photocraft_geom::Size::new(300, 200), photocraft_color::ColorMode::Rgb, SampleType::U8);
++    let mut surface = photocraft_raster::Surface::new(doc.pixel_format());
++    surface.write_pixel(7, 9, &[0.1, 0.2, 0.3, 0.5]);
++    doc.layers.push(Layer::new("pixels", LayerContent::Raster(surface)));
++    doc.metadata.exif = Some(Arc::new((0..256 * 1024).map(|i: u32| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect()));
++    let compressed = crate::save_to_bytes(&doc, &SaveOptions::default()).unwrap();
++    assert_eq!(PcraftWriter::save_transfer(&doc, compressed.len()).unwrap(), compressed);
++    let refused = PcraftWriter::save_transfer(&doc, compressed.len() - 1).unwrap_err();
++    assert!(matches!(&refused, FormatError::LimitExceeded(detail) if detail.contains(&compressed.len().to_string())), "{refused}");
++}
++
+@@ -1787 +2076 @@ fn an_incompressible_blob_at_its_limit_still_loads() {
 -    let mut fetch = LoadFetch { src: &src, opts: crate::LoadOptions::default(), total: 0, blobs: HashMap::new() };
 +    let mut fetch = LoadFetch { src: &src, opts: crate::LoadOptions::default(), total: 0, blobs: HashMap::new(), defer_tile_hashes: false };
-@@ -1789 +2045,5 @@ fn an_incompressible_blob_at_its_limit_still_loads() {
+@@ -1789 +2078,5 @@ fn an_incompressible_blob_at_its_limit_still_loads() {
 -    assert!(LoadFetch { src: &src, opts: crate::LoadOptions::default(), total: 0, blobs: HashMap::new() }.blob_bounded(&hash, data.len() - 1).is_err());
 +    assert!(
 +        LoadFetch { src: &src, opts: crate::LoadOptions::default(), total: 0, blobs: HashMap::new(), defer_tile_hashes: false }
 +            .blob_bounded(&hash, data.len() - 1)
 +            .is_err()
 +    );
-@@ -1792 +2052 @@ fn an_incompressible_blob_at_its_limit_still_loads() {
+@@ -1792 +2085 @@ fn an_incompressible_blob_at_its_limit_still_loads() {
 -    let spent = |total: u64| LoadFetch { src: &src, opts, total, blobs: HashMap::new() };
 +    let spent = |total: u64| LoadFetch { src: &src, opts, total, blobs: HashMap::new(), defer_tile_hashes: false };
-@@ -1807,0 +2068,142 @@ fn a_zstd_window_past_the_limit_is_a_limit_not_corruption() {
+@@ -1807,0 +2101,142 @@ fn a_zstd_window_past_the_limit_is_a_limit_not_corruption() {
 +
 +#[cfg(test)]
 +#[test]
@@ -7177,7 +7672,7 @@ index c1a353a3a..0cd764b8f 100644
 +    assert!(error.contains(&path), "{error}");
 +}
 diff --git a/crates/format/src/zip.rs b/crates/format/src/zip.rs
-index 20443a1cb..1c204427b 100644
+index 20443a1..1c20442 100644
 --- a/crates/format/src/zip.rs
 +++ b/crates/format/src/zip.rs
 @@ -78,0 +79,7 @@ impl ZipWriter {
@@ -7189,7 +7684,7 @@ index 20443a1cb..1c204427b 100644
 +    }
 +
 diff --git a/crates/io/src/pixels.rs b/crates/io/src/pixels.rs
-index 5a3a5c46e..619919f25 100644
+index 5a3a5c4..619919f 100644
 --- a/crates/io/src/pixels.rs
 +++ b/crates/io/src/pixels.rs
 @@ -78 +78,2 @@ pub fn try_interleave(planes: &[Option<&[u8]>], fill: &[Vec<u8>], n: usize, s: S
@@ -7197,7 +7692,7 @@ index 5a3a5c46e..619919f25 100644
 +/// Writes into a caller-owned slice of `n * planes.len() * s.bytes()` bytes.
 +pub(crate) fn interleave_into(planes: &[Option<&[u8]>], fill: &[Vec<u8>], n: usize, s: SampleType, invert: &[bool], out: &mut [u8]) {
 diff --git a/crates/io/src/psd_budget.rs b/crates/io/src/psd_budget.rs
-index 841450116..07de2c679 100644
+index 8414501..07de2c6 100644
 --- a/crates/io/src/psd_budget.rs
 +++ b/crates/io/src/psd_budget.rs
 @@ -8,2 +8,2 @@ use craft_psd::{
@@ -7287,7 +7782,7 @@ index 841450116..07de2c679 100644
 +                    workspace.add_channel(channel, mul(w as u64, sample)?, hh as u64, hh.min(TILE_SIZE as usize) as u64, h.version)?;
 +                    budget.scratch(workspace.peak(0)?);
 diff --git a/crates/io/src/psd_budget/tests.rs b/crates/io/src/psd_budget/tests.rs
-index 9767440cc..2659d040b 100644
+index 9767440..2659d04 100644
 --- a/crates/io/src/psd_budget/tests.rs
 +++ b/crates/io/src/psd_budget/tests.rs
 @@ -82,0 +83,98 @@ fn user_mask_bounds_count_even_when_the_layer_is_small() {
@@ -7407,7 +7902,7 @@ index 9767440cc..2659d040b 100644
 +            assert!(!crate::psd_gate::is_holding_admission());
 +        });
 diff --git a/crates/io/src/psd_import.rs b/crates/io/src/psd_import.rs
-index 7547f305d..5842f9277 100644
+index 7547f30..5842f92 100644
 --- a/crates/io/src/psd_import.rs
 +++ b/crates/io/src/psd_import.rs
 @@ -19 +19 @@ use crate::blocks;
@@ -7472,7 +7967,7 @@ index 7547f305d..5842f9277 100644
 -            photocraft_raster::scratch::give(bytes);
 -            drop(planes);
 diff --git a/crates/io/src/psd_import/tests.rs b/crates/io/src/psd_import/tests.rs
-index 10e52ffc3..2fb30d02c 100644
+index 10e52ff..2fb30d0 100644
 --- a/crates/io/src/psd_import/tests.rs
 +++ b/crates/io/src/psd_import/tests.rs
 @@ -375 +375 @@ fn layer_bands_end_on_tile_rows_and_cover_the_layer() {
@@ -7482,20 +7977,20 @@ index 10e52ffc3..2fb30d02c 100644
 -    assert_eq!(band_rows(0, 2000, 8000), vec![(0, 2000)]);
 +    assert_eq!(row_bands(0, 2000, layer_band_height(8000)), vec![(0, 2000)]);
 diff --git a/crates/ui-egui/Cargo.toml b/crates/ui-egui/Cargo.toml
-index 14a0066db..594cb172b 100644
+index 14a0066..594cb17 100644
 --- a/crates/ui-egui/Cargo.toml
 +++ b/crates/ui-egui/Cargo.toml
 @@ -10,0 +11 @@ workspace = true
 +plugincraft = []
 diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
-index 012da3e8d..d34a45f0b 100644
+index 012da3e..d34a45f 100644
 --- a/crates/ui-egui/src/app.rs
 +++ b/crates/ui-egui/src/app.rs
 @@ -19,0 +20,2 @@ mod gpu;
 +#[cfg(target_os = "macos")]
 +mod plugincraft_dock;
 diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
-index 31cea44f3..2aaa2358b 100644
+index 31cea44..2aaa235 100644
 --- a/crates/ui-egui/src/app/commands.rs
 +++ b/crates/ui-egui/src/app/commands.rs
 @@ -5,0 +6,3 @@ use super::{
@@ -7514,7 +8009,7 @@ index 31cea44f3..2aaa2358b 100644
 +        }
 diff --git a/crates/ui-egui/src/app/commands/history_paint_tests.rs b/crates/ui-egui/src/app/commands/history_paint_tests.rs
 new file mode 100644
-index 000000000..53e2638a6
+index 0000000..53e2638
 --- /dev/null
 +++ b/crates/ui-egui/src/app/commands/history_paint_tests.rs
 @@ -0,0 +1,78 @@
@@ -7597,7 +8092,7 @@ index 000000000..53e2638a6
 +    assert!(!requests_paint(&idle), "the one-shot history wake must not keep a hidden window painting");
 +}
 diff --git a/crates/ui-egui/src/app/frame.rs b/crates/ui-egui/src/app/frame.rs
-index edf219dfe..fb931de0c 100644
+index edf219d..fb931de 100644
 --- a/crates/ui-egui/src/app/frame.rs
 +++ b/crates/ui-egui/src/app/frame.rs
 @@ -253,0 +254,8 @@ impl PhotocraftApp {
@@ -7614,7 +8109,7 @@ index edf219dfe..fb931de0c 100644
 -                    let panels_hidden = cx.shell().is_some_and(|shell| shell.panels_hidden());
 diff --git a/crates/ui-egui/src/app/plugincraft_dock.rs b/crates/ui-egui/src/app/plugincraft_dock.rs
 new file mode 100644
-index 000000000..1121792ca
+index 0000000..1121792
 --- /dev/null
 +++ b/crates/ui-egui/src/app/plugincraft_dock.rs
 @@ -0,0 +1,180 @@
@@ -7799,13 +8294,13 @@ index 000000000..1121792ca
 +    }
 +}
 diff --git a/crates/ui-egui/src/control.rs b/crates/ui-egui/src/control.rs
-index 94ac60012..df4b0bbce 100644
+index 94ac600..df4b0bb 100644
 --- a/crates/ui-egui/src/control.rs
 +++ b/crates/ui-egui/src/control.rs
 @@ -56,0 +57 @@ mod params;
 +mod plugincraft;
 diff --git a/crates/ui-egui/src/control/dispatch.rs b/crates/ui-egui/src/control/dispatch.rs
-index cb91ed3a9..2f648985d 100644
+index cb91ed3..2f64898 100644
 --- a/crates/ui-egui/src/control/dispatch.rs
 +++ b/crates/ui-egui/src/control/dispatch.rs
 @@ -6,0 +7 @@ use super::params::{
@@ -7949,7 +8444,7 @@ index cb91ed3a9..2f648985d 100644
 -            if let Some(recent) = automation_location(app, path) {
 +            if record_recent && let Some(recent) = origin {
 diff --git a/crates/ui-egui/src/control/inspect.rs b/crates/ui-egui/src/control/inspect.rs
-index a33b1bfdd..eb2c90ba1 100644
+index a33b1bf..eb2c90b 100644
 --- a/crates/ui-egui/src/control/inspect.rs
 +++ b/crates/ui-egui/src/control/inspect.rs
 @@ -128 +128 @@ pub fn inspect(app: &PhotocraftApp, ctx: &egui::Context) -> Value {
@@ -8015,7 +8510,7 @@ index a33b1bfdd..eb2c90ba1 100644
 +            .collect()
 diff --git a/crates/ui-egui/src/control/plugincraft.rs b/crates/ui-egui/src/control/plugincraft.rs
 new file mode 100644
-index 000000000..616ebbdca
+index 0000000..616ebbd
 --- /dev/null
 +++ b/crates/ui-egui/src/control/plugincraft.rs
 @@ -0,0 +1,394 @@
@@ -8415,7 +8910,7 @@ index 000000000..616ebbdca
 +mod paint_tests;
 diff --git a/crates/ui-egui/src/control/plugincraft_paint_tests.rs b/crates/ui-egui/src/control/plugincraft_paint_tests.rs
 new file mode 100644
-index 000000000..42a3d385d
+index 0000000..42a3d38
 --- /dev/null
 +++ b/crates/ui-egui/src/control/plugincraft_paint_tests.rs
 @@ -0,0 +1,169 @@
@@ -8589,7 +9084,7 @@ index 000000000..42a3d385d
 +    assert!(!requests_paint(&output), "the new physical-paint request is limited to verified PluginCraft handoffs");
 +}
 diff --git a/crates/ui-egui/src/control/tests.rs b/crates/ui-egui/src/control/tests.rs
-index 0c584347b..3106c6492 100644
+index 0c58434..3106c64 100644
 --- a/crates/ui-egui/src/control/tests.rs
 +++ b/crates/ui-egui/src/control/tests.rs
 @@ -53,0 +54,434 @@ fn top_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) -> Value {
@@ -9100,7 +9595,7 @@ index 0c584347b..3106c6492 100644
 +    );
 +}
 diff --git a/crates/ui-egui/src/dialogs.rs b/crates/ui-egui/src/dialogs.rs
-index 287f0a5f7..dfa120b1b 100644
+index 287f0a5..dfa120b 100644
 --- a/crates/ui-egui/src/dialogs.rs
 +++ b/crates/ui-egui/src/dialogs.rs
 @@ -570,0 +571,2 @@ pub(crate) const TAKERS: &[fn(&mut PhotocraftApp, &egui::Context)] = &[
@@ -9115,14 +9610,14 @@ index 287f0a5f7..dfa120b1b 100644
 +        return crate::social_export_ui::open(app);
 +    }
 diff --git a/crates/ui-egui/src/dialogs/export_dialog.rs b/crates/ui-egui/src/dialogs/export_dialog.rs
-index a778e6b13..1c71f90c2 100644
+index a778e6b..1c71f90 100644
 --- a/crates/ui-egui/src/dialogs/export_dialog.rs
 +++ b/crates/ui-egui/src/dialogs/export_dialog.rs
 @@ -541 +541 @@ fn source_document(app: &PhotocraftApp, f: &Map<String, Value>) -> Result<Arc<Do
 -fn effective_source_profile(app: &PhotocraftApp, doc: &Document) -> Arc<Profile> {
 +pub(crate) fn effective_source_profile(app: &PhotocraftApp, doc: &Document) -> Arc<Profile> {
 diff --git a/crates/ui-egui/src/file_open.rs b/crates/ui-egui/src/file_open.rs
-index c40cb777e..95338d0a4 100644
+index c40cb77..95338d0 100644
 --- a/crates/ui-egui/src/file_open.rs
 +++ b/crates/ui-egui/src/file_open.rs
 @@ -305,0 +306,3 @@ impl PhotocraftApp {
@@ -9130,21 +9625,21 @@ index c40cb777e..95338d0a4 100644
 +            st.source_path = Some(path.to_owned());
 +        }
 diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
-index 3729f919e..53d0f7c26 100644
+index 3729f91..53d0f7c 100644
 --- a/crates/ui-egui/src/lib.rs
 +++ b/crates/ui-egui/src/lib.rs
 @@ -36,0 +37,2 @@ mod file_info_ui;
 +#[cfg(all(feature = "plugincraft", not(target_arch = "wasm32")))]
 +mod social_export_ui;
 diff --git a/crates/ui-egui/src/menu_catalog.rs b/crates/ui-egui/src/menu_catalog.rs
-index 179332f5a..1d5dcd3d0 100644
+index 179332f..1d5dcd3 100644
 --- a/crates/ui-egui/src/menu_catalog.rs
 +++ b/crates/ui-egui/src/menu_catalog.rs
 @@ -23,0 +24,2 @@ pub static CATALOG: &[(&[&str], &str, Option<&str>, &str)] = &[
 +    #[cfg(all(feature = "plugincraft", not(target_arch = "wasm32")))]
 +    (&["File", "Export"], "Export for Social & Web…", None, "file.export.social"),
 diff --git a/crates/ui-egui/src/menus/export_submenu_separator_tests.rs b/crates/ui-egui/src/menus/export_submenu_separator_tests.rs
-index 235f00e8d..1480920b2 100644
+index 235f00e..1480920 100644
 --- a/crates/ui-egui/src/menus/export_submenu_separator_tests.rs
 +++ b/crates/ui-egui/src/menus/export_submenu_separator_tests.rs
 @@ -18 +18,7 @@ fn export_preferences_is_alone_between_separators() {
@@ -9157,7 +9652,7 @@ index 235f00e8d..1480920b2 100644
 +    ];
 +    assert_eq!(ids[..at - 1], expected, "the first group keeps the export actions in order: {ids:?}");
 diff --git a/crates/ui-egui/src/menus/invoke.rs b/crates/ui-egui/src/menus/invoke.rs
-index ecf1cb0ad..57e94cb61 100644
+index ecf1cb0..57e94cb 100644
 --- a/crates/ui-egui/src/menus/invoke.rs
 +++ b/crates/ui-egui/src/menus/invoke.rs
 @@ -707,0 +708,4 @@ fn invoke_export_command(app: &mut PhotocraftApp, id: &str, params: &Value) -> R
@@ -9166,7 +9661,7 @@ index ecf1cb0ad..57e94cb61 100644
 +            Some(Ok(dialog_reply(crate::social_export_ui::open(app)?)))
 +        }
 diff --git a/crates/ui-egui/src/menus/native_menu.rs b/crates/ui-egui/src/menus/native_menu.rs
-index fa2cadca3..8e8a6e6e2 100644
+index fa2cadc..8e8a6e6 100644
 --- a/crates/ui-egui/src/menus/native_menu.rs
 +++ b/crates/ui-egui/src/menus/native_menu.rs
 @@ -10,2 +10,2 @@
@@ -9237,7 +9732,7 @@ index fa2cadca3..8e8a6e6e2 100644
 +            continue;
 +        }
 diff --git a/crates/ui-egui/src/menus/native_menu/tests.rs b/crates/ui-egui/src/menus/native_menu/tests.rs
-index 3efd60f79..81cad9a76 100644
+index 3efd60f..81cad9a 100644
 --- a/crates/ui-egui/src/menus/native_menu/tests.rs
 +++ b/crates/ui-egui/src/menus/native_menu/tests.rs
 @@ -67,0 +68,35 @@ fn laid(app: &mut PhotocraftApp) -> Layout {
@@ -9277,7 +9772,7 @@ index 3efd60f79..81cad9a76 100644
 +}
 +
 diff --git a/crates/ui-egui/src/menus/state.rs b/crates/ui-egui/src/menus/state.rs
-index 69565f1da..60bbf9b21 100644
+index 69565f1..60bbf9b 100644
 --- a/crates/ui-egui/src/menus/state.rs
 +++ b/crates/ui-egui/src/menus/state.rs
 @@ -49,0 +50,4 @@ pub fn is_enabled(app: &PhotocraftApp, id: &str) -> bool {
@@ -9286,7 +9781,7 @@ index 69565f1da..60bbf9b21 100644
 +        return app.session.active().is_some() && app.ui.transform.is_none();
 +    }
 diff --git a/crates/ui-egui/src/panels/panel_docking.rs b/crates/ui-egui/src/panels/panel_docking.rs
-index c6a0f4a92..9a41f555a 100644
+index c6a0f4a..9a41f55 100644
 --- a/crates/ui-egui/src/panels/panel_docking.rs
 +++ b/crates/ui-egui/src/panels/panel_docking.rs
 @@ -447,0 +448,23 @@ pub(crate) fn width_actions(app: &PhotocraftApp, ctx: &egui::Context, total: f32
@@ -9314,7 +9809,7 @@ index c6a0f4a92..9a41f555a 100644
 +}
 +
 diff --git a/crates/ui-egui/src/services.rs b/crates/ui-egui/src/services.rs
-index b33707790..b516b16ed 100644
+index b337077..b516b16 100644
 --- a/crates/ui-egui/src/services.rs
 +++ b/crates/ui-egui/src/services.rs
 @@ -357,0 +358,3 @@ pub struct AutomationServices {
@@ -9330,7 +9825,7 @@ index b33707790..b516b16ed 100644
 +        self.automation_write_root = a.write_root;
 diff --git a/crates/ui-egui/src/social_export_ui.rs b/crates/ui-egui/src/social_export_ui.rs
 new file mode 100644
-index 000000000..e18d59fed
+index 0000000..e18d59f
 --- /dev/null
 +++ b/crates/ui-egui/src/social_export_ui.rs
 @@ -0,0 +1,1150 @@
@@ -10485,7 +10980,7 @@ index 000000000..e18d59fed
 +    }
 +}
 diff --git a/docs/feature-names.md b/docs/feature-names.md
-index e44515c0f..74003fbdd 100644
+index e44515c..74003fb 100644
 --- a/docs/feature-names.md
 +++ b/docs/feature-names.md
 @@ -2,0 +3,2 @@
