@@ -29,6 +29,10 @@ final class EditorPanelDock: NSVisualEffectView {
     private var collapsed = false
     private var usesWideLayout = false
     private var panelLimit: CGFloat = 1200
+    /// The editor's width from the left edge of its view to the right edge of the dock, in native points,
+    /// while the editor shows the panel (not only its rail); else 0.
+    private var overlayLimit: CGFloat = 0
+    private var coveredEditor = false
     private var onFirstLayout: (() -> Void)?
     private var panelVisible = false
     private var panelMenuAvailable = false
@@ -36,6 +40,13 @@ final class EditorPanelDock: NSVisualEffectView {
 
     private var expandedWidth: CGFloat { usesWideLayout ? wideWidth : compactWidth }
     private var wideLayoutFits: Bool { panelLimit >= Self.minimumWideWidth }
+    /// The editor keeps its canvas beside the dock, so on a smaller window it gives the dock too little room
+    /// for the wide layout (and gives the compact width for a wide request). The window's own view can still
+    /// hold the wide layout: the dock then grows to the left from its own right edge, over part of the
+    /// editor, while the editor keeps its ordinary layout under it.
+    private var wideOverlayFits: Bool { !wideLayoutFits && overlayLimit >= Self.minimumWideWidth }
+    private var wideLayoutAvailable: Bool { wideLayoutFits || wideOverlayFits }
+    private var overlaysEditor: Bool { usesWideLayout && !collapsed && wideOverlayFits }
     private var widthButtonLabel: String { usesWideLayout ? "Use compact panel layout" : "Use wide panel layout" }
 
     init(webView: WKWebView, title: String, panelPicker: NSPopUpButton?, panelMenuButton: NSButton,
@@ -139,6 +150,7 @@ final class EditorPanelDock: NSVisualEffectView {
         clickMonitor = nil
         frameTimer?.invalidate()
         frameTimer = nil
+        coveredEditor = false
         returnKeysToEditor()
         removeFromSuperview()
         try? FileManager.default.removeItem(at: requestedWidth)
@@ -228,6 +240,7 @@ final class EditorPanelDock: NSVisualEffectView {
         let barHeight: CGFloat = 34
         let y = max(0, bounds.height - barHeight)
         let rail = collapsed || bounds.width < Self.minimumPanelWidth
+        if rail && !webView.isHidden { returnKeysToEditor(from: [webView, divider, widthButton]) }
         let showPanelMenu = panelMenuAvailable && !rail
         let menuSpace: CGFloat = showPanelMenu ? 29 : 0
         toggle.frame = NSRect(x: rail ? max(0, (bounds.width - 26) / 2) : bounds.width - 60,
@@ -243,9 +256,13 @@ final class EditorPanelDock: NSVisualEffectView {
         panelPicker?.frame = NSRect(x: 9, y: y + 5, width: max(0, bounds.width - 105 - menuSpace), height: 24)
         panelPicker?.isHidden = rail
         widthButton.isHidden = rail
-        widthButton.isEnabled = wideLayoutFits || usesWideLayout
+        widthButton.isEnabled = wideLayoutAvailable || usesWideLayout
         if wideLayoutFits {
             widthButton.toolTip = widthButtonLabel
+        } else if wideOverlayFits {
+            widthButton.toolTip = usesWideLayout
+                ? "Use compact panel layout to show the whole canvas (the wide panel covers part of it until the PhotoCraft window is wider)"
+                : "Use wide panel layout over part of the canvas (widen the PhotoCraft window to keep the canvas beside it)"
         } else if usesWideLayout {
             widthButton.toolTip = "Keep the compact layout when the PhotoCraft window gets wider"
         } else {
@@ -255,7 +272,6 @@ final class EditorPanelDock: NSVisualEffectView {
         toggle.isEnabled = panelLimit >= Self.minimumPanelWidth
         toggle.toolTip = toggle.isEnabled ? collapseButtonLabel : "Widen the PhotoCraft window to show the panel"
         toggle.setAccessibilityHelp(toggle.toolTip)
-        if rail && !webView.isHidden { returnKeysToEditor(from: [webView, divider]) }
         divider.isHidden = rail
         webView.isHidden = rail
         if !rail, let minimumContentWidth {
@@ -271,6 +287,7 @@ final class EditorPanelDock: NSVisualEffectView {
               let value = try? String(contentsOf: allocatedRect, encoding: .utf8),
               let rect = DockGeometry(value), let adjusted = rect.frame(in: content.bounds, flipped: content.isFlipped),
               adjusted.width >= 24 else {
+            coveredEditor = false
             if !isHidden { returnKeysToEditor() }
             isHidden = true
             updatePanelVisibility()
@@ -281,16 +298,35 @@ final class EditorPanelDock: NSVisualEffectView {
             panelLimit = limit
             needsLayout = true
         }
-        if frame != adjusted {
-            frame = adjusted
+        let room = limit >= Self.minimumPanelWidth ? max(0, adjusted.maxX - content.bounds.minX).rounded(.down) : 0
+        if overlayLimit != room {
+            overlayLimit = room
+            needsLayout = true
+        }
+        // Over the editor, the dock keeps the editor's vertical allocation and right edge, so it stays inside
+        // the editor's view, and its hit testing takes the covered part only while it is there.
+        let target = overlaysEditor
+            ? CGRect(x: adjusted.maxX - min(wideWidth, room), y: adjusted.minY, width: min(wideWidth, room), height: adjusted.height)
+            : adjusted
+        let beganOverlay = overlaysEditor && !coveredEditor
+        coveredEditor = overlaysEditor
+        if frame != target {
+            frame = target
             needsLayout = true
             window?.invalidateCursorRects(for: divider)
         }
         if isHidden { isHidden = false }
-        if let onFirstLayout, !collapsed, adjusted.width >= Self.minimumPanelWidth {
+        if let onFirstLayout, !collapsed, target.width >= Self.minimumPanelWidth {
             self.onFirstLayout = nil
             layoutSubtreeIfNeeded()
             onFirstLayout()
+        }
+        if beganOverlay, let window, let responder = window.firstResponder as? NSView,
+           (responder === content || responder.isDescendant(of: content)), !responder.isDescendant(of: self) {
+            // The wider panel can cover the editor's focused control. Keep keyboard focus on a visible
+            // way back to compact, while preserving focus already inside the panel or its page.
+            layoutSubtreeIfNeeded()
+            window.makeFirstResponder(widthButton)
         }
         updatePanelVisibility()
     }
@@ -319,8 +355,8 @@ final class EditorPanelDock: NSVisualEffectView {
     }
 
     private func resize(to candidate: CGFloat) {
-        let wide = usesWideLayout && wideLayoutFits
-        let maximum = min(panelLimit, wide ? 1200 : 540)
+        let wide = usesWideLayout && wideLayoutAvailable
+        let maximum = wide ? min(wideLayoutFits ? panelLimit : overlayLimit, 1200) : min(panelLimit, 540)
         let minimum = min(maximum, wide ? Self.minimumWideWidth : 300)
         let next = min(maximum, max(minimum, candidate)).rounded()
         guard next != expandedWidth || wide != usesWideLayout,
@@ -333,6 +369,7 @@ final class EditorPanelDock: NSVisualEffectView {
             configureWidthButton()
             needsLayout = true
         }
+        refreshFrame()
     }
 
     func expandForPanelRequest() {
@@ -346,6 +383,7 @@ final class EditorPanelDock: NSVisualEffectView {
         collapsed = next
         configureToggle()
         needsLayout = true
+        refreshFrame()
         updatePanelVisibility()
     }
 
@@ -358,11 +396,12 @@ final class EditorPanelDock: NSVisualEffectView {
 
     @objc private func toggleWideLayout() {
         let next = !usesWideLayout
-        guard !next || wideLayoutFits else { return }
+        guard !next || wideLayoutAvailable else { return }
         guard (try? request(width: next ? wideWidth : compactWidth)) != nil else { return }
         usesWideLayout = next
         configureWidthButton()
         needsLayout = true
+        refreshFrame()
     }
 
     private func configureWidthButton() {

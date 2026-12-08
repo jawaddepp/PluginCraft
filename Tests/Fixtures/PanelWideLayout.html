@@ -1,0 +1,58 @@
+<!doctype html>
+<!-- Original PluginCraft test fixture for Tests/EditorPanelDockLayout.sh, written for this repository.
+     It contains no third-party panel source, styles or assets. Like a filter panel that needs its wide
+     layout, it shows a preview beside its controls only when its CSS viewport is at least 720px wide. -->
+<meta charset="utf-8">
+<title>Wide panel layout fixture</title>
+<style>
+    :root { color-scheme: dark; font: 13px -apple-system, sans-serif; }
+    html, body { margin: 0; height: 100%; background: #232427; color: #f2f2f2; }
+    main { box-sizing: border-box; height: 100%; padding: 12px; display: grid; gap: 12px;
+           grid-template-columns: minmax(360px, 1fr) 300px; }
+    #preview { border-radius: 6px; display: grid; place-items: center; min-height: 180px;
+               background: repeating-conic-gradient(#3b3d42 0 25%, #2b2d31 0 50%) 0 0 / 24px 24px; }
+    #preview span { background: #000a; padding: 4px 8px; border-radius: 4px; }
+    #controls { display: flex; flex-direction: column; gap: 12px; overflow: auto; }
+    label { display: grid; gap: 4px; }
+    #apply { align-self: start; padding: 6px 16px; border-radius: 5px; border: 0; background: #e8ebf0; color: #19202a; }
+    #narrow { display: none; margin: 0; color: #c9c9c9; }
+    @media (max-width: 719px) {
+        main { grid-template-columns: 1fr; }
+        #preview { display: none; }
+        #narrow { display: block; }
+    }
+</style>
+<main>
+    <section id="preview" aria-label="Preview"><span>Preview</span></section>
+    <section id="controls" aria-label="Controls">
+        <p id="narrow">Use the wide layout to see the preview.</p>
+        <label>Strength <input id="strength" type="range" min="0" max="100" value="40"></label>
+        <label>Radius <input id="radius" type="range" min="1" max="64" value="8"></label>
+        <label><span><input id="mono" type="checkbox"> Monochrome</span></label>
+        <button id="apply">Apply</button>
+    </section>
+</main>
+<script>
+    globalThis.fixtureLoads = (globalThis.fixtureLoads || 0) + 1;
+    globalThis.pointerTargets = [];
+    document.addEventListener("pointerdown", event => pointerTargets.push(event.target.id || event.target.tagName));
+    document.getElementById("apply").addEventListener("click", () => pointerTargets.push("apply-click"));
+    function shown(element) {
+        const r = element.getBoundingClientRect();
+        if (!(r.width > 0 && r.height > 0 && r.left >= 0 && r.top >= 0 && r.right <= innerWidth + 0.5 && r.bottom <= innerHeight + 0.5)) return false;
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return hit === element || element.contains(hit);
+    }
+    function reach() {
+        const ids = ["strength", "radius", "mono", "apply"];
+        const apply = document.getElementById("apply").getBoundingClientRect();
+        return JSON.stringify({
+            innerWidth, innerHeight, loads: fixtureLoads, pointerTargets,
+            preview: shown(document.getElementById("preview")),
+            controls: ids.every(id => shown(document.getElementById(id))),
+            strength: document.getElementById("strength").value,
+            mono: document.getElementById("mono").checked,
+            apply: [apply.left + apply.width / 2, apply.top + apply.height / 2],
+        });
+    }
+</script>
