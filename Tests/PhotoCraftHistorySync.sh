@@ -150,6 +150,10 @@ do {
                    case .string(let value)? = settings["preset"] { name = value }
             }
             say("source \(name)")
+        case "format":
+            // The editable source the next Apply's worker opens: its document format and layer.
+            let source = session.actionSource()
+            say("format \(source.layerIndex == nil ? "flat" : "\(source.file.pathExtension) \(source.layerIndex!)")")
         default: wait(line)
         }
     }
@@ -203,6 +207,12 @@ class Model:
         self.stamps = {}
         self.docs = []
         self.active = None
+        # The format of each Smart Object snapshot the bridge saved, and whether the next one is
+        # larger than the 384 MiB transfer budget.
+        self.snapshots = []
+        self.oversize = False
+        # Duplicates of the effect report no Smart Object source, as an unknown source would.
+        self.unreported_copies = False
 
     def new_id(self):
         self.ids += 1
@@ -241,8 +251,9 @@ class Model:
     def public(layer):
         row = {"id": layer["id"], "name": layer["name"], "kind": layer["kind"], "visible": layer.get("visible", True),
                "blend": "Normal", "clipped": False, "opacity": 1.0, "fill": 1.0, "hasMask": False, "hasVectorMask": False}
-        if layer["kind"] == "Smart Object":
-            row["smartSource"] = {"kind": "embedded"}
+        if layer["kind"] == "Smart Object" and layer.get("source", "embedded") is not None:
+            # As PhotoCraft reports it; a layer embedded in a PSD also reports "embedded".
+            row["smartSource"] = {"kind": layer.get("source", "embedded")}
         return row
 
     def verify(self, guard):
@@ -282,6 +293,8 @@ class Model:
         if name == "layer.duplicate":
             source = self.docs[self.active]
             layer = dict(next(l for l in source.state.layers if l["id"] == p["layer"]), id=self.new_id())
+            if self.unreported_copies:
+                layer["source"] = None
             self.docs.append(Doc(self, p["documentName"], None, source.size, [layer], layer["id"]))
             self.active = len(self.docs) - 1
             return {"document": self.active, "layer": layer["id"]}
@@ -331,7 +344,12 @@ class Model:
                 if path.suffix == ".png":
                     path.write_bytes(png(*d.size))
                 else:
-                    path.write_text(json.dumps({"width": d.size[0], "height": d.size[1], "layers": list(d.state.layers)}))
+                    # The editor picks the document format from the extension.
+                    path.write_text(json.dumps({"format": path.suffix, "width": d.size[0], "height": d.size[1],
+                                                "layers": list(d.state.layers)}))
+                    if self.oversize:
+                        os.truncate(path, 384 * 1024 * 1024 + 1)
+                    self.snapshots.append(path.suffix)
                     d.path, d.dirty = os.path.realpath(path), False
                 result = {}
             else:
@@ -493,11 +511,13 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-history-") as directory:
     token_file.write_text(token)
     token_file.chmod(0o600)
 
-    def run(name, layers, steps, actions=None):
+    def run(name, layers, steps, actions=None, status=0, setup=None):
         model = Model(exchange)
         model.docs.append(Doc(model, "Canvas.png", str(exchange / "Canvas.png"), [8, 8], layers, layers[0]["id"]))
         model.docs[0].dirty = False
         model.active = 0
+        if setup:
+            setup(model)
         server = serve(model, token)
         try:
             lines = []
@@ -511,7 +531,7 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-history-") as directory:
                         actions[line](model)
                         process.stdin.write("go\n")
                         process.stdin.flush()
-                assert process.wait() == 0, lines
+                assert process.wait() == status, lines
         finally:
             server.shutdown()
             server.server_close()
@@ -534,9 +554,10 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-history-") as directory:
 
     results = {}
 
-    def case(name, layers, steps, actions, expected, history):
-        lines, undo_steps, model = run(name, layers, steps, actions)
-        assert lines == expected + ["done"], f"{name}[{STAMP_MODE}]:\n  got      {lines}\n  expected {expected + ['done']}"
+    def case(name, layers, steps, actions, expected, history, status=0, setup=None):
+        lines, undo_steps, model = run(name, layers, steps, actions, status, setup)
+        expected = expected + ["done"] if status == 0 else expected
+        assert lines == expected, f"{name}[{STAMP_MODE}]:\n  got      {lines}\n  expected {expected}"
         assert undo_steps == history, f"{name}: history depth {undo_steps}, expected {history}"
         results[name] = "ok"
         return model
@@ -604,6 +625,50 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-history-") as directory:
              ["apply Midcentury", "apply Marker", "undo2", "sync", "source", "apply Moonlight", "source"], undo,
              ["applied Midcentury", "applied Marker", "sync reset key=none", "source flat", "applied Moonlight",
               "source Moonlight"], 1)
+
+        # An embedded Smart Object, including one embedded in a PSD, is snapshotted in PhotoCraft's
+        # native format when the panel opens and after each history restore, so its contents are
+        # never converted to PSB again. Each restore makes its own fresh export.
+        model = case("native-snapshots", smart,
+                     ["format", "apply Midcentury", "apply Marker", "undo", "sync", "format", "source", "redo", "sync",
+                      "format", "undo", "sync", "format", "apply Moonlight", "format"], undo,
+                     ["format pcraft 0", "applied Midcentury", "applied Marker", "sync restored Midcentury",
+                      "format pcraft 0", "source Midcentury", "sync restored Marker", "format pcraft 0",
+                      "sync restored Midcentury", "format pcraft 0", "applied Moonlight", "format pcraft 0"], 2)
+        assert model.snapshots == [".pcraft"] * 4, model.snapshots
+        # When the duplicate does not report embedded contents, the PSD export remains the fallback.
+        model = case("unreported-source", smart,
+                     ["format", "apply Midcentury", "apply Marker", "undo", "sync", "format", "apply Moonlight"], undo,
+                     ["format psd 0", "applied Midcentury", "applied Marker", "sync restored Midcentury", "format psd 0",
+                      "applied Moonlight"], 2, setup=lambda m: setattr(m, "unreported_copies", True))
+        assert model.snapshots == [".psd", ".psd"], model.snapshots
+        # A linked Smart Object is still refused before anything is exported.
+        linked = [dict(smart[0], source="linked"), smart[1]]
+        model = case("linked-source", linked, [], undo,
+                     ["fatal Editable Photoshop actions need an embedded Smart Object in an 8-bit RGB document."], 0, status=1)
+        assert model.snapshots == [], model.snapshots
+        # A snapshot above the transfer budget is refused, removed and never adopted, when the panel
+        # opens and after a restore; the next check exports the version again.
+        too_large = "The editable Smart Object source exceeds the supported transfer size."
+        case("oversized-snapshot", smart, [], undo, [f"fatal {too_large}"], 0, status=1,
+             setup=lambda m: setattr(m, "oversize", True))
+
+        def oversized_undo(m):
+            m.undo()
+            m.oversize = True
+            m.history_files = set(exchange.rglob("history-*"))
+
+        def no_new_history_files(m):
+            assert set(exchange.rglob("history-*")) == m.history_files, set(exchange.rglob("history-*")) - m.history_files
+
+        model = case("oversized-restore", smart,
+                     ["apply Midcentury", "apply Marker", "big", "sync", "leftover", "key", "source", "fits", "sync", "key",
+                      "apply Moonlight"],
+                     {"big": oversized_undo, "leftover": no_new_history_files,
+                      "fits": lambda m: setattr(m, "oversize", False)},
+                     ["applied Midcentury", "applied Marker", f"sync error {too_large}", "key old", "source Marker",
+                      "sync restored Midcentury", "key new", "applied Moonlight"], 2)
+        assert model.snapshots == [".pcraft"] * 3, model.snapshots
     print(f"PhotoCraftHistorySync[{STAMP_MODE}]: {', '.join(results)}")
 PY
 exit 0
@@ -630,10 +695,17 @@ import zlib
 EDITOR = sys.argv[1]
 
 HARNESS = r'''
+import CryptoKit
 import Foundation
 
 let args = CommandLine.arguments
 func say(_ line: String) { FileHandle.standardOutput.write(Data((line + "\n").utf8)) }
+
+if args[1] == "--digest" {
+    let pixels = try UXPPixels(input: URL(fileURLWithPath: args[2]))
+    say("\(pixels.width)x\(pixels.height):" + SHA256.hash(data: pixels.rgba).map { String(format: "%02x", $0) }.joined())
+    exit(0)
+}
 
 if args[1] == "--sample-center" {
     let pixels = try UXPPixels(input: URL(fileURLWithPath: args[2]))
@@ -672,12 +744,87 @@ func rootOpacity(_ state: Any?) -> String {
     return String(Int((opacity.doubleValue * 100).rounded()))
 }
 
+typealias WorkerState = [String: Any]
+
+struct Failure: LocalizedError { let errorDescription: String? }
+
+func step(_ worker: NativeActionWorkspace, _ descriptor: [String: JSONValue]) throws -> WorkerState {
+    try worker.perform(["descriptor": .object(descriptor)], command: "step").result?.state as? WorkerState ?? [:]
+}
+
+func number(_ value: Any?) -> Int64 { (value as? NSNumber)?.int64Value ?? -1 }
+
+func layerIDs(_ state: WorkerState, kind: String) -> [Int64] {
+    (state["layers"] as? [[String: Any]] ?? []).filter { $0["kind"] as? String == kind }.map { number($0["id"]) }
+}
+
+/// Replaces a layer with generated dots: random colours, each pixel opaque or clear, from `seed`.
+func writeDots(_ worker: NativeActionWorkspace, _ state: WorkerState, layer: Int64, seed: UInt64) throws -> WorkerState {
+    let width = number(state["width"]), height = number(state["height"])
+    var bytes = Data(count: Int(width * height * 4))
+    var value = seed &* 0x9E37_79B9_7F4A_7C15 | 1
+    bytes.withUnsafeMutableBytes { raw in
+        for index in 0..<raw.count {
+            value ^= value << 13
+            value ^= value >> 7
+            value ^= value << 17
+            raw[index] = index % 4 == 3 ? (value & 1 == 0 ? 0 : 255) : UInt8(truncatingIfNeeded: value >> 24)
+        }
+    }
+    return try worker.perform(["options": .object([
+        "documentID": .integer(number(state["documentId"])), "layerID": .integer(layer),
+        "width": .integer(width), "height": .integer(height), "components": .integer(4), "replace": .boolean(true)
+    ])], command: "writePixels", upload: bytes).result?.state as? WorkerState ?? [:]
+}
+
+func saveAndClose(_ worker: NativeActionWorkspace) throws {
+    _ = try step(worker, ["_obj": .string("save")])
+    _ = try step(worker, ["_obj": .string("close")])
+}
+
+let editContents: [String: JSONValue] = ["_obj": .string("placedLayerEditContents"), "forceNotify": .boolean(true)]
+
+/// `+nest`: the new effect's contents get two dot layers and a nested Smart Object with three more.
+func nest(_ worker: NativeActionWorkspace) throws {
+    var state = try step(worker, editContents)
+    state = try writeDots(worker, state, layer: number(state["activeLayer"]), seed: 11)
+    state = try step(worker, ["_obj": .string("copyToLayer")])
+    state = try writeDots(worker, state, layer: number(state["activeLayer"]), seed: 12)
+    _ = try step(worker, ["_obj": .string("copyToLayer")])
+    _ = try step(worker, ["_obj": .string("newPlacedLayer")])
+    state = try step(worker, editContents)
+    state = try writeDots(worker, state, layer: number(state["activeLayer"]), seed: 13)
+    for seed in UInt64(14)...15 {
+        state = try step(worker, ["_obj": .string("copyToLayer")])
+        state = try writeDots(worker, state, layer: number(state["activeLayer"]), seed: seed)
+    }
+    try saveAndClose(worker)
+    try saveAndClose(worker)
+}
+
+/// `+dotsN`: edits the nested Smart Object inside the effect and rewrites one of its layers,
+/// chosen by N, so the result also depends on the version the edit started from.
+func editNested(_ worker: NativeActionWorkspace, seed: UInt64) throws {
+    let outer = try step(worker, editContents)
+    guard let nested = layerIDs(outer, kind: "Smart Object").first else { throw Failure(errorDescription: "No nested Smart Object.") }
+    _ = try step(worker, ["_obj": .string("select"), "_target": .array([.object(["_ref": .string("layer"), "_id": .integer(nested)])])])
+    let inner = try step(worker, editContents)
+    let layers = layerIDs(inner, kind: "Pixel")
+    guard layers.count == 3 else { throw Failure(errorDescription: "The nested Smart Object has \(layers.count) layers.") }
+    _ = try writeDots(worker, inner, layer: layers[Int(seed % 3)], seed: seed)
+    try saveAndClose(worker)
+    try saveAndClose(worker)
+}
+
 /// One panel Apply through the native worker. From a pixel layer, the first one inverts the
 /// pixels and wraps them in a new Smart Object; every Apply stores its preset as generator settings.
 /// `Name@40` also gives the effect 40% opacity. Only a first Apply carries it into the editor: a later
 /// Apply replaces the effect in place and keeps the editor layer's own appearance.
+/// `+nest`, `+dotsN` and `+rewrap` (Convert to Layers, then a new Smart Object) edit the contents
+/// first; such an Apply also reports the size of the worker's native transfer.
 func apply(_ session: PhotoCraftBridge.LayerSession, _ request: String) -> String {
-    let parts = request.split(separator: "@").map(String.init)
+    var edits = request.split(separator: "+").map(String.init)
+    let parts = edits.removeFirst().split(separator: "@").map(String.init)
     let name = parts[0]
     do {
         let source = session.actionSource()
@@ -686,6 +833,18 @@ func apply(_ session: PhotoCraftBridge.LayerSession, _ request: String) -> Strin
         if source.layerIndex == nil {
             _ = try worker.perform(["descriptor": .object(["_obj": .string("invert")])], command: "step")
             _ = try worker.perform(["descriptor": .object(["_obj": .string("newPlacedLayer")])], command: "step")
+        }
+        for edit in edits {
+            if edit == "nest" {
+                try nest(worker)
+            } else if edit.hasPrefix("dots"), let seed = UInt64(edit.dropFirst(4)) {
+                try editNested(worker, seed: seed)
+            } else if edit == "rewrap" {
+                _ = try step(worker, ["_obj": .string("placedLayerConvertToLayers")])
+                _ = try step(worker, ["_obj": .string("newPlacedLayer")])
+            } else {
+                return "error unknown edit \(edit)"
+            }
         }
         _ = try worker.perform(["descriptor": .object([
             "_obj": .string("set"),
@@ -703,10 +862,11 @@ func apply(_ session: PhotoCraftBridge.LayerSession, _ request: String) -> Strin
             ])], command: "step")
         }
         let result = try worker.perform(["preferLayeredResult": .boolean(true)], command: "finish")
+        let bytes = try result.editableResult.map { try $0.source.file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? -1 }
         guard case .object(let outcome) = try session.applyNative(result), case .object(let layer)? = outcome["editableLayer"] else {
             return "applied ?"
         }
-        return "applied \(preset(layer["generatorSettings"]))"
+        return "applied \(preset(layer["generatorSettings"]))" + (edits.isEmpty ? "" : " bytes=\(bytes ?? -1)")
     } catch {
         return "error \(error.localizedDescription)"
     }
@@ -746,6 +906,9 @@ do {
             var name = "flat"
             if source.layerIndex != nil { name = (try? effect(source)).map { preset($0.layer.generatorSettings) } ?? "?" }
             say("source \(name)")
+        case "format":
+            let source = session.actionSource()
+            say("format \(source.layerIndex == nil ? "flat" : "\(source.file.pathExtension) \(source.layerIndex!)")")
         default: wait(line)
         }
     }
@@ -766,6 +929,9 @@ ORIGINAL = (40, 100, 200, 255)
 
 def fixture(path, size=4):
     row = bytes([0] + list(ORIGINAL) * size)
+    if size > 4:
+        # A larger canvas: a horizontal gradient, so a misplaced or resampled result changes pixels.
+        row = bytes([0]) + b"".join(bytes((x * 255 // size, 100, 200, 255)) for x in range(size))
     path.write_bytes(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
                      + png_chunk(b"sRGB", b"\0") + png_chunk(b"IDAT", zlib.compress(row * size)) + png_chunk(b"IEND", b""))
 
@@ -866,6 +1032,8 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-history-editor-") as direct
                                   env=env, stdout=log, stderr=subprocess.STDOUT)
     results = []
     opacities = []
+    # The native transfer of the latest captured effect's first Apply, made from a pixel layer.
+    captured = {}
     try:
         deadline = time.monotonic() + 30
         while True:
@@ -926,16 +1094,19 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-history-editor-") as direct
                 assert status == 0, (lines, errors.read())
             return [line.rsplit(" opacity=", 1)[0] if line.startswith("sync restored ") else line for line in lines]
 
-        def open_canvas(name, smart):
+        def open_canvas(name, smart, size=4, original="Original@40"):
             # Each case gets its own file and tab; the previous case's tab is discarded first.
             while inspect()["session"]["documents"]:
                 command("file.close", {"document": 0, "save": "discard"})
-            fixture(exchange / name)
+            fixture(exchange / name, size)
             control(port, token, "app.open", {"path": name})
             if smart:
                 # The captured effect: a first Apply on the pixel layer, by an earlier panel session.
                 # It has a non-default appearance, which every restored version must report.
-                assert run(["apply Original@40"]) == ["applied Original", "done"]
+                lines = run([f"apply {original}"])
+                assert len(lines) == 2 and lines[0].split(" bytes=")[0] == "applied Original" and lines[1] == "done", lines
+                if " bytes=" in lines[0]:
+                    captured["bytes"] = int(lines[0].rsplit(" bytes=", 1)[1])
                 assert effect_opacity() == 40, effect_opacity()
             assert len(inspect()["session"]["documents"]) == 1, inspect()["session"]
             return depth(), stack(), document()["activeLayer"]
@@ -1039,6 +1210,110 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-history-editor-") as direct
         assert lines[3].startswith("error "), lines
         assert depth() == 0 and len(stack()) == 1, (depth(), stack())
         results.append("reopened")
+
+        # Own nested Smart Objects with generated dot layers. The captured effect and each restored
+        # one are snapshotted natively, so every later Apply (a nested edit, or Convert to Layers and
+        # a new Smart Object) has a native transfer the size of the captured effect's own first Apply,
+        # which no snapshot touched, and matches the same Apply without the Undo: the same pixels and
+        # settings, the editor's 40% opacity, an editable embedded Smart Object. A PSD snapshot
+        # instead converted the nested contents to PSB, and the next transfer carried them twice.
+        def nested(name, steps, actions, history):
+            start, _, _ = open_canvas(f"{name}.png", True, size=512, original="Original@40+nest")
+            reference = captured.pop("bytes")
+            lines = run(steps, actions)
+            assert depth() == start + history, f"{name}: history depth {depth()}, expected {start + history}"
+            assert len(inspect()["session"]["documents"]) == 1, f"{name}: temporary documents stayed open"
+            doc = document()
+            top = doc["layers"][0]
+            assert top["id"] == doc["activeLayer"] and top["kind"] == "Smart Object" and top["visible"], top
+            assert top["smartSource"]["kind"] == "embedded" and effect_opacity() == 40, (top, effect_opacity())
+            control(port, token, "app.save", {"path": f"{name}-final.png"})
+            digest = subprocess.check_output([runner, "--digest", exchange / f"{name}-final.png"], text=True).strip()
+            sizes = [int(line.rsplit(" bytes=", 1)[1]) for line in lines if " bytes=" in line]
+            for size in sizes:
+                same_size(f"{name} transfers {sizes}", size, reference)
+            lines = [line.split(" bytes=")[0] for line in lines]
+            results.append(name)
+            return lines, sizes, digest
+
+        def same_size(label, actual, expected):
+            # Compression and tile order may differ slightly; a duplicated source would add megabytes.
+            assert abs(actual - expected) <= expected * 0.02 + 65_536, f"{label}: {actual} bytes, expected about {expected}"
+
+        undo_only = {"undo": undo, "undo2": lambda: (undo(), undo())}
+        plain, plain_sizes, plain_digest = nested(
+            "nested-no-undo", ["apply Midcentury+dots1", "apply Final+dots3", "source"], {}, 2)
+        assert plain == ["applied Midcentury", "applied Final", "source Final", "done"], plain
+        restored, restored_sizes, restored_digest = nested(
+            "nested-undo-apply",
+            ["apply Midcentury+dots1", "apply Marker+dots2", "key", "undo", "sync", "opacity", "key", "format",
+             "apply Final+dots3", "source"], undo_only, 2)
+        assert restored == ["applied Midcentury", "applied Marker", "key old", "sync restored Midcentury", "key new",
+                            "format pcraft 0", "applied Final", "source Final", "done"], restored
+        multi, multi_sizes, multi_digest = nested(
+            "nested-multi-undo",
+            ["apply Midcentury+dots1", "apply Marker+dots2", "apply Pen+dots4", "undo2", "sync", "opacity", "format",
+             "apply Final+dots3", "source"], undo_only, 2)
+        assert multi == ["applied Midcentury", "applied Marker", "applied Pen", "sync restored Midcentury",
+                         "format pcraft 0", "applied Final", "source Final", "done"], multi
+        rewrapped, rewrapped_sizes, rewrapped_digest = nested(
+            "rewrap-no-undo", ["apply Midcentury+dots1", "apply Final+rewrap", "source"], {}, 2)
+        assert rewrapped == ["applied Midcentury", "applied Final", "source Final", "done"], rewrapped
+        restored_rewrap, restored_rewrap_sizes, restored_rewrap_digest = nested(
+            "rewrap-undo-apply",
+            ["apply Midcentury+dots1", "apply Marker+dots2", "undo", "sync", "opacity", "apply Final+rewrap", "source"],
+            undo_only, 2)
+        assert restored_rewrap == ["applied Midcentury", "applied Marker", "sync restored Midcentury", "applied Final",
+                                   "source Final", "done"], restored_rewrap
+
+        assert plain_digest == restored_digest == multi_digest, (plain_digest, restored_digest, multi_digest)
+        assert rewrapped_digest == restored_rewrap_digest, (rewrapped_digest, restored_rewrap_digest)
+        same_size("nested edit after Undo", restored_sizes[-1], plain_sizes[-1])
+        same_size("nested edit after two Undos", multi_sizes[-1], plain_sizes[-1])
+        same_size("Convert to Layers and a new Smart Object after Undo", restored_rewrap_sizes[-1], rewrapped_sizes[-1])
+        print(f"Nested native transfers without/after Undo: edit {plain_sizes[-1]}/{restored_sizes[-1]}/{multi_sizes[-1]}, "
+              f"rewrap {rewrapped_sizes[-1]}/{restored_rewrap_sizes[-1]} bytes")
+
+        # The same effect saved in a PSD and opened again: PhotoCraft reports it as embedded, with
+        # the PSD's uuid, and its contents are PSB. Its native snapshot keeps those contents, and the
+        # Apply after Undo matches the same Apply without the Undo.
+        def psd_origin(name, steps, actions):
+            open_canvas(f"{name}.png", True, size=512, original="Original@40+nest")
+            captured.pop("bytes")
+            control(port, token, "app.save", {"path": f"{name}.psd"})
+            while inspect()["session"]["documents"]:
+                command("file.close", {"document": 0, "save": "discard"})
+            control(port, token, "app.open", {"path": f"{name}.psd"})
+            top = document()["layers"][0]
+            assert top["kind"] == "Smart Object" and top["smartSource"]["kind"] == "embedded" and "uuid" in top["smartSource"], top
+            if document()["activeLayer"] != top["id"]:
+                command("layer.select", {"layer": top["id"]})
+            start = depth()
+            lines = run(steps, actions)
+            assert depth() == start + 2, f"{name}: history depth {depth()}, expected {start + 2}"
+            assert len(inspect()["session"]["documents"]) == 1, f"{name}: temporary documents stayed open"
+            doc = document()
+            top = doc["layers"][0]
+            assert top["id"] == doc["activeLayer"] and top["kind"] == "Smart Object" and top["visible"], top
+            assert top["smartSource"]["kind"] == "embedded" and effect_opacity() == 40, (top, effect_opacity())
+            control(port, token, "app.save", {"path": f"{name}-final.png"})
+            digest = subprocess.check_output([runner, "--digest", exchange / f"{name}-final.png"], text=True).strip()
+            sizes = [int(line.rsplit(" bytes=", 1)[1]) for line in lines if " bytes=" in line]
+            results.append(name)
+            return [line.split(" bytes=")[0] for line in lines], sizes, digest
+
+        psd_plain, psd_plain_sizes, psd_plain_digest = psd_origin(
+            "psd-origin-no-undo", ["format", "apply Midcentury+dots1", "apply Final+dots3", "source"], {})
+        assert psd_plain == ["format pcraft 0", "applied Midcentury", "applied Final", "source Final", "done"], psd_plain
+        psd_restored, psd_restored_sizes, psd_restored_digest = psd_origin(
+            "psd-origin-undo-apply",
+            ["format", "apply Midcentury+dots1", "apply Marker+dots2", "key", "undo", "sync", "opacity", "key", "format",
+             "apply Final+dots3", "source"], undo_only)
+        assert psd_restored == ["format pcraft 0", "applied Midcentury", "applied Marker", "key old", "sync restored Midcentury",
+                                "key new", "format pcraft 0", "applied Final", "source Final", "done"], psd_restored
+        print(f"PSD-origin native transfers: without Undo {psd_plain_sizes}, after Undo {psd_restored_sizes}", flush=True)
+        assert psd_plain_digest == psd_restored_digest, (psd_plain_digest, psd_restored_digest)
+        same_size("PSD-origin nested edit after Undo", psd_restored_sizes[-1], psd_plain_sizes[-1])
     finally:
         if editor.poll() is None:
             editor.terminate()
@@ -1049,6 +1324,6 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-history-editor-") as direct
                 editor.wait()
     # Delivered versions differed in appearance, and each restored root matched the editor's.
     # The editor layer keeps the captured 40%, never the default, and the panel is told the same.
-    assert opacities == [40, 40, 40], opacities
+    assert opacities == [40] * 7, opacities
     print(f"PhotoCraftHistorySync[editor]: {', '.join(results)}; restored opacities {opacities}")
 PY

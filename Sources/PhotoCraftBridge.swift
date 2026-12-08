@@ -100,12 +100,13 @@ struct PhotoCraftBridge {
                 throw BridgeFailure("The document changed while capturing its visible layers. Open the plug-in again.")
             }
         } else if selectedSmartObject, let sourceLayerID {
-            try exportSmartObject(sourceLayerID, from: original, format: format, to: session.initialPSD, using: control)
+            let snapshot = try exportSmartObject(sourceLayerID, from: original, editorRow: initial.layer(sourceLayerID),
+                                                 format: format, named: "initial", in: session.folder, using: control)
             let restored = try control.activateOriginal(original, layerID: sourceLayerID, lastResult: nil, allowsEditable: true)
             guard try restored.requireActive().identifiesOriginalVersion(as: original) else {
                 throw BridgeFailure("The Smart Object changed while opening the filter. Open it again.")
             }
-            session.loadEditableSource(layer: sourceLayerID)
+            session.loadEditableSource(layer: sourceLayerID, file: snapshot)
         } else {
             _ = try verifiedTarget(original, layerID: sourceLayerID, input: session.input,
                                    exactSource: exactSource, region: region, using: control)
@@ -121,7 +122,7 @@ struct PhotoCraftBridge {
         let documentName: String
         let sourceZoom: Double?
         private let bridge: PhotoCraftBridge
-        private let folder: URL
+        fileprivate let folder: URL
         private let layerID: UInt64?
         private let processingSize: [Int]
         private let region: FilterRegion?
@@ -160,7 +161,6 @@ struct PhotoCraftBridge {
         // The separate RGB document from the latest composite Apply, as PluginCraft left it.
         private var compositeResult: PhotoCraftTab?
         private var compositeResultLayer: UInt64?
-        fileprivate var initialPSD: URL { folder.appendingPathComponent("initial.psd") }
 
         fileprivate init(bridge: PhotoCraftBridge, folder: URL, original: PhotoCraftTab, layerID: UInt64?,
                          processingSize: [Int], region: FilterRegion?, format: FilterDocumentFormat, exactSource: Bool,
@@ -230,11 +230,11 @@ struct PhotoCraftBridge {
 
         deinit { try? FileManager.default.removeItem(at: folder) }
 
-        fileprivate func loadEditableSource(layer: UInt64) {
+        fileprivate func loadEditableSource(layer: UInt64, file: URL) {
             applyLock.withLock {
                 editableLayerID = layer
                 editableDestinationKey = UUID().uuidString
-                nativeSource = NativeActionWorkspace.Source(file: initialPSD, layerIndex: 0)
+                nativeSource = NativeActionWorkspace.Source(file: file, layerIndex: 0)
                 recordCheckpoint(baseline, effect: layer)
             }
         }
@@ -243,6 +243,7 @@ struct PhotoCraftBridge {
         /// stamp back when that exact version returns, so only a version this session confirmed
         /// itself matches a checkpoint; any other edit stays stale. The restored Smart Object is
         /// exported again, as when the panel opens, so the next Apply edits what the user sees.
+        /// Each check makes a fresh guarded export; an earlier session file is never reused.
         /// `readEffect` opens the exported effect as the next Apply's worker would.
         func synchronizeHistory(
             readEffect: (NativeActionWorkspace.Source) throws -> RestoredEffect
@@ -273,10 +274,12 @@ struct PhotoCraftBridge {
             guard (try? current.validateSource(layerID: effect, allowsEditable: true)) != nil,
                   current.layer(effect)?["kind"] as? String == "Smart Object" else { return .pending }
             try control.requireIdleActions()
-            let file = folder.appendingPathComponent("history-\(UUID().uuidString).psd")
+            var exported: URL?
             var adopted = false
-            defer { if !adopted { try? FileManager.default.removeItem(at: file) } }
-            try bridge.exportSmartObject(effect, from: shown, format: format, to: file, using: control)
+            defer { if !adopted, let exported { try? FileManager.default.removeItem(at: exported) } }
+            let file = try bridge.exportSmartObject(effect, from: shown, editorRow: current.layer(effect), format: format,
+                                                    named: "history-\(UUID().uuidString)", in: folder, using: control)
+            exported = file
             let confirmed = try control.activateOriginal(shown, layerID: effect, lastResult: nil, allowsEditable: true)
             let restored = try confirmed.requireActive()
             // The history moved during the export: not an unknown edit, so check again.
@@ -669,13 +672,32 @@ struct PhotoCraftBridge {
         }
     }
 
-    private func exportSmartObject(_ layer: UInt64, from target: PhotoCraftTab, format: FilterDocumentFormat,
-                                   to file: URL, using control: PhotoCraftControl) throws {
-        let (scratch, id, _) = try duplicateLayer(layer, from: target, selected: layer,
-                                                  named: "PluginCraft Smart Object \(UUID().uuidString)",
-                                                  format: format, using: control)
+    /// The snapshot format for a Smart Object's editable source. PhotoCraft's native document keeps
+    /// embedded contents as they are, including the PSB contents of a layer embedded in a PSD.
+    /// A PSD export converts them into PSB again and carries any linked files of their own into
+    /// the next transfer, so it remains only the fallback when either row does not report
+    /// embedded contents. `editorRow` is the effect in the editor; `copyRow` is its duplicate.
+    private static func snapshotExtension(editorRow: [String: Any]?, copyRow: [String: Any]?) -> String {
+        let embedded = { (row: [String: Any]?) in
+            row?["kind"] as? String == "Smart Object" && (row?["smartSource"] as? [String: Any])?["kind"] as? String == "embedded"
+        }
+        return embedded(editorRow) && embedded(copyRow) ? "pcraft" : "psd"
+    }
+
+    /// Exports one Smart Object as a single-layer document `<name>.pcraft` or `<name>.psd` in `folder`
+    /// through a fresh disposable duplicate, and returns the confirmed file.
+    private func exportSmartObject(_ layer: UInt64, from target: PhotoCraftTab, editorRow: [String: Any]?,
+                                   format: FilterDocumentFormat, named name: String, in folder: URL,
+                                   using control: PhotoCraftControl) throws -> URL {
+        let (scratch, id, copyRow) = try duplicateLayer(layer, from: target, selected: layer,
+                                                        named: "PluginCraft Smart Object \(UUID().uuidString)",
+                                                        format: format, using: control)
         var disposable = scratch
         defer { control.closeScratch(disposable) }
+        let file = folder.appendingPathComponent(name)
+            .appendingPathExtension(Self.snapshotExtension(editorRow: editorRow, copyRow: copyRow))
+        var confirmed = false
+        defer { if !confirmed { try? FileManager.default.removeItem(at: file) } }
         _ = try control.guardedCall("app.save", ["path": file.path, "wait": true], active: scratch, layer: id)
         let refreshed = try control.snapshot()
         let path = file.resolvingSymlinksInPath().path
@@ -689,8 +711,10 @@ struct PhotoCraftBridge {
         let attributes = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
         guard attributes.isRegularFile == true, attributes.isSymbolicLink == false,
               let bytes = attributes.fileSize, (1...NativeActionWorkspace.maxLayeredBytes).contains(bytes) else {
-            throw BridgeFailure("The editable Photoshop source exceeds the supported PSD size.")
+            throw BridgeFailure("The editable Smart Object source exceeds the supported transfer size.")
         }
+        confirmed = true
+        return file
     }
 
     private func verifiedTarget(_ original: PhotoCraftTab, layerID: UInt64?, lastResult: UInt64? = nil,
