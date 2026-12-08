@@ -481,10 +481,14 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     }
 
     private func embed(_ webView: WKWebView, url: URL, in content: NSView, editor: NSWindow) throws {
-        // The dock gives the editor's view ⌘Z and ⇧⌘Z itself, so no menu notification follows them.
+        // The dock gives the editor's view ⌘Z and ⇧⌘Z itself, so no menu notification follows them, and a
+        // click on the editor's own History panel sends no menu action either.
         let dock = try EditorPanelDock(webView: webView, title: panel.name, panelPicker: panelPicker, panelMenuButton: panelMenuButton,
                                        sourceContext: sourceContext,
                                        onHistoryShortcut: { [weak self] in self?.notifyEditorHistoryChanged() },
+                                       onEditorClick: synchronizeHistory == nil ? nil : { [weak self] in
+            self?.notifyEditorHistoryChanged()
+        },
                                        onFirstLayout: { [weak editor, weak webView] in
             NSApp.activate(ignoringOtherApps: true)
             editor?.makeKeyAndOrderFront(nil)

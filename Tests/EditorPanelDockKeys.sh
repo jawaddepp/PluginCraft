@@ -9,6 +9,9 @@
 # letter (Arabic "ظ"), and as a Latin layout that moves Z (AZERTY) reports them.
 # The window keeps this routing after its panel is hidden, closed and reopened (the usual Undo after
 # Apply and close), until the window closes; a window that never had a panel keeps the menu's routing.
+# A left click the editor takes outside the dock (a row of its own History panel can move the history
+# without a menu action) tells the host to check the history, while the panel is shown or hidden; a click
+# in the dock's page or controls, in another window, or after the panel closed does not.
 set -euo pipefail
 work=$(mktemp -d "${TMPDIR:-/tmp}/plugincraft-dock-keys.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -117,13 +120,15 @@ final class KeyWindow: NSWindow {
     menu.addItem(editItem)
     app.mainMenu = menu
 
-    func makeDock(_ web: WKWebView = WKWebView(frame: .zero), notify: @escaping () -> Void) throws -> EditorPanelDock {
+    func makeDock(_ web: WKWebView = WKWebView(frame: .zero), clicked: (() -> Void)? = nil,
+                  notify: @escaping () -> Void) throws -> EditorPanelDock {
         try EditorPanelDock(webView: web, title: "Fixture", panelPicker: nil, panelMenuButton: NSButton(),
-                            onHistoryShortcut: notify, onFirstLayout: {}, onVisibilityChange: { _ in }, onClose: {})
+                            onHistoryShortcut: notify, onEditorClick: clicked, onFirstLayout: {}, onVisibilityChange: { _ in }, onClose: {})
     }
     let web = WKWebView(frame: .zero)
     var notified = 0
-    let dock = try makeDock(web) { notified += 1 }
+    var clicks = 0
+    let dock = try makeDock(web, clicked: { clicks += 1 }) { notified += 1 }
     dock.attach(to: editor)
 
     func pump(_ seconds: TimeInterval = 0.02) {
@@ -140,6 +145,16 @@ final class KeyWindow: NSWindow {
             let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
                                          windowNumber: (target ?? window).windowNumber, context: nil, characters: letter,
                                          charactersIgnoringModifiers: ignoring ?? letter, isARepeat: repeating && type == .keyDown, keyCode: code)!
+            app.postEvent(event, atStart: false)
+            pump()
+        }
+    }
+    /// A left click at `point` (window coordinates): its press, then its release.
+    func click(_ point: CGPoint, in target: NSWindow? = nil) {
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                           windowNumber: (target ?? window).windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+                                           pressure: type == .leftMouseDown ? 1 : 0)!
             app.postEvent(event, atStart: false)
             pump()
         }
@@ -208,6 +223,14 @@ final class KeyWindow: NSWindow {
     check(editor.modifiers == NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask), "the editor kept the shortcut's modifiers")
     check(notified == 15, "the host heard of \(notified) history shortcuts instead of 15")
 
+    // Clicks in the editor outside the dock (its History panel draws its rows itself, and choosing one sends
+    // no menu action) each tell the host once they end; clicks on the dock's header and page do not.
+    check(dock.frame.minX == 600 && !dock.isHidden, "the fixture dock is not shown at x 600: \(dock.frame)")
+    click(CGPoint(x: 100, y: 300)); click(CGPoint(x: 590, y: 590))
+    check(clicks == 2 && notified == 15, "two editor clicks outside the dock told the host \(clicks) times")
+    click(CGPoint(x: 700, y: 590)); click(CGPoint(x: 800, y: 300))
+    check(clicks == 2, "clicks on the dock's header and page told the host as editor clicks")
+
     // Apply is clicked in the panel's page, then the panel is hidden: the page gives the keys back to the
     // editor's view, which keeps taking the history shortcuts as paired presses, and since no menu
     // notification follows them the host still hears of each. The page can't send one.
@@ -221,6 +244,9 @@ final class KeyWindow: NSWindow {
           "with the panel hidden the editor read \(Array(editor.fresh.dropFirst(hiddenStart))) and the menu took \(editor.menuPresses - menuBefore)")
     check(notified == 19, "with the panel hidden the host heard of \(notified - 15) history shortcuts instead of 4")
     check(!dock.performHistoryShortcut(redo: false), "the hidden dock ran a history shortcut from its page")
+    // Hidden, the dock takes no click: where it was shown, the click is the editor's.
+    click(CGPoint(x: 800, y: 300))
+    check(clicks == 3, "with the panel hidden an editor click where the dock was shown told the host \(clicks - 2) times instead of once")
 
     // Apply is clicked in the shown panel's page, then the panel is closed, which detaches its dock and gives
     // the keys back to the editor's view. Undo and Redo, pressed again and again without refocus, each reach
@@ -239,6 +265,8 @@ final class KeyWindow: NSWindow {
           && editor.presses == closedPresses + 6 && editor.down.isEmpty,
           "after the panel closed the editor read \(Array(editor.fresh.dropFirst(closedStart))) and the menu took \(editor.menuPresses - menuBefore)")
     check(notified == 19 && !dock.performHistoryShortcut(redo: false), "the closed panel's host heard of a history shortcut")
+    click(CGPoint(x: 100, y: 300))
+    check(clicks == 3, "the closed panel's host heard of an editor click")
     key(.command, letter: "y", code: 16)
     check(target.custom == 3 && editor.presses == closedPresses + 6, "after the panel closed the routing of a custom ⌘Y binding changed")
     window.makeFirstResponder(field)
@@ -313,6 +341,15 @@ final class KeyWindow: NSWindow {
               "the second window's history shortcuts reached the first window")
         key(.command)
         check(editor.presses == presses + 1 && editor2.presses == 3 && notified2 == 3, "the first window's ⌘Z reached the second window")
+        var clicks2 = 0
+        let clickDock = try makeDock(clicked: { clicks2 += 1 }) {}
+        clickDock.attach(to: editor)
+        pump(0.2)
+        click(CGPoint(x: 100, y: 300), in: window2)
+        check(clicks2 == 0, "a click in another window told the first window's host")
+        click(CGPoint(x: 100, y: 300))
+        check(clicks2 == 1, "a click in the first window's editor did not tell its host")
+        clickDock.detach()
         dock2.detach()
         window2.close()
         closedWindow = window2
@@ -320,7 +357,7 @@ final class KeyWindow: NSWindow {
     }
     pump(0.2)
     check(closedWindow == nil && closedEditor == nil, "a closed editor window or its view stayed alive")
-    print("History shortcuts reached the editor's view as paired key presses, repeated without refocus and with non-Latin and AZERTY layouts, also with the panel hidden, closed and reopened; the page's shortcuts reached it the same way; other ⌘ shortcuts, text entry and windows without a panel kept AppKit's routing.")
+    print("History shortcuts reached the editor's view as paired key presses, repeated without refocus and with non-Latin and AZERTY layouts, also with the panel hidden, closed and reopened; the page's shortcuts reached it the same way; other ⌘ shortcuts, text entry and windows without a panel kept AppKit's routing; editor clicks outside the dock told its host, other clicks did not.")
 }
 
 MainActor.assumeIsolated { do { try run() } catch { FileHandle.standardError.write(Data("FAIL: \(error)\n".utf8)); exit(1) } }

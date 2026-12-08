@@ -12,6 +12,7 @@ final class EditorPanelDock: NSVisualEffectView {
     private let onClose: () -> Void
     private let onVisibilityChange: (Bool) -> Void
     private let onHistoryShortcut: (() -> Void)?
+    private let onEditorClick: (() -> Void)?
     private let panelPicker: NSPopUpButton?
     private let panelMenuButton: NSButton
     private let heading: NSTextField
@@ -21,6 +22,7 @@ final class EditorPanelDock: NSVisualEffectView {
     private let divider = DockDivider()
     private var frameTimer: Timer?
     private var keyMonitor: Any?
+    private var clickMonitor: Any?
     private var compactWidth: CGFloat = 360
     private var wideWidth: CGFloat = 960
     private var dragWidth: CGFloat = 360
@@ -38,7 +40,7 @@ final class EditorPanelDock: NSVisualEffectView {
 
     init(webView: WKWebView, title: String, panelPicker: NSPopUpButton?, panelMenuButton: NSButton,
          sourceContext: (label: String, help: String)? = nil, onHistoryShortcut: (() -> Void)? = nil,
-         onFirstLayout: @escaping () -> Void,
+         onEditorClick: (() -> Void)? = nil, onFirstLayout: @escaping () -> Void,
          onVisibilityChange: @escaping (Bool) -> Void, onClose: @escaping () -> Void) throws {
         let env = ProcessInfo.processInfo.environment
         guard let width = env["PLUGINCRAFT_HOST_DOCK_FILE"], let rect = env["PLUGINCRAFT_HOST_DOCK_RECT_FILE"] else {
@@ -53,6 +55,7 @@ final class EditorPanelDock: NSVisualEffectView {
         self.onFirstLayout = onFirstLayout
         self.onVisibilityChange = onVisibilityChange
         self.onHistoryShortcut = onHistoryShortcut
+        self.onEditorClick = onEditorClick
         heading = NSTextField(labelWithString: sourceContext.map { "\(title) — \($0.label)" } ?? title)
         super.init(frame: .zero)
         material = .sidebar
@@ -113,6 +116,12 @@ final class EditorPanelDock: NSVisualEffectView {
             guard let self else { return event }
             return self.handlePasteShortcut(event)
         }
+        if onEditorClick != nil {
+            clickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { [weak self] event in
+                self?.editorClicked(event)
+                return event
+            }
+        }
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshFrame() }
         }
@@ -126,6 +135,8 @@ final class EditorPanelDock: NSVisualEffectView {
         EditorHistoryKeys.shared.resign(self)
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         keyMonitor = nil
+        if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
+        clickMonitor = nil
         frameTimer?.invalidate()
         frameTimer = nil
         returnKeysToEditor()
@@ -153,6 +164,19 @@ final class EditorPanelDock: NSVisualEffectView {
         guard let window, let editorView = superview, let responder = window.firstResponder as? NSView,
               (leaving ?? [self]).contains(where: { responder.isDescendant(of: $0) }) else { return }
         window.makeFirstResponder(editorView)
+    }
+
+    /// A click the editor takes can move its history with no menu action or shortcut: a row of its own
+    /// History panel, which it draws itself, returns the document to an earlier version. Tell the host to
+    /// look, as after a history shortcut, when a left click in the editor's window ends outside this dock
+    /// (the panel's page and the dock's controls have their own hints). The panel coalesces these checks,
+    /// and the host adopts only a version this session delivered.
+    private func editorClicked(_ event: NSEvent) {
+        guard let window, event.window === window, let editorView = superview else { return }
+        // `hitTest` takes the point in its receiver's superview's coordinates (the window's without one).
+        let point = editorView.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
+        if let hit = editorView.hitTest(point), hit.isDescendant(of: self) { return }
+        onEditorClick?()
     }
 
     /// The window's history-key route took a shortcut while this dock was attached: tell the host to look
