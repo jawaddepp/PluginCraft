@@ -12,8 +12,10 @@
     // in every case, because the command exists to show it. Any other field, color model (CMYK,
     // Lab, HSB, gray), alpha or value type is refused.
     //
-    // The result is `{color: {_obj: 'RGBColor', red, grain, blue}}`. Photoshop may return further
-    // fields for this command; they are unverified and PluginCraft does not return them.
+    // The result carries `color` and `RGBFloatColor`, each an independent RGBColor with
+    // fractional 0..255 red/grain/blue channels. Public Photoshop consumers read RGBFloatColor:
+    // https://forums.creativeclouddeveloper.com/t/unable-to-show-the-color-picker/5007
+    // Other Photoshop result fields and color models are not emitted by this RGB chooser.
     // Cancelling returns the batchPlay cancellation element documented by Adobe:
     // `{_obj: 'error', message, result: -128}` (`number` repeats it, as PluginCraft errors do).
     // https://developer.adobe.com/photoshop/uxp/2022/ps-reference/media/batchplay/
@@ -115,7 +117,8 @@
         refuse('The host returned an invalid color picker reply.');
     }
 
-    const result = color => ({ color: { _obj: 'RGBColor', red: color.red, grain: color.green, blue: color.blue } });
+    const rgbDescriptor = color => ({ _obj: 'RGBColor', red: color.red, grain: color.green, blue: color.blue });
+    const result = color => ({ color: rgbDescriptor(color), RGBFloatColor: rgbDescriptor(color) });
     const cancelMessage = 'The color choice was cancelled.';
     const cancelled = () => ({ _obj: 'error', message: cancelMessage, result: cancelCode, number: cancelCode, actionName });
     const failure = error => ({ _obj: 'error',

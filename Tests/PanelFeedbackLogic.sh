@@ -8,6 +8,9 @@ target="$(uname -m)-apple-macos13.0"
 /usr/bin/xcrun swiftc -swift-version 6 -warnings-as-errors -parse-as-library -target "$target" \
   Sources/PanelColorPicker.swift Tests/PanelColorPickerLogic.swift -o "$work/colors"
 "$work/colors"
+/usr/bin/xcrun swiftc -swift-version 6 -warnings-as-errors -parse-as-library -target "$target" \
+  Sources/PanelColorPicker.swift Tests/PanelColorWheelDrawing.swift -o "$work/wheel"
+"$work/wheel"
 set --
 for source in Sources/*.swift; do
   [ "$source" = Sources/App.swift ] || set -- "$@" "$source"

@@ -1,7 +1,8 @@
-// Headless checks for Sources/PanelColorPicker.swift: request validation, color conversion, strict
-// channel and hexadecimal entry, the sheet's draft model, and the resolve-once session logic with a
-// fake presenter. It creates no window, panel or sheet and sends no input. The sheet itself needs a
-// separate desktop-session fixture.
+// Headless checks for Sources/PanelColorPicker.swift: request validation, color conversion, HSV
+// conversion, wheel hit mapping and drags, strict channel, HSB and hexadecimal entry, the sheet's
+// draft model, and the resolve-once session logic with a fake presenter. It creates no view,
+// window, panel or sheet and sends no input. Tests/PanelColorWheelDrawing.swift draws the wheel
+// and the editor offscreen; the sheet itself needs a separate desktop-session fixture.
 //
 //   out=$(mktemp -d) && xcrun swiftc -swift-version 6 -warnings-as-errors -parse-as-library \
 //     -target "$(uname -m)-apple-macos13.0" Sources/PanelColorPicker.swift Tests/PanelColorPickerLogic.swift \
@@ -186,13 +187,289 @@ private func checkDraft() throws {
           "a valid hex sets every channel and clears channel errors")
 
     draft.edit(.blue, text: "")
-    draft.slide(.blue, to: 99.6)
-    check(draft.isValid && draft.color.blue == 100 && draft.texts[.blue] == "100" && draft.texts[.hex] == "FF8064",
-          "a slider sets a whole channel and clears its error")
-    draft.slide(.red, to: 255)
-    check(draft.color.red == 255 && draft.texts[.red] == "255", "a slider at the current value changes nothing")
-    draft.slide(.green, to: .nan)
-    check(draft.color.green == 128, "a non-finite slider value is ignored")
+    check(draft.errors[.blue] == PanelColorDraft.emptyChannelMessage, "an empty channel is refused")
+    draft.moveTone(saturation: 1, brightness: 0.5)
+    check(draft.isValid && draft.texts[.blue] == "0" && draft.texts[.brightness] == "50" && draft.texts[.hex] == "804000",
+          "moving the wheel rewrites the channels and clears their errors: \(draft.texts)")
+}
+
+private func near(_ a: Double, _ b: Double, _ tolerance: Double = 1e-9) -> Bool { abs(a - b) <= tolerance }
+
+private func near(_ a: PanelRGBColor, _ b: PanelRGBColor, _ tolerance: Double = 1e-9) -> Bool {
+    near(a.red, b.red, tolerance) && near(a.green, b.green, tolerance) && near(a.blue, b.blue, tolerance)
+}
+
+private func near(_ a: PanelHSB, hue: Double, saturation: Double, brightness: Double,
+                  _ tolerance: Double = 1e-9) -> Bool {
+    near(a.hue, hue, tolerance) && near(a.saturation, saturation, tolerance) && near(a.brightness, brightness, tolerance)
+}
+
+private func near(_ a: CGPoint, _ b: CGPoint, _ tolerance: CGFloat = 1e-9) -> Bool {
+    abs(a.x - b.x) <= tolerance && abs(a.y - b.y) <= tolerance
+}
+
+@MainActor
+private func checkHSB() throws {
+    // Known values: the six primaries and secondaries, a muted color, gray, white and black.
+    let known: [(PanelRGBColor, Double, Double, Double)] = [
+        (try PanelRGBColor(red: 255, green: 0, blue: 0), 0, 1, 1),
+        (try PanelRGBColor(red: 255, green: 255, blue: 0), 60, 1, 1),
+        (try PanelRGBColor(red: 0, green: 255, blue: 0), 120, 1, 1),
+        (try PanelRGBColor(red: 0, green: 255, blue: 255), 180, 1, 1),
+        (try PanelRGBColor(red: 0, green: 0, blue: 255), 240, 1, 1),
+        (try PanelRGBColor(red: 255, green: 0, blue: 255), 300, 1, 1),
+        (try PanelRGBColor(red: 128, green: 64, blue: 32), 20, 0.75, 128.0 / 255),
+        (try PanelRGBColor(red: 102, green: 153, blue: 204), 210, 0.5, 0.8),
+        (try PanelRGBColor(red: 255, green: 0, blue: 1), 360 - 60.0 / 255, 1, 1),
+        (try PanelRGBColor(red: 128, green: 128, blue: 128), 0, 0, 128.0 / 255),
+        (try PanelRGBColor(red: 255, green: 255, blue: 255), 0, 0, 1),
+        (try PanelRGBColor(red: 0, green: 0, blue: 0), 0, 0, 0)
+    ]
+    for (color, hue, saturation, brightness) in known {
+        let hsb = PanelHSB(color)
+        check(near(hsb, hue: hue, saturation: saturation, brightness: brightness), "HSB of \(color): \(hsb)")
+        check(near(PanelHSB(hue: hue, saturation: saturation, brightness: brightness).color, color, 1e-9),
+              "RGB of \(hue), \(saturation), \(brightness)")
+    }
+    check(PanelHSB(hue: 210, saturation: 0.5, brightness: 0.8).color.wholeChannels
+          == (try PanelRGBColor(red: 102, green: 153, blue: 204)), "whole channels of a known HSB")
+
+    // Hue wraps into 0..<360; saturation and brightness clamp; non-finite values become 0.
+    let wraps: [(Double, Double)] = [(360, 0), (-30, 330), (725, 5), (-360, 0), (-1e-14, 0), (359.5, 359.5),
+                                     (Double.nan, 0), (Double.infinity, 0)]
+    for (input, expected) in wraps {
+        let wrapped = PanelHSB.wrappedHue(input)
+        check(wrapped == expected && wrapped.sign == .plus && wrapped < 360, "hue \(input) wraps to \(expected): \(wrapped)")
+    }
+    let clamped = PanelHSB(hue: 10, saturation: 1.5, brightness: -0.0)
+    check(clamped.saturation == 1 && clamped.brightness == 0 && clamped.brightness.sign == .plus, "clamped HSB")
+
+    // Gray has no hue and black has no hue or saturation: the previous ones are kept.
+    let previous = PanelHSB(hue: 200, saturation: 0.6, brightness: 0.5)
+    let gray = PanelHSB(try PanelRGBColor(red: 64, green: 64, blue: 64), keeping: previous)
+    check(near(gray, hue: 200, saturation: 0, brightness: 64.0 / 255), "gray keeps the hue: \(gray)")
+    let black = PanelHSB(try PanelRGBColor(red: 0, green: 0, blue: 0), keeping: previous)
+    check(near(black, hue: 200, saturation: 0.6, brightness: 0), "black keeps hue and saturation: \(black)")
+    check(PanelHSB(try PanelRGBColor(red: 0, green: 0, blue: 0)) == PanelHSB(hue: 0, saturation: 0, brightness: 0),
+          "black without a previous position")
+    check(near(PanelHSB(try PanelRGBColor(red: 10, green: 200, blue: 30), keeping: previous).hue, (20.0 / 190 + 2) * 60),
+          "a colored value ignores the previous hue")
+
+    // Round trips: every RGB on a grid (with fractions) and every HSB on a grid (non-degenerate).
+    var worstRGB = 0.0
+    for red in stride(from: 0.0, through: 255, by: 17) {
+        for green in stride(from: 0.0, through: 255, by: 17) {
+            for blue in stride(from: 0.25, through: 255, by: 15.75) {
+                let color = try PanelRGBColor(red: red, green: green, blue: blue)
+                let back = PanelHSB(color).color
+                worstRGB = max(worstRGB, abs(back.red - red), abs(back.green - green), abs(back.blue - blue))
+            }
+        }
+    }
+    check(worstRGB < 1e-9, "RGB to HSB to RGB round trip error \(worstRGB)")
+    var worstHSB = 0.0
+    for hue in stride(from: 0.0, to: 360, by: 7.5) {
+        for saturation in stride(from: 0.05, through: 1, by: 0.05) {
+            for brightness in stride(from: 0.05, through: 1, by: 0.05) {
+                let back = PanelHSB(PanelHSB(hue: hue, saturation: saturation, brightness: brightness).color)
+                let hueError = min(abs(back.hue - hue), 360 - abs(back.hue - hue))
+                worstHSB = max(worstHSB, hueError / 360, abs(back.saturation - saturation),
+                               abs(back.brightness - brightness))
+            }
+        }
+    }
+    check(worstHSB < 1e-9, "HSB to RGB to HSB round trip error \(worstHSB)")
+}
+
+@MainActor
+private func checkGeometry() {
+    let geometry = PanelColorWheelGeometry(side: 280)
+    let center = geometry.center
+    let mid = geometry.ringMidRadius
+    check(geometry.outerRadius + PanelColorWheelGeometry.ringHandleRadius - PanelColorWheelGeometry.ringWidth / 2
+          <= 140, "the hue handle fits in the wheel")
+    let corner = CGPoint(x: geometry.planeRect.maxX, y: geometry.planeRect.maxY)
+    check(geometry.distanceFromCenter(corner) < geometry.innerRadius, "the plane fits inside the ring")
+    check(geometry.planeRect.width >= 150, "the plane is generous: \(geometry.planeRect)")
+
+    // Red at the top, hues increasing clockwise, in a y-up coordinate space.
+    let directions: [(CGPoint, Double)] = [
+        (CGPoint(x: center.x, y: center.y + mid), 0), (CGPoint(x: center.x + mid, y: center.y), 90),
+        (CGPoint(x: center.x, y: center.y - mid), 180), (CGPoint(x: center.x - mid, y: center.y), 270),
+        (CGPoint(x: center.x + 1, y: center.y + 100), atan2(1, 100) * 180 / .pi),
+        (CGPoint(x: center.x - 1, y: center.y + 100), 360 - atan2(1, 100) * 180 / .pi)
+    ]
+    for (point, hue) in directions {
+        check(near(geometry.hue(at: point) ?? -1, hue, 1e-9), "hue at \(point) is \(hue): \(String(describing: geometry.hue(at: point)))")
+    }
+    for hue in stride(from: 0.0, to: 360, by: 22.5) {
+        check(near(geometry.hue(at: geometry.point(hue: hue, radius: mid)) ?? -1, hue, 1e-9), "hue \(hue) round trip")
+    }
+    check(geometry.hue(at: center) == nil && geometry.hue(at: CGPoint(x: center.x + 1, y: center.y + 1)) == nil,
+          "the center has no hue")
+    check(near(geometry.point(hue: 360, radius: mid), geometry.point(hue: 0, radius: mid), 1e-9), "360 is red")
+
+    // Regions: the plane, the ring, outside the ring, and the gaps between them go to the nearer one.
+    check(geometry.region(at: center) == .plane, "center is the plane")
+    check(geometry.region(at: CGPoint(x: geometry.planeRect.minX, y: geometry.planeRect.minY)) == .plane, "plane corner")
+    check(geometry.region(at: CGPoint(x: center.x, y: center.y + mid)) == .ring, "ring")
+    check(geometry.region(at: CGPoint(x: 0, y: 0)) == .ring && geometry.region(at: CGPoint(x: -50, y: 400)) == .ring,
+          "outside the ring is the ring")
+    check(geometry.region(at: CGPoint(x: center.x, y: geometry.planeRect.maxY + 3)) == .plane, "just above the plane")
+    check(geometry.region(at: CGPoint(x: center.x, y: center.y + geometry.innerRadius - 3)) == .ring,
+          "just inside the ring")
+
+    // Tone mapping is clamped to the plane and inverts point(saturation:brightness:).
+    let plane = geometry.planeRect
+    let tones: [(CGPoint, Double, Double)] = [
+        (CGPoint(x: plane.minX, y: plane.minY), 0, 0), (CGPoint(x: plane.maxX, y: plane.maxY), 1, 1),
+        (CGPoint(x: plane.midX, y: plane.minY + plane.height / 4), 0.5, 0.25),
+        (CGPoint(x: -1000, y: 5000), 0, 1), (CGPoint(x: 5000, y: -1000), 1, 0)
+    ]
+    for (point, saturation, brightness) in tones {
+        let tone = geometry.tone(at: point)
+        check(near(tone.saturation, saturation) && near(tone.brightness, brightness), "tone at \(point): \(tone)")
+    }
+    let placed = geometry.point(saturation: 0.3, brightness: 0.9)
+    let tone = geometry.tone(at: placed)
+    check(near(tone.saturation, 0.3, 1e-12) && near(tone.brightness, 0.9, 1e-12), "tone round trip")
+}
+
+@MainActor
+private func checkDrags() {
+    let geometry = PanelColorWheelGeometry(side: 280)
+    let center = geometry.center
+    let mid = geometry.ringMidRadius
+    let current = PanelHSB(hue: 100, saturation: 0.4, brightness: 0.7)
+
+    // Grabbing the hue handle off its center does not move it; moving the pointer turns it.
+    let handle = geometry.point(hue: 100, radius: mid)
+    let grab = CGPoint(x: handle.x + 6, y: handle.y + 5)
+    let hueDrag = PanelColorWheelDrag.begin(at: grab, in: geometry, current: current)
+    let grabbed = hueDrag.position(at: grab, in: geometry, current: current)
+    check(grabbed.map { near($0, hue: 100, saturation: 0.4, brightness: 0.7, 1e-9) } == true,
+          "grabbing the hue handle keeps the hue: \(String(describing: grabbed))")
+    let pointerHue = geometry.hue(at: grab)!
+    let turned = hueDrag.position(at: geometry.point(hue: pointerHue + 30, radius: geometry.distanceFromCenter(grab)),
+                                  in: geometry, current: current)
+    check(turned.map { near($0.hue, 130, 1e-9) && $0.saturation == 0.4 } == true, "turning by 30 degrees: \(String(describing: turned))")
+
+    // A press elsewhere on the ring moves the hue there, and the drag wraps through red.
+    let press = geometry.point(hue: 350, radius: mid)
+    let jump = PanelColorWheelDrag.begin(at: press, in: geometry, current: current)
+    check(jump == .hue(offset: 0), "a press on the ring away from the handle has no offset")
+    check(jump.position(at: press, in: geometry, current: current).map { near($0.hue, 350, 1e-9) } == true, "press sets hue")
+    let wrapped = jump.position(at: geometry.point(hue: 10, radius: mid), in: geometry, current: current)
+    check(wrapped.map { near($0.hue, 10, 1e-9) } == true, "dragging through red wraps: \(String(describing: wrapped))")
+    check(jump.position(at: center, in: geometry, current: current) == nil, "the center keeps the hue")
+    let far = jump.position(at: CGPoint(x: center.x + 2000, y: center.y), in: geometry, current: current)
+    check(far.map { near($0.hue, 90, 1e-9) } == true, "a hue drag far outside the wheel still follows the angle")
+
+    // Grabbing the tone handle off its center does not move it; a drag past the edge clamps.
+    let toneHandle = geometry.point(saturation: 0.4, brightness: 0.7)
+    let toneGrab = CGPoint(x: toneHandle.x - 4, y: toneHandle.y + 3)
+    let toneDrag = PanelColorWheelDrag.begin(at: toneGrab, in: geometry, current: current)
+    let toneGrabbed = toneDrag.position(at: toneGrab, in: geometry, current: current)
+    check(toneGrabbed.map { near($0, hue: 100, saturation: 0.4, brightness: 0.7, 1e-9) } == true,
+          "grabbing the tone handle keeps the tone: \(String(describing: toneGrabbed))")
+    let clampedTone = toneDrag.position(at: CGPoint(x: 2000, y: -2000), in: geometry, current: current)
+    check(clampedTone.map { $0.saturation == 1 && $0.brightness == 0 && $0.hue == 100 } == true, "a tone drag clamps")
+    let tonePress = PanelColorWheelDrag.begin(at: center, in: geometry, current: current)
+    check(tonePress == .tone(dx: 0, dy: 0), "a press in the plane away from the handle has no offset")
+    check(tonePress.position(at: center, in: geometry, current: current).map {
+        near($0.saturation, 0.5, 1e-9) && near($0.brightness, 0.5, 1e-9) } == true, "a press sets the tone")
+
+    // A tone handle at the plane's edge can be grabbed from just outside the plane.
+    let edge = PanelHSB(hue: 0, saturation: 1, brightness: 1)
+    let edgePoint = geometry.point(saturation: 1, brightness: 1)
+    let edgeDrag = PanelColorWheelDrag.begin(at: CGPoint(x: edgePoint.x + 4, y: edgePoint.y + 4), in: geometry, current: edge)
+    check(edgeDrag == .tone(dx: -4, dy: -4), "an edge handle is grabbed, not the ring: \(edgeDrag)")
+}
+
+@MainActor
+private func checkWheelDraft() throws {
+    let initial = try PanelRGBColor(red: 12.5, green: 200.25, blue: 85.0 / 3)
+    var draft = PanelColorDraft(initial: initial)
+    let expected = PanelHSB(initial)
+    check(draft.hsb == expected && !draft.isChanged, "the wheel starts at the initial color")
+    check(draft.texts[.hue] == PanelColorDraft.hueText(expected.hue) && draft.texts[.saturation] == "94"
+          && draft.texts[.brightness] == "79", "initial HSB texts: \(draft.texts)")
+    // Displayed HSB is rounded, but an untouched color stays exact through a reconcile.
+    draft.reconcile(draft.texts)
+    check(draft.color == initial, "unchanged HSB texts keep the exact color")
+
+    draft.moveHue(to: 240)
+    check(draft.hsb.hue == 240 && near(draft.hsb.saturation, expected.saturation) && draft.isChanged, "hue moved")
+    let color = draft.color
+    check(color == PanelHSB(hue: 240, saturation: expected.saturation, brightness: expected.brightness).color.wholeChannels,
+          "the wheel color is whole channels: \(color)")
+    check(draft.texts[.hue] == "240" && draft.texts[.saturation] == "94" && draft.texts[.hex] == color.hex
+          && draft.texts[.red] == PanelColorDraft.text(for: color.red), "hue texts: \(draft.texts)")
+    draft.moveHue(to: 600)
+    check(draft.hsb.hue == 240, "a hue of 600 wraps to 240")
+    draft.moveHue(to: .nan)
+    check(draft.hsb.hue == 240, "a non-finite hue is ignored")
+
+    // The position is kept exactly, not re-derived from rounded channels, so handles never jump.
+    draft.moveTone(saturation: 0.333, brightness: 0.777)
+    check(draft.hsb == PanelHSB(hue: 240, saturation: 0.333, brightness: 0.777), "tone kept exactly: \(draft.hsb)")
+    check(draft.texts[.saturation] == "33" && draft.texts[.brightness] == "78", "tone texts")
+
+    // A gray keeps the hue, so saturation returns along the same hue.
+    draft.edit(.hex, text: "808080")
+    check(draft.hsb.hue == 240 && draft.hsb.saturation == 0 && draft.texts[.hue] == "240", "gray keeps hue")
+    draft.moveTone(saturation: 1, brightness: draft.hsb.brightness)
+    check(draft.color.blue > draft.color.red && draft.color.red == draft.color.green, "saturating gray returns to blue")
+    // Black keeps hue and saturation.
+    draft.edit(.brightness, text: "0")
+    check(draft.color == (try PanelRGBColor(red: 0, green: 0, blue: 0)) && draft.hsb.saturation == 1, "black")
+    draft.edit(.brightness, text: "100")
+    check(draft.color == (try PanelRGBColor(red: 0, green: 0, blue: 255)), "brightening black restores the hue")
+
+    // HSB entry: strict, refused not clamped, and hue 360 is red.
+    draft.edit(.hue, text: "360")
+    check(draft.color == (try PanelRGBColor(red: 255, green: 0, blue: 0)) && draft.texts[.hue] == "360", "hue 360")
+    let before = draft.color
+    for (field, text, message) in [(PanelColorDraft.Field.hue, "361", PanelColorDraft.hueRangeMessage),
+                                   (.saturation, "100.5", PanelColorDraft.percentRangeMessage),
+                                   (.brightness, "-1", PanelColorDraft.channelSyntaxMessage),
+                                   (.saturation, "", PanelColorDraft.percentRangeMessage),
+                                   (.hue, "1e2", PanelColorDraft.channelSyntaxMessage)] {
+        draft.edit(field, text: text)
+        check(draft.color == before && draft.errors[field] == message, "\(field.name) \"\(text)\" refused: \(String(describing: draft.errors[field]))")
+    }
+    check(draft.firstError?.field == .hue, "the hue error is first")
+    draft.edit(.hue, text: "120.5")
+    draft.edit(.saturation, text: "50")
+    draft.edit(.brightness, text: "100")
+    check(draft.hsb == PanelHSB(hue: 120.5, saturation: 0.5, brightness: 1) && draft.isValid,
+          "decimal HSB entries are kept: \(draft.hsb) \(draft.errors)")
+    check(draft.color == PanelHSB(hue: 120.5, saturation: 0.5, brightness: 1).color.wholeChannels, "HSB color")
+
+    // An RGB edit with an invalid HSB field replaces that field's text and clears its error.
+    draft.edit(.saturation, text: "abc")
+    draft.edit(.red, text: "10")
+    check(draft.errors[.saturation] == nil && draft.texts[.saturation] == PanelColorDraft.percentText(draft.hsb.saturation),
+          "RGB entry rewrites HSB")
+
+    // A silent HSB edit wins over the unchanged RGB display.
+    var silent = PanelColorDraft(initial: initial)
+    var display = silent.texts
+    display[.hue] = "0"
+    silent.reconcile(display)
+    check(silent.hsb.hue == 0 && silent.texts[.hue] == "0" && silent.color.red > silent.color.green,
+          "a silent hue edit was reverted by the RGB display: \(silent.color)")
+
+    // An invalid entry alone counts as a change, so Reset can clear it.
+    var typed = PanelColorDraft(initial: initial)
+    typed.edit(.red, text: "x")
+    check(typed.isChanged && typed.color == initial, "an invalid entry is a change")
+
+    // Reset returns the exact fractional color and clears errors.
+    draft.edit(.green, text: "999")
+    draft.reset()
+    check(draft.color == initial && draft.hsb == expected && draft.isValid && !draft.isChanged
+          && draft.texts == PanelColorDraft(initial: initial).texts, "reset")
 }
 
 @MainActor
@@ -308,6 +585,10 @@ struct PanelColorPickerLogic {
             try checkConversion()
             try checkEntry()
             try checkDraft()
+            try checkHSB()
+            checkGeometry()
+            checkDrags()
+            try checkWheelDraft()
             try await checkSessions()
         } catch {
             failures += 1

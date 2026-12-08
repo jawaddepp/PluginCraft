@@ -84,9 +84,16 @@ async function checkRun() {
     const job = { request: async (operation, params) => { calls.push([operation, plain(params)]); return reply(operation, params); } };
     const picker = load(job);
 
-    // Default request is pluginCraftJob.request; the result mirrors the observed input shape.
-    assert.deepEqual(plain(await picker.run(observed())),
-        { color: { _obj: 'RGBColor', red: 200.5, grain: 100, blue: 0 } });
+    // Both public result keys keep fractional 0..255 channels without sharing mutable state.
+    const chosen = await picker.run(observed());
+    assert.deepEqual(plain(chosen), {
+        color: { _obj: 'RGBColor', red: 200.5, grain: 100, blue: 0 },
+        RGBFloatColor: { _obj: 'RGBColor', red: 200.5, grain: 100, blue: 0 }
+    });
+    chosen.color.red = 0;
+    assert.equal(chosen.RGBFloatColor.red, 200.5);
+    chosen.RGBFloatColor.blue = 255;
+    assert.equal(chosen.color.blue, 0);
     assert.deepEqual(calls.at(-1), ['colorPicker', { id: 1, red: 12, green: 34.5, blue: 255 }]);
 
     // Cancel is Adobe's -128 batchPlay element, not an unsupported-action error.

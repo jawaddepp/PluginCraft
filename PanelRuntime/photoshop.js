@@ -720,7 +720,7 @@
         const params = descriptorForWorkspace(descriptor, active);
         const { state, result } = await workspaceRequest(transaction, {command: 'step', ...params});
         if (descriptor._obj !== 'get' && result?._obj !== 'error') {
-            transaction.nativeChanged = true;
+            markNativeChanged(transaction);
         }
         const next = state ? captureWorkspaceState(workspace, state) : active;
         if (descriptor._obj === 'close' && result?._obj !== 'error' && next.id !== target.id) {
@@ -763,7 +763,7 @@
                         modal.workspaceAttempted = true;
                         await workspaceRequest(modal, {command: 'stagePlacement', ...params});
                         modal.placementStaged = true;
-                        modal.nativeChanged = true;
+                        markNativeChanged(modal);
                         return [{}];
                     } catch (error) {
                         modal.workspaceFailure ??= error;
@@ -1052,7 +1052,7 @@
             const outcome = await job.writeWorkspacePixels(imageBytes(input), {
                 ...location, width: input.width, height: input.height, components: input.components, targetBounds, replace
             }, modal.owner);
-            modal.nativeChanged = true;
+            markNativeChanged(modal);
             if (outcome?.state) captureWorkspaceState(modal.workspace, outcome.state);
         });
     }
@@ -1139,6 +1139,11 @@
     function snapshot() {
         return { roots: roots.slice(), selection: selection.slice(), history, pixelSelection, editorDestination: selectedEditorDestination(),
             records: new Map(Array.from(records, ([id, layer]) => [id, { ...layer, children: layer.children.slice() }])) };
+    }
+
+    function markNativeChanged(modal) {
+        modal.nativeChanged = true;
+        modal.nativeMutationVersion++;
     }
 
     function restore(saved) {
@@ -1258,7 +1263,7 @@
         transaction = { owner: nextOwner++, inputEvent, interactive: options.interactive === true, saved, reservedDestination,
             preview, releaseLayers: releasesLayerStructure(name), wrote: false,
             suspensions: [], unsupportedAction: null, colorPickerCancelled: false,
-            workspace: null, workspaceRequested: false, workspaceAttempted: false, workspaceFinished: false,
+            workspace: null, workspaceRequested: false, workspaceAttempted: false, workspaceFinished: false, nativeMutationVersion: 0,
             workspaceQueue: Promise.resolve(), workspaceFailure: null, tasks: 0, busy: 0, joined: new Set() };
         const modal = transaction;
         const reportRuntime = async (phase, error) => {
@@ -1278,12 +1283,18 @@
         const hostControl = Object.freeze({
             async suspendHistory(options) {
                 requireHistoryOwner();
+                // Register directly on the queue present at this call. Later tasks must start
+                // after the snapshot; an idle scope stays synchronous, including virtual mode.
+                if (modal.busy > 0) {
+                    await modal.workspaceQueue;
+                    requireHistoryOwner();
+                }
                 const id = options.documentID ?? options.historyStateInfo?.target?.find(ref => ref._ref === 'document')?._id;
                 const title = options.name ?? options.historyStateInfo?.name;
                 verifyDocument(id);
                 const suspension = {
                     id: nextHistoryID++, saved: snapshot(), wrote: modal.wrote,
-                    unsupportedAction: modal.unsupportedAction
+                    unsupportedAction: modal.unsupportedAction, nativeMutationVersion: modal.nativeMutationVersion
                 };
                 // A nested scope suspends inside the outer one; neither replaces the other.
                 modal.suspensions.push(suspension);
@@ -1293,11 +1304,17 @@
             },
             async resumeHistory(id, commit = true) {
                 requireHistoryOwner();
+                // Finish only work issued before this call, without absorbing later tasks or
+                // yielding while idle. The await reaction precedes any later queued work.
+                if (modal.busy > 0) {
+                    await modal.workspaceQueue;
+                    requireHistoryOwner();
+                }
                 const index = modal.suspensions.findIndex(suspension => suspension.id === id);
                 if (index < 0) throw new Error('The history suspension is no longer active.');
                 const suspension = modal.suspensions[index];
                 if (!commit) {
-                    if (modal.workspaceAttempted) {
+                    if (modal.nativeMutationVersion !== suspension.nativeMutationVersion) {
                         modal.workspaceFailure ??= new Error('The native Photoshop operation rolled back its history.');
                     }
                     restore(suspension.saved);
