@@ -200,6 +200,22 @@ class CompatibilityTests(unittest.TestCase):
         log.write_text(passing.replace("57 passed", "58 passed"))
         self.assertGreater(compatibility.worker_test_count(log), 57)
 
+        checkpoint_names = ("nested_rollback_restores_each_scope_and_the_workspace_keeps_editing",
+                            "rollback_undoes_pixel_writes_and_contents_open_and_close",
+                            "checkpoint_ids_are_validated_and_the_live_count_is_bounded",
+                            "checkpoint_retained_tiles_count_against_the_worker_budget_until_released")
+        checkpoint_lines = "".join(f"test actionjson::checkpoint_tests::{name} ... ok\n" for name in checkpoint_names)
+        checkpoint_passing = checkpoint_lines + passing.replace("57 passed", "61 passed")
+        for invalid in (passing, passing.replace("57 passed", "61 passed"),
+                        checkpoint_passing.replace("61 passed", "60 passed"),
+                        checkpoint_passing.replace("0 ignored", "1 ignored"),
+                        *(checkpoint_passing.replace(line + "\n", "") for line in checkpoint_lines.splitlines())):
+            log.write_text(invalid)
+            with self.assertRaises(compatibility.QualificationError):
+                compatibility.worker_test_count(log, requires_checkpoints=True)
+        log.write_text(checkpoint_passing)
+        self.assertEqual(compatibility.worker_test_count(log, requires_checkpoints=True), 61)
+
     def test_history_gate_requires_both_stamp_regressions_and_no_ignored_tests(self):
         log = self.root / "history.log"
         names = ("plugincraft_content_stamps_follow_history_versions_and_nothing_else",
@@ -216,22 +232,23 @@ class CompatibilityTests(unittest.TestCase):
         log.write_text(passing)
         self.assertEqual(compatibility.history_version_test_count(log), 14)
 
-    def publication_fixture(self):
+    def publication_fixture(self, version="0.24.2"):
         output = self.root / "qualified"
         output.mkdir()
         commit = "a" * 40
-        candidate = {"schema": 1, "shouldRun": True, "version": "0.24.2", "upstreamTag": "v0.24.2",
+        candidate = {"schema": 1, "shouldRun": True, "version": version, "upstreamTag": f"v{version}",
                      "pluginVersion": "0.4.18", "pluginCommit": commit, "upstreamCommit": "b" * 40,
                      "publishedAt": "2026-01-01T00:00:00Z",
-                     "assetName": "PluginCraft-v0.4.18-PhotoCraft-0.24.2-Patch-arm64.zip",
-                     "stock": {"name": "photocraft-0.24.2-macos-universal.dmg", "size": 99, "sha256": "c" * 64,
-                         "url": "https://github.com/storytold/photocraft/releases/download/v0.24.2/photocraft-0.24.2-macos-universal.dmg"}}
+                     "assetName": f"PluginCraft-v0.4.18-PhotoCraft-{version}-Patch-arm64.zip",
+                     "stock": {"name": f"photocraft-{version}-macos-universal.dmg", "size": 99, "sha256": "c" * 64,
+                         "url": f"https://github.com/storytold/photocraft/releases/download/v{version}/photocraft-{version}-macos-universal.dmg"}}
         candidate["releaseTag"] = compatibility.compatibility_tag(candidate)
-        names = [candidate["assetName"], "PhotoCraft-v0.24.2.patch", "VERIFICATION.md", "PluginCraft-v0.4.18-PhotoCraft-0.24.2-source.zip"]
+        names = [candidate["assetName"], f"PhotoCraft-v{version}.patch", "VERIFICATION.md", f"PluginCraft-v0.4.18-PhotoCraft-{version}-source.zip"]
         for name in names:
             (output / name).write_bytes(b"Own publication inventory fixture: " + name.encode())
         report = {"schema": 1, "status": "qualified", "candidate": candidate, "passedGates": sorted(compatibility.REQUIRED_GATES),
-                  "nativeCliPresent": True, "workerTestCount": 50, "historyVersionTestCount": 14,
+                  "nativeCliPresent": True, "workerTestCount": 61 if compatibility.version_key(version) >= (0, 24, 3) else 57,
+                  "historyVersionTestCount": 14,
                   "artifacts": [{"name": name, "size": (output / name).stat().st_size, "sha256": compatibility.sha256(output / name)} for name in names]}
         self.write_report(output, report)
         return output, report, commit
@@ -264,19 +281,28 @@ class CompatibilityTests(unittest.TestCase):
                 with self.assertRaisesRegex(compatibility.QualificationError, "gates did not all"):
                     compatibility.publication_files(output, commit)
         report["passedGates"] = sorted(compatibility.REQUIRED_GATES)
-        for count in (0, 47, 49):
+        for count in (0, 47, 49, 50, 56):
             with self.subTest(workerTestCount=count):
                 report["workerTestCount"] = count
                 self.write_report(output, report)
                 with self.assertRaisesRegex(compatibility.QualificationError, "gates did not all"):
                     compatibility.publication_files(output, commit)
-        report["workerTestCount"] = 50
+        report["workerTestCount"] = 57
         for count in (0, 13):
             with self.subTest(historyVersionTestCount=count):
                 report["historyVersionTestCount"] = count
                 self.write_report(output, report)
                 with self.assertRaisesRegex(compatibility.QualificationError, "gates did not all"):
                     compatibility.publication_files(output, commit)
+
+    def test_publication_requires_checkpoint_worker_count_for_new_baselines(self):
+        output, report, commit = self.publication_fixture("0.24.3")
+        compatibility.publication_files(output, commit)
+        for count in (50, 57, 60):
+            report["workerTestCount"] = count
+            self.write_report(output, report)
+            with self.assertRaisesRegex(compatibility.QualificationError, "gates did not all"):
+                compatibility.publication_files(output, commit)
 
     def publication_context(self, service, commit):
         from contextlib import ExitStack

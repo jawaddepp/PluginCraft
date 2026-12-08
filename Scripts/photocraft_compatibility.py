@@ -446,7 +446,7 @@ def png_rgba(path: Path) -> bytes:
     return bytes(output)
 
 
-def worker_transport(executable: Path, work: Path, gates: Gates) -> None:
+def worker_transport(executable: Path, work: Path, gates: Gates, *, requires_checkpoints: bool = False) -> None:
     """Exercise the signed release binary in fresh processes, including editable PSD re-apply."""
     work.mkdir()
     original = bytearray(64 * 48 * 4)
@@ -467,6 +467,9 @@ def worker_transport(executable: Path, work: Path, gates: Gates) -> None:
         replies = [json.loads(line) for line in result.stdout.splitlines()]
         (gates.logs / f"worker-{name}.log").write_text(result.stdout + result.stderr)
         require(len(replies) == len(requests) and all(row.get("ok") is True for row in replies), f"Actual worker transport failed in {name}.")
+        if requires_checkpoints:
+            require(replies[0].get("result", {}).get("value", {}).get("historyCheckpoints") is True,
+                    "The actual worker must advertise native history checkpoints.")
         return directory, replies[-1]["result"]["value"]
     first, result = exchange("first", [{"command": "begin"}, {"command": "step", "descriptor": {"_obj": "newPlacedLayer"}},
                             offset(3, -2), {"command": "finish", "preferLayeredResult": True}], png_bytes(original, 64, 48), "source.png")
@@ -483,11 +486,12 @@ def worker_transport(executable: Path, work: Path, gates: Gates) -> None:
     gates.passed.append("actual-worker-native-and-psd-reapply")
 
 
-def worker_test_count(log: Path) -> int:
+def worker_test_count(log: Path, *, requires_checkpoints: bool = False) -> int:
     text = log.read_text()
     results = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", text)
-    require(len(results) == 1 and int(results[0][0]) >= 57 and results[0][1:] == ("0", "0"),
-            "The full worker module must run at least its 57 reviewed tests with no failures or ignored tests.")
+    minimum = 61 if requires_checkpoints else 57
+    require(len(results) == 1 and int(results[0][0]) >= minimum and results[0][1:] == ("0", "0"),
+            f"The full worker module must run at least its {minimum} reviewed tests with no failures or ignored tests.")
     for name in ("editing_a_nested_smart_object_after_a_psd_restore_keeps_only_the_files_in_use",
                  "rewrapping_unpacked_contents_after_a_psd_restore_keeps_only_the_files_in_use",
                  "wrapping_an_unedited_restored_smart_object_keeps_the_file_it_uses"):
@@ -507,6 +511,13 @@ def worker_test_count(log: Path) -> int:
         for name in names:
             require(re.search(r"^test actionjson::" + module + "::" + name + r" \.\.\. ok$", text, re.MULTILINE) is not None,
                     "The group-offset and bounded-diagnostic regressions must all run and pass.")
+    if requires_checkpoints:
+        for name in ("nested_rollback_restores_each_scope_and_the_workspace_keeps_editing",
+                     "rollback_undoes_pixel_writes_and_contents_open_and_close",
+                     "checkpoint_ids_are_validated_and_the_live_count_is_bounded",
+                     "checkpoint_retained_tiles_count_against_the_worker_budget_until_released"):
+            require(re.search(r"^test actionjson::checkpoint_tests::" + name + r" \.\.\. ok$", text, re.MULTILINE) is not None,
+                    "The native workspace checkpoint regressions must all run and pass.")
     return int(results[0][0])
 
 
@@ -633,7 +644,8 @@ def qualify(root: Path, candidate_path: Path, work: Path, output: Path) -> dict:
     gates.run("panel-smoke", [root / "Tests/PanelSmoke.sh"], cwd=root, env=env)
     # This is the complete worker module, not one selected regression or an ignored-test run.
     gates.run("worker-tests", ["cargo", "test", "--locked", "--release", "-p", "photocraft", "--bin", "photocraft", "--features", "plugincraft,heif", "actionjson::", "--", "--test-threads=1"], cwd=engine, env=env)
-    worker_count = worker_test_count(gates.logs / "worker-tests.log")
+    requires_checkpoints = version_key(candidate["version"]) >= version_key("0.24.3")
+    worker_count = worker_test_count(gates.logs / "worker-tests.log", requires_checkpoints=requires_checkpoints)
     gates.passed.append("worker-test-count")
     app = work / "Candidate/PhotoCraft with PluginCraft.app"
     env["PLUGINCRAFT_NATIVE_BUNDLE"] = str(app)
@@ -645,7 +657,7 @@ def qualify(root: Path, candidate_path: Path, work: Path, output: Path) -> dict:
     executable = app / "Contents/MacOS/PhotoCraft"
     gates.run("candidate-signature", ["/usr/bin/codesign", "--verify", "--deep", "--strict", app])
     gates.run("native-history-sync", [root / "Tests/PhotoCraftHistorySync.sh", executable], cwd=root, env=env)
-    worker_transport(executable, work / "worker-transport", gates)
+    worker_transport(executable, work / "worker-transport", gates, requires_checkpoints=requires_checkpoints)
     stock = official_stock(work, candidate, gates)
     patcher = work / "PluginCraftPatcher"
     gates.run("patcher-build", ["/usr/bin/xcrun", "swiftc", "-O", "-warnings-as-errors", "-swift-version", "6", "-parse-as-library", "-target", "arm64-apple-macos13.0",
@@ -704,7 +716,8 @@ def publication_files(output: Path, expected_commit: str) -> tuple[dict, list[Pa
             "Publication requires a qualified artifact from this exact PluginCraft source commit.")
     candidate = report["candidate"]
     validate_candidate(candidate)
-    require(REQUIRED_GATES.issubset(report.get("passedGates", [])) and report.get("workerTestCount", 0) >= 50
+    minimum_worker_tests = 61 if version_key(candidate["version"]) >= version_key("0.24.3") else 57
+    require(REQUIRED_GATES.issubset(report.get("passedGates", [])) and report.get("workerTestCount", 0) >= minimum_worker_tests
             and report.get("historyVersionTestCount", 0) >= 14
             and report.get("nativeCliPresent") is True, "The required compatibility gates did not all complete.")
     names = set()

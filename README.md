@@ -73,6 +73,8 @@ For automatic subject selection on an opaque image, Rim Light uses Apple Vision 
 
 Run `./install-native.sh --check` to compare your official PhotoCraft version with the bundled source patches. Pass `--app "/path/to/PhotoCraft.app"` to check a different official copy. The source registry pins PhotoCraft 0.23.1, 0.24.1, 0.24.2, and 0.24.3 to immutable upstream commits and patch hashes. The graphical patcher also searches published compatibility releases.
 
+Native workspace checkpoints are included in the 0.24.3 source integration. The older source baselines retain the conservative refusal when a discarded preview contains native edits.
+
 To update a separate source-built app, save your work, quit **PhotoCraft with PluginCraft**, and run the installer from the newer PluginCraft source.
 
 ### Build from a local PhotoCraft checkout
