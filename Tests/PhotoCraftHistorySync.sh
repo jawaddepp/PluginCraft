@@ -1279,7 +1279,7 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-history-editor-") as direct
         # Apply after Undo matches the same Apply without the Undo.
         def psd_origin(name, steps, actions):
             open_canvas(f"{name}.png", True, size=512, original="Original@40+nest")
-            captured.pop("bytes")
+            reference = captured.pop("bytes")
             control(port, token, "app.save", {"path": f"{name}.psd"})
             while inspect()["session"]["documents"]:
                 command("file.close", {"document": 0, "save": "discard"})
@@ -1299,6 +1299,8 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-history-editor-") as direct
             control(port, token, "app.save", {"path": f"{name}-final.png"})
             digest = subprocess.check_output([runner, "--digest", exchange / f"{name}-final.png"], text=True).strip()
             sizes = [int(line.rsplit(" bytes=", 1)[1]) for line in lines if " bytes=" in line]
+            for size in sizes:
+                same_size(f"{name} transfers {sizes}", size, reference)
             results.append(name)
             return [line.split(" bytes=")[0] for line in lines], sizes, digest
 

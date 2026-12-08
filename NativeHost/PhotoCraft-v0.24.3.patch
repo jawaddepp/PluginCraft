@@ -2524,10 +2524,10 @@ index 0000000..8ebe978
 +}
 diff --git a/apps/photocraft/src/actionjson/layered_transfer_tests.rs b/apps/photocraft/src/actionjson/layered_transfer_tests.rs
 new file mode 100644
-index 0000000..a625c03
+index 0000000..ec6d5e6
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/layered_transfer_tests.rs
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,557 @@
 +//! Layered results after the host re-exports a restored effect as PSD (Undo or Redo, then Apply).
 +//!
 +//! Fixtures are generated here: a gradient/checker source and pseudo-random "dot" layers with
@@ -2879,6 +2879,211 @@ index 0000000..a625c03
 +    let LayerContent::Smart(smart) = &mut stale.layer_mut(id).unwrap().content else { panic!("expected the Smart Object") };
 +    smart.psd_raw = Some(std::sync::Arc::new(b"not a placed-layer record".to_vec()));
 +    assert!(matches!(transfer::without_unreferenced_links(&stale), std::borrow::Cow::Borrowed(_)));
++}
++
++/// The contents of Smart Object `layer` in `doc`, opened as Edit Contents opens them.
++fn contents_of(doc: &Document, layer: &photocraft_doc::Layer) -> Document {
++    let LayerContent::Smart(smart) = &layer.content else { panic!("{} is not a Smart Object", layer.name) };
++    let (name, bytes) = match &smart.source {
++        SmartSource::Embedded { file_name, bytes } => (file_name.clone(), bytes.to_vec()),
++        SmartSource::Linked { path } => {
++            let file = photocraft_io::linked::find_linked_file(&doc.metadata, path);
++            let file = file.unwrap_or_else(|| panic!("the contents of {} are missing", layer.name));
++            (file.file_name, file.bytes)
++        }
++    };
++    photocraft_engine::smart_cmds::decode_source(&name, &bytes).unwrap_or_else(|e| panic!("the contents of {} do not open: {e}", layer.name))
++}
++
++/// What a delivered document holds at every nesting level, Smart Object contents opened: each
++/// layer as (depth, kind, name, straight RGBA of a pixel layer), and the bytes of preserved
++/// linked-layer files that no layer of their own document links to.
++#[derive(Debug, Default, PartialEq)]
++struct Tree {
++    layers: Vec<(usize, &'static str, String, Option<Vec<u8>>)>,
++    unused_link_bytes: usize,
++    used_links: usize,
++}
++
++fn tree(doc: &Document) -> Tree {
++    fn visit(doc: &Document, depth: usize, out: &mut Tree) {
++        let linked: std::collections::HashSet<_> = doc
++            .walk()
++            .into_iter()
++            .filter_map(|(_, _, layer)| match &layer.content {
++                LayerContent::Smart(smart) => match &smart.source {
++                    SmartSource::Linked { path } => Some(path.clone()),
++                    SmartSource::Embedded { .. } => None,
++                },
++                _ => None,
++            })
++            .collect();
++        for (_, key, data) in &doc.metadata.psd_global_blocks {
++            if matches!(key, b"lnk2" | b"lnk3" | b"lnkD" | b"lnkE") {
++                for file in photocraft_io::linked::parse_linked_files(data) {
++                    if linked.contains(&file.uuid) {
++                        out.used_links += 1;
++                    } else {
++                        out.unused_link_bytes += file.bytes.len();
++                    }
++                }
++            }
++        }
++        for (_, _, layer) in doc.walk() {
++            let pixels = match &layer.content {
++                LayerContent::Raster(surface) => {
++                    let area = photocraft_geom::Rect::new(0, 0, doc.size.width as i32, doc.size.height as i32);
++                    let mut pixels = vec![[0u8; 4]; (doc.size.width * doc.size.height) as usize];
++                    surface.read_rgba8_into(area, &mut pixels);
++                    Some(pixels.concat())
++                }
++                _ => None,
++            };
++            out.layers.push((depth, layer.content.kind_name(), layer.name.clone(), pixels));
++            if matches!(layer.content, LayerContent::Smart(_)) {
++                visit(&contents_of(doc, layer), depth + 1, out);
++            }
++        }
++    }
++    let mut out = Tree::default();
++    visit(doc, 0, &mut out);
++    out
++}
++
++/// A first Apply from the PNG capture whose contents hold [`DOT_LAYERS`] dot layers, the top one
++/// converted to a nested Smart Object inside the contents (or left a pixel layer). Returns the
++/// result's layer index.
++fn first_apply(dir: &Path, nested: bool) -> usize {
++    std::fs::write(dir.join("source.png"), gradient_checker_png()).unwrap();
++    let mut worker = Worker::start(dir, MAX_NATIVE_BYTES);
++    worker.ok(json!({"command":"begin","documentName":"own gradient checker"}));
++    worker.step(json!({"_obj":"newPlacedLayer"}));
++    let document = worker.step(json!({"_obj":"placedLayerEditContents","forceNotify":true}))["state"]["documentId"].clone();
++    for k in 0..DOT_LAYERS {
++        let layer = worker.step(json!({"_obj":"copyToLayer"}))["state"]["activeLayer"].clone();
++        worker.write(&document, &layer, &dots(100 + k as u32));
++    }
++    if nested {
++        worker.step(json!({"_obj":"newPlacedLayer"}));
++    }
++    worker.step(json!({"_obj":"save"}));
++    worker.step(json!({"_obj":"close"}));
++    worker.step(set_settings("First"));
++    let reply = worker.send(json!({"command":"finish","preferLayeredResult":true}));
++    native_bytes(&reply);
++    reply["result"]["value"]["resultLayerIndex"].as_u64().unwrap() as usize
++}
++
++/// The same Apply `steps` from the host's PSD history export of the first result and, for
++/// reference, from the native result itself. Returns both finish replies and delivered documents.
++struct Restored {
++    from_psd: (Value, Option<Document>),
++    from_native: (Value, Document),
++}
++
++fn apply_after_restore(first: &Path, index: usize, budget_over_native: impl Fn(usize) -> usize, steps: impl Fn(&mut Worker)) -> Restored {
++    let run = |source: &str, bytes: &[u8], source_index: usize, budget: usize| {
++        let dir = tempfile::tempdir().unwrap();
++        std::fs::write(dir.path().join(source), bytes).unwrap();
++        let mut worker = Worker::start(dir.path(), budget);
++        worker.ok(json!({"command":"begin","documentName":"own gradient checker","sourceLayerIndex":source_index}));
++        steps(&mut worker);
++        worker.step(set_settings("Restored"));
++        let reply = worker.send(json!({"command":"finish","preferLayeredResult":true}));
++        drop(worker);
++        let delivered = std::fs::read(dir.path().join("result.pcraft")).ok().map(|bytes| (*open(&bytes, "pcraft").active().unwrap().doc).clone());
++        if reply["ok"] != true {
++            assert_eq!(names(dir.path()), [source], "a refused Apply writes nothing");
++            assert_eq!(std::fs::read(dir.path().join(source)).unwrap(), bytes, "a refused Apply leaves its source as it was");
++        }
++        (reply, delivered)
++    };
++    let native_source = std::fs::read(first.join("result.pcraft")).unwrap();
++    let (reply, doc) = run("source.pcraft", &native_source, index, MAX_NATIVE_BYTES);
++    let budget = budget_over_native(native_bytes(&reply));
++    let psd = history_export(&first.join("result.pcraft"), index);
++    Restored { from_psd: run("source.psd", &psd, 0, budget), from_native: (reply, doc.unwrap()) }
++}
++
++/// The top-most Smart Object among `state`'s rows.
++fn top_smart_object(state: &Value) -> Value {
++    state["layers"].as_array().unwrap().iter().find(|row| row["kind"] == "Smart Object").expect("a Smart Object in the contents")["id"].clone()
++}
++
++/// Restored from PSD, the contents' nested Smart Object links to its own file in the contents' PSD
++/// blocks. Editing it gives it new embedded bytes and leaves that file unused; saving the contents
++/// must not keep it inside their new embedded bytes, where the transfer cannot see it. The result
++/// is then as large as the same Apply from the native version, with the same layers and pixels at
++/// every level. Before the fix the old file stayed and this Apply was refused within the budget.
++#[test]
++fn editing_a_nested_smart_object_after_a_psd_restore_keeps_only_the_files_in_use() {
++    let first = tempfile::tempdir().unwrap();
++    let index = first_apply(first.path(), true);
++    let restored = apply_after_restore(
++        first.path(),
++        index,
++        |native| native + native / 10,
++        |worker| {
++            let contents = worker.step(json!({"_obj":"placedLayerEditContents","forceNotify":true}))["state"].clone();
++            worker.step(json!({"_obj":"select","_target":[{"_ref":"layer","_id":top_smart_object(&contents)}]}));
++            let nested = worker.step(json!({"_obj":"placedLayerEditContents","forceNotify":true}))["state"].clone();
++            let layer = nested["layers"].as_array().unwrap().last().unwrap()["id"].clone();
++            worker.write(&nested["documentId"], &layer, &dots(900));
++            for _ in 0..2 {
++                worker.step(json!({"_obj":"save"}));
++                worker.step(json!({"_obj":"close"}));
++            }
++        },
++    );
++    let (reply, delivered) = restored.from_psd;
++    native_bytes(&reply);
++    let (from_psd, from_native) = (tree(&delivered.unwrap()), tree(&restored.from_native.1));
++    assert_eq!(from_psd.unused_link_bytes, 0, "no unused file is kept at any level");
++    assert!(from_psd.layers.iter().any(|(depth, _, _, pixels)| *depth == 2 && pixels.as_deref() == Some(dots(900).as_slice())), "the nested edit is kept");
++    assert!(from_psd.layers == from_native.layers, "the same layers and pixels at every level as from the native version");
++}
++
++/// Restored from PSD, Convert to Layers unpacks the contents (their nested Smart Object becomes
++/// embedded) and Convert to Smart Object wraps the unpacked group again. The new contents must not
++/// take the document's old PSD file of the unpacked Smart Object along: no layer uses it any more.
++/// The nested Smart Object that nothing edited keeps its contents as the PSD export wrote them
++/// (PSB), which is larger than the native form; the old file alone nearly doubled the result.
++#[test]
++fn rewrapping_unpacked_contents_after_a_psd_restore_keeps_only_the_files_in_use() {
++    let first = tempfile::tempdir().unwrap();
++    let index = first_apply(first.path(), true);
++    let restored = apply_after_restore(
++        first.path(),
++        index,
++        |native| native + native / 2,
++        |worker| {
++            worker.step(json!({"_obj":"placedLayerConvertToLayers"}));
++            worker.step(json!({"_obj":"newPlacedLayer"}));
++        },
++    );
++    let (reply, delivered) = restored.from_psd;
++    native_bytes(&reply);
++    let (from_psd, from_native) = (tree(&delivered.unwrap()), tree(&restored.from_native.1));
++    assert_eq!(from_psd.unused_link_bytes, 0, "no unused file is kept at any level");
++    assert!(from_psd.layers.iter().any(|(depth, kind, _, _)| *depth == 1 && *kind == "Smart Object"), "the nested Smart Object stays one");
++    assert!(from_psd.layers == from_native.layers, "the same layers and pixels at every level as from the native version");
++}
++
++/// Wrapping a restored Smart Object that nothing edited keeps it linked to its PSD file: that file
++/// moves into the new contents with it, and it still opens with the same layers and pixels.
++#[test]
++fn wrapping_an_unedited_restored_smart_object_keeps_the_file_it_uses() {
++    let first = tempfile::tempdir().unwrap();
++    let index = first_apply(first.path(), false);
++    let restored = apply_after_restore(first.path(), index, |_| MAX_NATIVE_BYTES, |worker| {
++        worker.step(json!({"_obj":"newPlacedLayer"}));
++    });
++    let (reply, delivered) = restored.from_psd;
++    native_bytes(&reply);
++    let (from_psd, from_native) = (tree(&delivered.unwrap()), tree(&restored.from_native.1));
++    assert!(from_psd.used_links > 0 && from_psd.unused_link_bytes == 0, "{from_psd:?}");
++    assert!(from_psd.layers.iter().filter(|(depth, _, _, pixels)| *depth == 2 && pixels.is_some()).count() == DOT_LAYERS + 1);
++    assert!(from_psd.layers == from_native.layers, "the same layers and pixels at every level as from the native version");
 +}
 diff --git a/apps/photocraft/src/actionjson/mapper.rs b/apps/photocraft/src/actionjson/mapper.rs
 new file mode 100644
@@ -4052,10 +4257,10 @@ index 0000000..7e2192e
 +}
 diff --git a/apps/photocraft/src/actionjson/transfer.rs b/apps/photocraft/src/actionjson/transfer.rs
 new file mode 100644
-index 0000000..7a92208
+index 0000000..7206c32
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/transfer.rs
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,51 @@
 +//! The document a layered result transfers to the host.
 +//!
 +//! A source the host exported as PSD (after Undo or Redo it re-exports the restored Smart
@@ -4064,12 +4269,11 @@ index 0000000..7a92208
 +//! Saving edited contents gives the Smart Object new embedded bytes, but the old file stays in
 +//! those blocks although no layer refers to it. A PSD save drops such files; a native transfer
 +//! kept them, and the next Apply's result carried the whole previous source a second time.
++//! Contents documents nested inside embedded bytes are not reachable from here; the same rule
++//! applies to them when they are encoded (`smart_cmds::encode_source`).
 +
-+use photocraft_doc::{Document, LayerContent, SmartSource};
-+use std::{borrow::Cow, collections::HashSet, sync::Arc};
-+
-+/// The global blocks that hold placed layers' files, keyed by each file's unique id.
-+const LINK_KEYS: [&[u8; 4]; 4] = [b"lnk2", b"lnk3", b"lnkD", b"lnkE"];
++use photocraft_doc::Document;
++use std::borrow::Cow;
 +
 +fn too_large(detail: String) -> String {
 +    format!("layered result too large: {detail}. No result has been applied")
@@ -4104,48 +4308,9 @@ index 0000000..7a92208
 +}
 +
 +/// `doc` without the preserved linked-layer files that no layer refers to, by the same rule as a
-+/// PSD save. Every file is kept when a placed layer has a record that does not name its file in
-+/// a form we read, and so are records without a readable id. Borrowed when nothing changes.
++/// PSD save ([`photocraft_io::linked::without_unreferenced_files`]). Borrowed when nothing changes.
 +pub(super) fn without_unreferenced_links(doc: &Document) -> Cow<'_, Document> {
-+    let blocks = &doc.metadata.psd_global_blocks;
-+    if !blocks.iter().any(|(_, key, _)| LINK_KEYS.contains(&key)) {
-+        return Cow::Borrowed(doc);
-+    }
-+    let mut used = HashSet::<String>::new();
-+    for (_, _, layer) in doc.walk() {
-+        let LayerContent::Smart(smart) = &layer.content else { continue };
-+        if let SmartSource::Linked { path } = &smart.source {
-+            used.insert(path.clone());
-+        }
-+        if let Some(record) = &smart.psd_raw {
-+            let Some(placed) = photocraft_io::smart_map::parse_sold(record) else { return Cow::Borrowed(doc) };
-+            used.insert(placed.idnt);
-+        }
-+    }
-+    let keep = |id: &str| used.contains(id);
-+    let mut kept = Vec::with_capacity(blocks.len());
-+    let mut changed = false;
-+    for (signature, key, data) in blocks {
-+        if !LINK_KEYS.contains(&key) {
-+            kept.push((*signature, *key, data.clone()));
-+            continue;
-+        }
-+        match photocraft_io::linked::rebuild_block(data, &keep, &[]) {
-+            None => kept.push((*signature, *key, data.clone())),
-+            Some(rest) => {
-+                changed = true;
-+                if !rest.is_empty() {
-+                    kept.push((*signature, *key, Arc::new(rest)));
-+                }
-+            }
-+        }
-+    }
-+    if !changed {
-+        return Cow::Borrowed(doc);
-+    }
-+    let mut pruned = doc.clone();
-+    pruned.metadata.psd_global_blocks = kept;
-+    Cow::Owned(pruned)
++    photocraft_io::linked::without_unreferenced_files(doc)
 +}
 diff --git a/apps/photocraft/src/external_svg.rs b/apps/photocraft/src/external_svg.rs
 index 32d76f5..f223c4f 100644
@@ -5200,10 +5365,22 @@ index ebb5d0a..b848d8e 100644
 +}
 +
 diff --git a/crates/engine-core/src/cmd/smart_cmds.rs b/crates/engine-core/src/cmd/smart_cmds.rs
-index e59f980..9d4cad0 100644
+index e59f980..5365dcd 100644
 --- a/crates/engine-core/src/cmd/smart_cmds.rs
 +++ b/crates/engine-core/src/cmd/smart_cmds.rs
-@@ -250,0 +251 @@ pub(crate) use source::{restore_unrendered, take_caches};
+@@ -59,0 +60,7 @@ fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
++///
++/// Contents opened from a PSD or PSB keep its embedded files in their preserved global blocks.
++/// Once a Smart Object inside them is edited, converted or removed, or when layers moved into
++/// new contents bring their document's whole set of files, some of those files are used by no
++/// layer of these contents. They are left out as a PSD save leaves them out
++/// ([`photocraft_io::linked::without_unreferenced_files`]); otherwise they would stay inside the
++/// new embedded bytes, where no later save of the outer document can see or drop them.
+@@ -61 +68,2 @@ pub fn encode_source(doc: &Document) -> Result<Vec<u8>> {
+-    photocraft_format::save_to_bytes(doc, &Default::default()).map_err(|e| other(format!("can't encode smart object contents: {e}")))
++    let doc = photocraft_io::linked::without_unreferenced_files(doc);
++    photocraft_format::save_to_bytes(&doc, &Default::default()).map_err(|e| other(format!("can't encode smart object contents: {e}")))
+@@ -250,0 +259 @@ pub(crate) use source::{restore_unrendered, take_caches};
 +pub(crate) use unpack::embed_psd_smart_sources;
 diff --git a/crates/engine-core/src/cmd/smart_cmds/tests.rs b/crates/engine-core/src/cmd/smart_cmds/tests.rs
 index 0c89966..a318ee6 100644
@@ -7682,6 +7859,68 @@ index 20443a1..1c20442 100644
 +        buffer.try_reserve_exact(bytes).map_err(|_| FormatError::LimitExceeded(format!("not enough memory for a {bytes}-byte ZIP bundle")))?;
 +        Ok(Self { archive: craft_zip::Writer::to_writer(std::io::Cursor::new(buffer)) })
 +    }
++
+diff --git a/crates/io/src/linked.rs b/crates/io/src/linked.rs
+index 40136e3..90259d6 100644
+--- a/crates/io/src/linked.rs
++++ b/crates/io/src/linked.rs
+@@ -12 +12,2 @@
+-use photocraft_doc::Metadata;
++use photocraft_doc::{Document, LayerContent, Metadata, SmartSource};
++use std::{borrow::Cow, collections::HashSet, sync::Arc};
+@@ -227,0 +229,53 @@ pub(crate) fn copy_item(data: &[u8], uuid: &str, new_uuid: &str) -> Option<Vec<u
++/// The global blocks that hold placed layers' files, keyed by each file's unique id.
++const LINK_KEYS: [&[u8; 4]; 4] = [b"lnk2", b"lnk3", b"lnkD", b"lnkE"];
++
++/// `doc` without the preserved linked-layer files that none of its own layers refers to, by the
++/// same rule as a PSD save: a file stays while a Smart Object of this document links to it or its
++/// placed-layer record (`SoLd`) names it. Every file is kept when a placed record can't be read
++/// (it might name any of them), and so are records without a readable id. Other global blocks
++/// stay as they are. Borrowed when nothing changes.
++///
++/// Files are looked up per document: a nested Smart Object's file lives in the global blocks of
++/// the contents document that holds it, so this only reads `doc`'s own layers.
++pub fn without_unreferenced_files(doc: &Document) -> Cow<'_, Document> {
++    let blocks = &doc.metadata.psd_global_blocks;
++    if !blocks.iter().any(|(_, key, _)| LINK_KEYS.contains(&key)) {
++        return Cow::Borrowed(doc);
++    }
++    let mut used = HashSet::<String>::new();
++    for (_, _, layer) in doc.walk() {
++        let LayerContent::Smart(smart) = &layer.content else { continue };
++        if let SmartSource::Linked { path } = &smart.source {
++            used.insert(path.clone());
++        }
++        if let Some(record) = &smart.psd_raw {
++            let Some(placed) = crate::smart_map::parse_sold(record) else { return Cow::Borrowed(doc) };
++            used.insert(placed.idnt);
++        }
++    }
++    let keep = |id: &str| used.contains(id);
++    let mut kept = Vec::with_capacity(blocks.len());
++    let mut changed = false;
++    for (signature, key, data) in blocks {
++        if !LINK_KEYS.contains(&key) {
++            kept.push((*signature, *key, data.clone()));
++            continue;
++        }
++        match rebuild_block(data, &keep, &[]) {
++            None => kept.push((*signature, *key, data.clone())),
++            Some(rest) => {
++                changed = true;
++                if !rest.is_empty() {
++                    kept.push((*signature, *key, Arc::new(rest)));
++                }
++            }
++        }
++    }
++    if !changed {
++        return Cow::Borrowed(doc);
++    }
++    let mut pruned = doc.clone();
++    pruned.metadata.psd_global_blocks = kept;
++    Cow::Owned(pruned)
++}
 +
 diff --git a/crates/io/src/pixels.rs b/crates/io/src/pixels.rs
 index 5a3a5c4..619919f 100644

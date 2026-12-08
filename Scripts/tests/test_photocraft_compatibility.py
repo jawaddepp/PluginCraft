@@ -170,19 +170,23 @@ class CompatibilityTests(unittest.TestCase):
 
     def test_worker_gate_refuses_empty_or_ignored_test_runs(self):
         log = self.root / "worker.log"
-        log.write_text("running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out;\n")
-        with self.assertRaises(compatibility.QualificationError):
-            compatibility.worker_test_count(log)
-        log.write_text("test result: ok. 46 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n")
-        with self.assertRaises(compatibility.QualificationError):
-            compatibility.worker_test_count(log)
-        log.write_text("test result: ok. 47 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out;\n")
-        with self.assertRaises(compatibility.QualificationError):
-            compatibility.worker_test_count(log)
-        log.write_text("test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n")
-        self.assertEqual(compatibility.worker_test_count(log), 47)
-        log.write_text("test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n")
-        self.assertGreater(compatibility.worker_test_count(log), 47)
+        names = ("editing_a_nested_smart_object_after_a_psd_restore_keeps_only_the_files_in_use",
+                 "rewrapping_unpacked_contents_after_a_psd_restore_keeps_only_the_files_in_use",
+                 "wrapping_an_unedited_restored_smart_object_keeps_the_file_it_uses")
+        lines = "".join(f"test actionjson::layered_transfer_tests::{name} ... ok\n" for name in names)
+        passing = lines + "test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out;\n"
+        for invalid in (passing.replace("50 passed", "0 passed"),
+                        passing.replace("50 passed", "47 passed"),
+                        passing.replace("50 passed", "49 passed"),
+                        passing.replace("0 ignored", "1 ignored"),
+                        *(passing.replace(line + "\n", "") for line in lines.splitlines())):
+            log.write_text(invalid)
+            with self.assertRaises(compatibility.QualificationError):
+                compatibility.worker_test_count(log)
+        log.write_text(passing)
+        self.assertEqual(compatibility.worker_test_count(log), 50)
+        log.write_text(passing.replace("50 passed", "51 passed"))
+        self.assertGreater(compatibility.worker_test_count(log), 50)
 
     def test_history_gate_requires_both_stamp_regressions_and_no_ignored_tests(self):
         log = self.root / "history.log"
@@ -215,7 +219,7 @@ class CompatibilityTests(unittest.TestCase):
         for name in names:
             (output / name).write_bytes(b"Own publication inventory fixture: " + name.encode())
         report = {"schema": 1, "status": "qualified", "candidate": candidate, "passedGates": sorted(compatibility.REQUIRED_GATES),
-                  "nativeCliPresent": True, "workerTestCount": 47, "historyVersionTestCount": 14,
+                  "nativeCliPresent": True, "workerTestCount": 50, "historyVersionTestCount": 14,
                   "artifacts": [{"name": name, "size": (output / name).stat().st_size, "sha256": compatibility.sha256(output / name)} for name in names]}
         self.write_report(output, report)
         return output, report, commit
@@ -248,6 +252,13 @@ class CompatibilityTests(unittest.TestCase):
                 with self.assertRaisesRegex(compatibility.QualificationError, "gates did not all"):
                     compatibility.publication_files(output, commit)
         report["passedGates"] = sorted(compatibility.REQUIRED_GATES)
+        for count in (0, 47, 49):
+            with self.subTest(workerTestCount=count):
+                report["workerTestCount"] = count
+                self.write_report(output, report)
+                with self.assertRaisesRegex(compatibility.QualificationError, "gates did not all"):
+                    compatibility.publication_files(output, commit)
+        report["workerTestCount"] = 50
         for count in (0, 13):
             with self.subTest(historyVersionTestCount=count):
                 report["historyVersionTestCount"] = count

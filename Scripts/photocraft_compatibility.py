@@ -483,9 +483,15 @@ def worker_transport(executable: Path, work: Path, gates: Gates) -> None:
 
 
 def worker_test_count(log: Path) -> int:
-    results = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", log.read_text())
-    require(len(results) == 1 and int(results[0][0]) >= 47 and results[0][1:] == ("0", "0"),
-            "The full worker module must run at least its 47 reviewed tests with no failures or ignored tests.")
+    text = log.read_text()
+    results = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", text)
+    require(len(results) == 1 and int(results[0][0]) >= 50 and results[0][1:] == ("0", "0"),
+            "The full worker module must run at least its 50 reviewed tests with no failures or ignored tests.")
+    for name in ("editing_a_nested_smart_object_after_a_psd_restore_keeps_only_the_files_in_use",
+                 "rewrapping_unpacked_contents_after_a_psd_restore_keeps_only_the_files_in_use",
+                 "wrapping_an_unedited_restored_smart_object_keeps_the_file_it_uses"):
+        require(re.search(r"^test actionjson::layered_transfer_tests::" + name + r" \.\.\. ok$", text, re.MULTILINE) is not None,
+                "The nested-transfer regressions and referenced-source control must all run and pass.")
     return int(results[0][0])
 
 
@@ -682,7 +688,7 @@ def publication_files(output: Path, expected_commit: str) -> tuple[dict, list[Pa
             "Publication requires a qualified artifact from this exact PluginCraft source commit.")
     candidate = report["candidate"]
     validate_candidate(candidate)
-    require(REQUIRED_GATES.issubset(report.get("passedGates", [])) and report.get("workerTestCount", 0) >= 47
+    require(REQUIRED_GATES.issubset(report.get("passedGates", [])) and report.get("workerTestCount", 0) >= 50
             and report.get("historyVersionTestCount", 0) >= 14
             and report.get("nativeCliPresent") is True, "The required compatibility gates did not all complete.")
     names = set()
