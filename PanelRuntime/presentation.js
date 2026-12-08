@@ -305,7 +305,7 @@
     }
 
     let actionError;
-    globalThis.pluginCraftShowActionError = (title, message) => {
+    function showActionNotice(title, message, status = false) {
         actionError?.remove();
         const notice = document.createElement('div');
         notice.style.cssText = 'position:fixed;inset:8px 8px auto;z-index:2147483647;';
@@ -339,14 +339,24 @@
             <section role="alert"><strong></strong><p></p><button type="button">Dismiss</button></section>
         `;
         root.querySelector('strong').textContent = title;
-        root.querySelector('p').textContent = message;
+        root.querySelector('strong').hidden = status;
+        root.querySelector('p').textContent = status ? '' : message;
+        if (status) {
+            root.querySelector('section').setAttribute('role', 'status');
+            root.querySelector('section').setAttribute('aria-live', 'polite');
+        }
         root.querySelector('button').addEventListener('click', () => {
             notice.remove();
             if (actionError === notice) actionError = null;
         });
         document.body.append(notice);
         actionError = notice;
-    };
+        if (status) setTimeout(() => {
+            if (actionError === notice) root.querySelector('p').textContent = message;
+        }, 50);
+    }
+    globalThis.pluginCraftShowActionError = (title, message) => showActionNotice(title, message);
+    globalThis.pluginCraftShowActionStatus = message => showActionNotice('', message, true);
     globalThis.pluginCraftClearActionError = () => {
         actionError?.remove();
         actionError = null;

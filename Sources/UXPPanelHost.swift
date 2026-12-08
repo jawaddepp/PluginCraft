@@ -12,6 +12,7 @@ struct PanelActionNoticeState {
         case ignore
         case clear
         case show(String)
+        case status(String)
     }
 
     private var owner: Int64?
@@ -22,16 +23,27 @@ struct PanelActionNoticeState {
         guard let rawOwner = parameters["transaction"], case .integer(let owner) = try JSONValue(shallow: rawOwner),
               owner > 0, owner <= 9_007_199_254_740_991,
               let phase = parameters["phase"] as? String,
-              parameters.keys.allSatisfy({ ["transaction", "phase", "message"].contains($0) }) else {
+              parameters.keys.allSatisfy({ ["transaction", "phase", "message", "reason"].contains($0) }) else {
             throw PanelError("Invalid panel operation notice.")
         }
         switch phase {
         case "begin", "succeeded":
-            guard parameters["message"] == nil else { throw PanelError("Invalid panel operation notice.") }
+            guard parameters["message"] == nil, parameters["reason"] == nil else { throw PanelError("Invalid panel operation notice.") }
             return phase == "begin" ? begin(owner) : succeed(owner)
+        case "cancelled":
+            guard parameters["message"] == nil, let reason = parameters["reason"] as? String,
+                  ["historyChanged", "userCancelled"].contains(reason) else {
+                throw PanelError("Invalid panel cancellation notice.")
+            }
+            guard self.owner == owner, !ended else { return .ignore }
+            ended = true
+            // A cancellation must never replace a native failure already shown by this operation.
+            guard firstFailure == nil else { return .ignore }
+            return reason == "historyChanged"
+                ? .status("PhotoCraft history was restored. Choose the preset again.") : .clear
         case "failed":
             guard let message = parameters["message"] as? String, !message.isEmpty,
-                  message.utf8.count <= 2 * 1_024, message.utf16.count <= 480 else {
+                  message.utf8.count <= 2 * 1_024, message.utf16.count <= 480, parameters["reason"] == nil else {
                 throw PanelError("Invalid panel operation failure notice.")
             }
             return fail(owner, message: message)
@@ -268,6 +280,12 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     /// report it instead of a closed workspace, and show no further notice.
     private var actionFailure: String?
     private var actionNotice = PanelActionNoticeState()
+    /// The running operation shown next to the pointer while it is over the window the panel works in.
+    private var busyActivity = PanelBusyActivity()
+    private var busyPointer: PanelBusyPointer?
+    /// The color choice a panel's showColorPicker is waiting for, if any.
+    private var colorPicker: PanelColorPicker?
+    private var colorPickerEpoch = 0
     private var actionInFlight = false
     private var actionHasMutation = false
     private var pendingPlacement: NativeActionWorkspace.Asset?
@@ -279,6 +297,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private var historySyncInFlight = false
     private var pendingFinish: Result<Data?, Error>?
     private var finished = false
+    private var navigationPending = false
 
     init(panel: CCXPackage.Panel, image: UXPPixels, resolution: Double? = nil, document: UXPPanelHost.DocumentInfo? = nil,
          sourceContext: (label: String, help: String)? = nil, editorWindowNumber: Int? = nil,
@@ -371,7 +390,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                                    assetDownloadURL: PanelNetworkPolicy.assetDownloadURL(packageID: panel.id))
         let json = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
         controller.addUserScript(WKUserScript(source: "globalThis.pluginCraftConfig = \(json);", injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        var resources = ["presentation", "bootstrap", "photoshop", "uxp", "remote-webview", "catalog-download"]
+        var resources = ["presentation", "bootstrap", "color-picker", "photoshop", "uxp", "remote-webview", "catalog-download"]
         // This package expects the UXP host to register these widgets. Other panels
         // may register their own Spectrum Web Components after navigation starts.
         if panel.id == "df770c28" {
@@ -435,6 +454,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             window.delegate = self
             window.isReleasedWhenClosed = false
             self.window = window
+            busyPointer = PanelBusyPointer(host: window, announcement: "\(panel.name) is processing")
             window.center()
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
@@ -494,6 +514,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             editor?.makeKeyAndOrderFront(nil)
             webView?.load(URLRequest(url: url))
         }, onVisibilityChange: { [weak self] visible in
+            if !visible { self?.cancelColorPicker() }
             self?.desiredVisibility = visible
             self?.syncPanelVisibility()
         }) { [weak self] in
@@ -501,6 +522,7 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         }
         dock.attach(to: content)
         embeddedView = dock
+        busyPointer = PanelBusyPointer(host: editor, announcement: "\(panel.name) is processing")
         NotificationCenter.default.addObserver(self, selector: #selector(editorWillClose),
                                                name: NSWindow.willCloseNotification, object: editor)
         if synchronizeHistory != nil {
@@ -616,6 +638,10 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     private func end(_ outcome: Result<Data?, Error>, close: Bool = true) {
         guard !finished else { return }
         finished = true
+        busyPointer?.stop()
+        busyPointer = nil
+        cancelColorPicker()
+        colorPicker = nil
         NotificationCenter.default.removeObserver(self)
         if let webView, loadedNavigation != nil {
             // Give teardown hooks a chance to run without waiting for plugin callbacks on close.
@@ -656,14 +682,26 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        navigationPending = true
+        cancelColorPicker()
         remoteWebViews?.reset()
         clearActionWorkspace()
         actionNotice = PanelActionNoticeState()
+        busyActivity.reset()
+        updateBusyPointer()
         loadedNavigation = nil
         deliveredVisibility = nil
         visibilityInFlight = false
         setPanelMenuAvailable(false)
         cancelNetworkTasks()
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        // The old page can send notices during provisional loading. New-page owners restart at 1.
+        actionNotice = PanelActionNoticeState()
+        busyActivity.reset()
+        navigationPending = false
+        updateBusyPointer()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -737,10 +775,52 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             synchronizeEditorHistory(replyHandler)
             return
         }
+        if operation == PanelColorPickerRequest.operation {
+            chooseColor(parameters, replyHandler: replyHandler)
+            return
+        }
         do {
             let answer = try handle(operation, parameters: parameters)
             replyHandler(answer, nil)
         } catch { replyHandler(nil, error.localizedDescription) }
+    }
+
+    /// Shows the color chooser for a panel's showColorPicker on the window that hosts the panel and
+    /// replies once: chosen, or cancelled (Cancel, Escape, hiding or closing the panel, navigation,
+    /// or the host window closing). It changes no document, history or editor color, and hides the
+    /// busy pointer while the user chooses.
+    private func chooseColor(_ parameters: [String: Any], replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
+        let request: PanelColorPickerRequest
+        do { request = try PanelColorPickerRequest(parameters) }
+        catch { replyHandler(nil, error.localizedDescription); return }
+        guard let host = embeddedView?.window ?? window, desiredVisibility else {
+            replyHandler(PanelColorPickerOutcome.cancelled.reply(id: request.id), nil)
+            return
+        }
+        let picker = colorPicker ?? PanelColorPicker()
+        colorPicker = picker
+        let epoch = colorPickerEpoch
+        let suspension = suspendBusyPointer()
+        Task { @MainActor in
+            // Closing, hiding or navigating may happen before this task gets its first turn.
+            guard !finished, desiredVisibility, colorPicker === picker, colorPickerEpoch == epoch,
+                  host.isVisible else {
+                suspension?.end()
+                replyHandler(PanelColorPickerOutcome.cancelled.reply(id: request.id), nil)
+                return
+            }
+            let result = await picker.choose(request, attachedTo: host, title: panel.name)
+            suspension?.end()
+            switch result {
+            case .success(let outcome): replyHandler(outcome.reply(id: request.id), nil)
+            case .failure(let error): replyHandler(nil, error.localizedDescription)
+            }
+        }
+    }
+
+    private func cancelColorPicker() {
+        colorPickerEpoch += 1
+        colorPicker?.cancel()
     }
 
     /// Reports whether the editor's document returned to a version this session delivered, and
@@ -756,10 +836,12 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
             return
         }
         historySyncInFlight = true
+        updateBusyPointer()
         DispatchQueue.global(qos: .userInitiated).async {
             let outcome = Result { try synchronizeHistory() }
             DispatchQueue.main.async {
                 self.historySyncInFlight = false
+                self.updateBusyPointer()
                 guard !self.finished else {
                     replyHandler(nil, "The panel was closed.")
                     return
@@ -1109,10 +1191,24 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
     }
 
     private func showActionFailure(_ message: String, title: String? = nil) {
+        // Stop the current busy feedback before the SDK observes this native failure.
+        busyActivity.nativeFailure()
+        updateBusyPointer()
         let message = actionNotice.nativeFailure(String(message.prefix(480)))
         webView?.callAsyncJavaScript("globalThis.pluginCraftShowActionError(title, message)",
             arguments: ["title": title ?? "\(panel.name) could not finish Apply", "message": message],
             in: nil, in: .page, completionHandler: nil)
+    }
+
+    private func updateBusyPointer() {
+        busyPointer?.setBusy(!finished && (busyActivity.running || historySyncInFlight))
+    }
+
+    /// Hides the busy spinner while the host waits for the user, such as a picker or dialog the panel
+    /// opened during its operation (sheets and modal windows hide it already). End the token when the
+    /// wait ends; ending it again, or after the panel closed, does nothing.
+    private func suspendBusyPointer() -> PanelBusyPointer.Suspension? {
+        busyPointer?.suspend()
     }
 
     private func clearActionFailure() {
@@ -1149,11 +1245,20 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
         case "remoteWebView": return try remoteWebViews?.handle(p) ?? false
         case "actionWorkspacePixels": return try workspacePixels(p)
         case "actionRuntime":
+            guard !navigationPending else { return false }
             let update = try actionNotice.receive(p)
+            // `receive` validated the owner and phase.
+            if let owner = (p["transaction"] as? NSNumber)?.int64Value, let phase = p["phase"] as? String {
+                busyActivity.receive(phase: phase, owner: owner)
+                updateBusyPointer()
+            }
             switch update {
             case .ignore: return false
             case .clear: clearActionFailure()
             case .show(let message): showActionFailure(message)
+            case .status(let message):
+                webView?.callAsyncJavaScript("globalThis.pluginCraftShowActionStatus(message)",
+                    arguments: ["message": message], in: nil, in: .page, completionHandler: nil)
             }
             return true
         case "stackedPanelLayout":

@@ -43,6 +43,7 @@ REQUIRED_GATES = {
     "reviewed-patch-apply", "reviewed-patch-reverse-check", "parity-forward", "parity-reverse",
     "helper-tests", "resolver-tests", "swift-host-typecheck", "editor-dock-key-tests", "history-sync-smoke", "history-version-tests", "history-version-test-count", "worker-tests", "worker-test-count",
     "panelactions", "panelnativeactions", "panelactionordering", "paneldownloadbridge", "panelstorageurl", "panelkeyboardshortcuts",
+    "panelcolorpicker", "panelcolorpickerintegration", "panel-feedback-logic",
     "ccx-smoke", "uxp-smoke", "panel-smoke", "native-release-build", "native-cli-build",
     "candidate-signature", "native-history-sync", "actual-worker-native-and-psd-reapply", "official-developer-id", "official-arm64", "patcher-build", "payload-format-smoke",
     "patcher-package", "inplace-and-native-bridge", "official-stock-still-signed", "patcher-archive-parity",
@@ -485,13 +486,27 @@ def worker_transport(executable: Path, work: Path, gates: Gates) -> None:
 def worker_test_count(log: Path) -> int:
     text = log.read_text()
     results = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", text)
-    require(len(results) == 1 and int(results[0][0]) >= 50 and results[0][1:] == ("0", "0"),
-            "The full worker module must run at least its 50 reviewed tests with no failures or ignored tests.")
+    require(len(results) == 1 and int(results[0][0]) >= 57 and results[0][1:] == ("0", "0"),
+            "The full worker module must run at least its 57 reviewed tests with no failures or ignored tests.")
     for name in ("editing_a_nested_smart_object_after_a_psd_restore_keeps_only_the_files_in_use",
                  "rewrapping_unpacked_contents_after_a_psd_restore_keeps_only_the_files_in_use",
                  "wrapping_an_unedited_restored_smart_object_keeps_the_file_it_uses"):
         require(re.search(r"^test actionjson::layered_transfer_tests::" + name + r" \.\.\. ok$", text, re.MULTILINE) is not None,
                 "The nested-transfer regressions and referenced-source control must all run and pass.")
+    for module, names in (
+        ("adjust::group_offset_tests", (
+            "offset_on_an_unpacked_group_shifts_its_layer_and_keeps_the_group_mask_in_place",
+            "group_offset_reaches_every_nested_pixel_layer_and_smart_object_in_one_undoable_edit",
+            "group_offset_on_an_empty_or_uniform_group_succeeds_without_an_edit",
+            "group_offset_refuses_without_a_partial_edit_when_any_layer_cannot_be_offset",
+            "worker_offsets_the_group_an_unpacked_masked_source_leaves_active")),
+        ("mapper::tests", (
+            "unsupported_action_diagnostics_stay_bounded_and_never_echo_unrecognized_text",
+            "unsupported_actions_name_the_refused_action_field_or_mode_without_descriptor_values")),
+    ):
+        for name in names:
+            require(re.search(r"^test actionjson::" + module + "::" + name + r" \.\.\. ok$", text, re.MULTILINE) is not None,
+                    "The group-offset and bounded-diagnostic regressions must all run and pass.")
     return int(results[0][0])
 
 
@@ -603,8 +618,9 @@ def qualify(root: Path, candidate_path: Path, work: Path, output: Path) -> dict:
     gates.run("rust-toolchain", ["rustc", "--version"], env=env)
     gates.run("node-toolchain", ["node", "--version"])
     gates.run("helper-tests", [sys.executable, "-m", "unittest", "discover", "-s", "Scripts/tests", "-v"], cwd=root)
-    for suite in ("PanelActions", "PanelNativeActions", "PanelActionOrdering", "PanelDownloadBridge", "PanelStorageURL", "PanelKeyboardShortcuts"):
+    for suite in ("PanelActions", "PanelNativeActions", "PanelActionOrdering", "PanelDownloadBridge", "PanelStorageURL", "PanelKeyboardShortcuts", "PanelColorPicker", "PanelColorPickerIntegration"):
         gates.run(suite.lower(), ["node", f"Tests/{suite}.cjs"], cwd=root)
+    gates.run("panel-feedback-logic", [root / "Tests/PanelFeedbackLogic.sh"], cwd=root)
     gates.run("swift-host-typecheck", ["/usr/bin/xcrun", "swiftc", "-typecheck", "-warnings-as-errors", "-swift-version", "6", "Shared/UXPWire.swift", *sorted(root.glob("Sources/*.swift"))], cwd=root)
     gates.run("editor-dock-key-tests", [root / "Tests/EditorPanelDockKeys.sh"], cwd=root, env=env)
     gates.run("resolver-tests", [root / "Tests/PatchResolverSmoke.sh"], cwd=root, env=env)

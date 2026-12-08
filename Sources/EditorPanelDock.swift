@@ -527,3 +527,322 @@ private struct DockError: LocalizedError {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
 }
+
+/// Whether the panel's current operation is running, for the busy pointer. It follows the same
+/// owner-stamped SDK notices as `PanelActionNoticeState`: only a newer owner begins, and only the
+/// current owner's end (or a native failure, which the SDK reports later) ends it, so a late or
+/// out-of-order notice of an earlier operation never clears a newer one's busy state.
+struct PanelBusyActivity {
+    private var owner: Int64?
+    private(set) var running = false
+
+    /// A validated `actionRuntime` notice; other phases are ignored.
+    mutating func receive(phase: String, owner current: Int64) {
+        switch phase {
+        case "begin":
+            guard current > 0, owner.map({ current > $0 }) ?? true else { return }
+            owner = current
+            running = true
+        case "succeeded", "failed", "cancelled":
+            if owner == current { running = false }
+        default: break
+        }
+    }
+
+    /// A native step ended the current operation; its SDK failure notice comes after the callback unwinds.
+    mutating func nativeFailure() { running = false }
+
+    /// A new page starts with no operation.
+    mutating func reset() { self = .init() }
+}
+
+/// Shows that the panel's operation is still running, next to the pointer, while the pointer is over
+/// the window the panel works in: the editor's window (canvas and dock) or the standalone panel's own
+/// window. The system cursor stays whatever the editor or page sets; a small original spinner, drawn in
+/// code, follows the pointer in a borderless child window that takes no mouse events and never becomes
+/// key, so clicks, keys, hover and the editor's own cursor are unchanged. It appears only after
+/// `showDelay` of continuous work, so short operations do not flash, and goes away at once when the work
+/// ends, the pointer leaves the window or another window is over it, the app is inactive, the window is
+/// hidden or minimized, a sheet or modal window is open, or a `suspend()` token is held (a picker or
+/// dialog waiting for the user). With Reduce Motion the spinner stands still.
+@MainActor
+final class PanelBusyPointer {
+    nonisolated static let showDelay: TimeInterval = 0.35
+    /// A queued operation that starts this soon after the previous one ended keeps the spinner on.
+    static let continuation: TimeInterval = 0.25
+    static let announcementDelay: TimeInterval = 1
+    static let announcementInterval: TimeInterval = 10
+
+    struct Environment {
+        var now: @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+        var pointer: @MainActor () -> NSPoint = { NSEvent.mouseLocation }
+        var windowNumberAtPointer: @MainActor (NSPoint) -> Int = { NSWindow.windowNumber(at: $0, belowWindowWithWindowNumber: 0) }
+        var appActive: @MainActor () -> Bool = { NSApp.isActive }
+        var reduceMotion: @MainActor () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+        var announce: @MainActor (String, NSWindow) -> Void = { message, _ in
+            guard let app = NSApp else { return }
+            NSAccessibility.post(element: app, notification: .announcementRequested, userInfo: [
+                .announcement: message, .priority: NSAccessibilityPriorityLevel.low.rawValue,
+            ])
+        }
+    }
+
+    /// The decision for one frame, kept apart from AppKit for tests.
+    struct Conditions: Equatable {
+        var busyFor: TimeInterval?
+        var suspended = false
+        var appActive = true
+        var hostShown = true
+        var hostBlocked = false
+        var pointerOverHost = true
+
+        var showsSpinner: Bool {
+            guard let busyFor, busyFor >= PanelBusyPointer.showDelay else { return false }
+            return !suspended && appActive && hostShown && !hostBlocked && pointerOverHost
+        }
+    }
+
+    /// Held while something in the host waits for the user (a picker, a dialog); `end()` is idempotent.
+    @MainActor
+    final class Suspension {
+        fileprivate weak var pointer: PanelBusyPointer?
+        fileprivate let id: Int
+        fileprivate init(pointer: PanelBusyPointer, id: Int) {
+            self.pointer = pointer
+            self.id = id
+        }
+        func end() {
+            pointer?.endSuspension(id)
+            pointer = nil
+        }
+    }
+
+    private weak var host: NSWindow?
+    private let announcement: String
+    private let environment: Environment
+    private var busySince: TimeInterval?
+    private var continuousSince: TimeInterval?
+    private var lastBusyEnd: TimeInterval?
+    private var lastAnnouncedAt: TimeInterval?
+    private var announced = false
+    private var suspensions: Set<Int> = []
+    private var nextSuspension = 0
+    private var timer: Timer?
+    private var overlay: NSPanel?
+    private var badge: PanelBusyBadgeView?
+
+    init(host: NSWindow?, announcement: String, environment: Environment = Environment()) {
+        self.host = host
+        self.announcement = announcement
+        self.environment = environment
+    }
+
+    var isBusy: Bool { busySince != nil }
+    var isShowing: Bool { overlay?.isVisible == true }
+    var isSuspended: Bool { !suspensions.isEmpty }
+
+    func setBusy(_ busy: Bool) {
+        let now = environment.now()
+        if busy {
+            guard busySince == nil else { return }
+            let continues = lastBusyEnd.map { now - $0 < Self.continuation } ?? false
+            if !continues {
+                continuousSince = now
+                announced = false
+            }
+            busySince = continuousSince ?? now
+            startTimer()
+            tick()
+        } else {
+            guard busySince != nil else { return }
+            lastBusyEnd = now
+            busySince = nil
+            stopTimer()
+            hide()
+        }
+    }
+
+    func suspend() -> Suspension {
+        nextSuspension += 1
+        suspensions.insert(nextSuspension)
+        hide()
+        return Suspension(pointer: self, id: nextSuspension)
+    }
+
+    fileprivate func endSuspension(_ id: Int) {
+        guard suspensions.remove(id) != nil, suspensions.isEmpty, busySince != nil else { return }
+        tick()
+    }
+
+    /// The panel closed: nothing shows again.
+    func stop() {
+        setBusy(false)
+        suspensions.removeAll()
+        continuousSince = nil
+        lastBusyEnd = nil
+        lastAnnouncedAt = nil
+        announced = false
+        overlay?.close()
+        overlay = nil
+        badge = nil
+        host = nil
+    }
+
+    func conditions(at pointer: NSPoint) -> Conditions {
+        var conditions = Conditions(busyFor: busySince.map { environment.now() - $0 }, suspended: isSuspended,
+                                    appActive: environment.appActive())
+        guard let host else {
+            conditions.hostShown = false
+            return conditions
+        }
+        conditions.hostShown = host.isVisible && !host.isMiniaturized && host.occlusionState.contains(.visible)
+        conditions.hostBlocked = host.attachedSheet != nil || NSApp.modalWindow != nil
+        let hit = environment.windowNumberAtPointer(pointer)
+        let overOverlay = overlay?.isVisible == true && hit == overlay?.windowNumber
+        conditions.pointerOverHost = host.frame.contains(pointer) && (hit == host.windowNumber || overOverlay)
+        return conditions
+    }
+
+    private func startTimer() {
+        guard timer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        timer.tolerance = 0.004
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func tick() {
+        guard let busySince else { return }
+        let now = environment.now()
+        let pointer = environment.pointer()
+        let conditions = conditions(at: pointer)
+        if !announced, now - busySince >= Self.announcementDelay,
+           lastAnnouncedAt.map({ now - $0 >= Self.announcementInterval }) ?? true,
+           !conditions.suspended, conditions.appActive, conditions.hostShown, !conditions.hostBlocked, let host {
+            announced = true
+            lastAnnouncedAt = now
+            environment.announce(announcement, host)
+        }
+        guard conditions.showsSpinner, let host else {
+            hide()
+            return
+        }
+        let phase = environment.reduceMotion() ? 0 : Int(now * 12) % PanelBusyBadge.spokes
+        show(over: host, at: pointer, phase: phase)
+    }
+
+    private func show(over host: NSWindow, at pointer: NSPoint, phase: Int) {
+        guard let frame = PanelBusyBadge.frame(pointer: pointer, within: host.frame) else {
+            hide()
+            return
+        }
+        let overlay = self.overlay ?? makeOverlay()
+        badge?.phase = phase
+        let appearance = host.effectiveAppearance
+        if overlay.appearance?.name != appearance.name { overlay.appearance = appearance }
+        if overlay.frame.origin != frame.origin { overlay.setFrameOrigin(frame.origin) }
+        if overlay.parent !== host {
+            overlay.parent?.removeChildWindow(overlay)
+            overlay.level = host.level
+            host.addChildWindow(overlay, ordered: .above)
+        }
+        if !overlay.isVisible { overlay.orderFront(nil) }
+    }
+
+    private func hide() {
+        guard let overlay else { return }
+        overlay.parent?.removeChildWindow(overlay)
+        if overlay.isVisible { overlay.orderOut(nil) }
+    }
+
+    private func makeOverlay() -> NSPanel {
+        let size = PanelBusyBadge.frame(pointer: .zero).size
+        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: true)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = true
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.animationBehavior = .none
+        panel.isExcludedFromWindowsMenu = true
+        panel.collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
+        // The spinner repeats what the announcement and the panel's own state say.
+        panel.setAccessibilityElement(false)
+        let view = PanelBusyBadgeView(frame: NSRect(origin: .zero, size: size))
+        panel.contentView = view
+        overlay = panel
+        badge = view
+        return panel
+    }
+}
+
+/// An original spinner badge: spokes on a disc in the window's background and label colours, so it
+/// reads on any canvas in light and dark appearances.
+enum PanelBusyBadge {
+    static let spokes = 8
+    static let diameter: CGFloat = 22
+    /// Below and right of the pointer's hot spot, clear of the arrow's tip and outside the hot spot.
+    static let offset = CGSize(width: 13, height: 15)
+
+    /// The badge's screen frame for a pointer location in screen coordinates (origin bottom left).
+    static func frame(pointer: NSPoint) -> NSRect {
+        NSRect(x: (pointer.x + offset.width).rounded(), y: (pointer.y - offset.height - diameter).rounded(),
+               width: diameter, height: diameter)
+    }
+
+    /// Flip beside the pointer at the right/bottom edges; never draw outside the owning window.
+    static func frame(pointer: NSPoint, within host: NSRect) -> NSRect? {
+        var frame = frame(pointer: pointer)
+        if frame.maxX > host.maxX { frame.origin.x = (pointer.x - offset.width - diameter).rounded() }
+        if frame.minY < host.minY { frame.origin.y = (pointer.y + offset.height).rounded() }
+        return host.contains(frame) ? frame : nil
+    }
+
+    /// Draws with the current appearance; `phase` is the brightest spoke, moving clockwise.
+    static func draw(in rect: NSRect, phase: Int) {
+        let disc = NSBezierPath(ovalIn: rect.insetBy(dx: 1, dy: 1))
+        NSColor.windowBackgroundColor.withAlphaComponent(0.94).setFill()
+        disc.fill()
+        disc.lineWidth = 1
+        NSColor.labelColor.withAlphaComponent(0.35).setStroke()
+        disc.stroke()
+        let center = NSPoint(x: rect.midX, y: rect.midY)
+        let scale = min(rect.width, rect.height) / diameter
+        for index in 0..<spokes {
+            let age = ((phase - index) % spokes + spokes) % spokes
+            let alpha = 1 - CGFloat(age) * 0.72 / CGFloat(spokes - 1)
+            let angle = CGFloat.pi / 2 - CGFloat(index) * 2 * .pi / CGFloat(spokes)
+            let direction = CGVector(dx: cos(angle), dy: sin(angle))
+            let spoke = NSBezierPath()
+            spoke.move(to: NSPoint(x: center.x + direction.dx * 3.6 * scale, y: center.y + direction.dy * 3.6 * scale))
+            spoke.line(to: NSPoint(x: center.x + direction.dx * 7.4 * scale, y: center.y + direction.dy * 7.4 * scale))
+            spoke.lineWidth = 2.2 * scale
+            spoke.lineCapStyle = .round
+            NSColor.labelColor.withAlphaComponent(alpha).setStroke()
+            spoke.stroke()
+        }
+    }
+}
+
+@MainActor
+private final class PanelBusyBadgeView: NSView {
+    var phase = 0 {
+        didSet { if phase != oldValue { needsDisplay = true } }
+    }
+
+    override var isOpaque: Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        PanelBusyBadge.draw(in: bounds, phase: phase)
+    }
+}

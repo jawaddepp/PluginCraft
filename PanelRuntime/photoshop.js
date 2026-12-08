@@ -2,6 +2,8 @@
     'use strict';
 
     const job = globalThis.pluginCraftJob;
+    // PanelRuntime/color-picker.js loads before this file; absent, showColorPicker stays unsupported.
+    const colorPicker = globalThis.pluginCraftColorPicker;
     const { width, height } = job;
     const colorProfile = 'sRGB IEC61966-2.1';
     const documentID = 1;
@@ -32,6 +34,8 @@
     // Every top-level operation owns its workspace requests; the host ignores a request from an
     // operation that already ended (a stale completion or an old abort).
     let nextOwner = 1;
+    // Only cancellations created by this runtime change the host's failure presentation.
+    const operationCancellations = new WeakMap();
     // Independent operations run one at a time in call order: each call reserves its turn when
     // it is made (see `executeAsModal`).
     let turns = Promise.resolve();
@@ -726,6 +730,16 @@
         return workspaceResult(result, workspace, descriptor._obj, target, next);
     }
 
+    // showColorPicker waits for the user's choice in the host. It reads and writes no document,
+    // so it is not a worker step: it never marks nativeChanged, never fails the workspace, and a
+    // cancel is Adobe's -128 batchPlay element rather than an unsupported action.
+    async function showColorPicker(descriptor) {
+        const modal = transaction;
+        const result = await colorPicker.run(descriptor, { request: job.request });
+        if (modal && colorPicker.isCancellation(result)) modal.colorPickerCancelled = true;
+        return result;
+    }
+
     function actionError(error, descriptor) {
         const actionName = safeActionName(descriptor?._obj);
         const message = typeof error?.message === 'string' ? error.message : 'The Photoshop action could not run.';
@@ -771,6 +785,12 @@
                     // results keep its cause rather than report the closed workspace.
                     results.push(actionError(modal.workspaceFailure, descriptor));
                     if (options.continueOnError !== true) break;
+                    continue;
+                }
+                if (colorPicker?.matches(descriptor)) {
+                    result = await showColorPicker(descriptor);
+                    results.push(result);
+                    if (result._obj === 'error' && options.continueOnError !== true) break;
                     continue;
                 }
                 try {
@@ -1237,7 +1257,7 @@
         const preview = /(?:^|\bcanvas )preview$/i.test(name);
         transaction = { owner: nextOwner++, inputEvent, interactive: options.interactive === true, saved, reservedDestination,
             preview, releaseLayers: releasesLayerStructure(name), wrote: false,
-            suspensions: [], unsupportedAction: null,
+            suspensions: [], unsupportedAction: null, colorPickerCancelled: false,
             workspace: null, workspaceRequested: false, workspaceAttempted: false, workspaceFinished: false,
             workspaceQueue: Promise.resolve(), workspaceFailure: null, tasks: 0, busy: 0, joined: new Set() };
         const modal = transaction;
@@ -1247,6 +1267,7 @@
                 const message = typeof error?.message === 'string' ? error.message :
                     typeof error === 'string' ? error : 'The Photoshop operation could not finish.';
                 await job.request('actionRuntime', {transaction: modal.owner, phase,
+                    ...(phase === 'cancelled' ? {reason: operationCancellations.get(error)} : {}),
                     ...(phase === 'failed' ? {message: (message || 'The Photoshop operation could not finish.').slice(0, 480)} : {})});
             } catch (_) { /* Failure reporting must not change the operation's result. */ }
         };
@@ -1294,7 +1315,9 @@
             // History restoration can retain the public layer ID while changing its version.
             // Reject the old prepared turn before its callback or worker can use stale settings.
             if (reservedDestination && reservedDestination.key !== editorDestination?.key) {
-                throw new Error('The referenced native layer is unavailable. The document changed after this Apply was prepared; choose the preset again.');
+                const error = new Error('The referenced native layer is unavailable. PhotoCraft history changed before this Apply could run; choose the preset again.');
+                operationCancellations.set(error, 'historyChanged');
+                throw error;
             }
             if (editableLayer && job.nativeActions) {
                 transaction.workspaceRequested = true;
@@ -1356,12 +1379,20 @@
         } catch (error) {
             transaction.finishing = true;
             restore(saved);
+            // The user's Cancel in a host dialog ends the operation without a failure notice; its
+            // staged native changes are aborted below like any rejected operation's. Only a -128
+            // error, or the cancel message after this operation got a cancel, counts.
+            if (colorPicker?.isCancellationError(error, modal.colorPickerCancelled) === true &&
+                !modal.workspaceFailure && !modal.unsupportedAction) {
+                operationCancellations.set(error, 'userCancelled');
+            }
             if (transaction.unsupportedAction && job.request) {
                 await job.request('unsupportedPhotoshopAction', {
                     name: transaction.unsupportedAction.name
                 }).catch(() => {});
             }
-            await reportRuntime('failed', modal.workspaceFailure ?? modal.unsupportedAction ?? error);
+            const failure = modal.workspaceFailure ?? modal.unsupportedAction ?? error;
+            await reportRuntime(operationCancellations.has(failure) ? 'cancelled' : 'failed', failure);
             throw error;
         } finally {
             transaction.finishing = true;
@@ -1542,6 +1573,7 @@
                 return { _obj: 'error', message: error.message };
             }
         }
+        if (colorPicker?.matches(descriptor)) return showColorPicker(descriptor);
         const name = safeActionName(descriptor._obj);
         const message = name ? `The Photoshop action ${name} is unavailable in this panel host.`
             : 'The Photoshop action is unavailable in this panel host.';

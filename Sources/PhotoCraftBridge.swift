@@ -586,19 +586,46 @@ struct PhotoCraftBridge {
             lastResult = copiedLayer
         }
 
+        /// Captures the visible composite of `target`, a newer version of the session's document,
+        /// and returns its confirmed state when the capture equals the session's input. Only the
+        /// tab the user is viewing is captured, so a refusal changes no tab. Called with applyLock held.
+        private func reverifiedComposite(_ target: PhotoCraftTab, in current: PhotoCraftSnapshot,
+                                         using control: PhotoCraftControl) throws -> PhotoCraftSnapshot {
+            let stale = BridgeFailure("The visible composite changed while the plug-in was open. Reopen it to capture the updated document.")
+            guard current.active == target, try current.filterFormat() == format,
+                  (current.document["resolution"] as? Double).flatMap({ $0.isFinite && $0 > 0 ? $0 : nil }) == resolution else {
+                throw stale
+            }
+            let fresh = folder.appendingPathComponent("current-composite-\(UUID().uuidString).png")
+            defer { try? FileManager.default.removeItem(at: fresh) }
+            try bridge.exportLayer(nil, from: target, format: format, size: processingSize, region: region,
+                                   to: fresh, using: control, usesComposite: true)
+            let confirmed = try control.activateOriginal(target, layerID: nil, lastResult: nil, requiresFilterSource: false)
+            guard try confirmed.requireActive().identifiesOriginalVersion(as: target) else {
+                throw BridgeFailure("The document changed while PluginCraft checked its visible layers. Run the filter again.")
+            }
+            guard try UXPPixels(input: input).rgba == UXPPixels(input: fresh).rgba else { throw stale }
+            baseline = target
+            return confirmed
+        }
+
         /// Keeps an unfiltered RGB history baseline, so every Apply can be
         /// undone without changing the source document or discarding earlier result history.
         private func applyComposite(using control: PhotoCraftControl) throws {
-            let current = try control.snapshot()
+            var current = try control.snapshot()
             guard !current.hasDialog else {
                 throw BridgeFailure("Close the open PhotoCraft dialog before applying the filter.")
             }
             let candidates = current.tabs.filter { $0.identifiesSameDocument(as: baseline) }
-            guard candidates.count == 1, let target = candidates.first else {
+            guard candidates.count == 1, var target = candidates.first else {
                 throw BridgeFailure("The document where you opened the panel is no longer open. Reopen the plug-in on the current document.")
             }
-            guard target.identifiesOriginalVersion(as: baseline) else {
-                throw BridgeFailure("The visible composite changed while the plug-in was open. Reopen it to capture the updated document.")
+            if !target.identifiesOriginalVersion(as: baseline) {
+                // A newer version of the same document (for example after Deselect or expanding a
+                // group). Accept it only if capturing it again yields exactly the pixels the plug-in
+                // received, which is what reopening the panel would capture.
+                current = try reverifiedComposite(target, in: current, using: control)
+                target = try current.requireActive()
             }
             guard let shown = current.active else { throw BridgeFailure("Open the document where you opened the panel.") }
             let response = try control.openScratch(output, documents: [target], active: shown, layer: current.activeLayer)

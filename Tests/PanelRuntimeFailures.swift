@@ -16,6 +16,10 @@ struct PanelRuntimeFailures {
     }
 
     static func main() {
+        if CommandLine.arguments.contains("--policy-only") {
+            do { try verifyPolicy(); print("Operation notice and cancellation policies passed headless."); exit(0) }
+            catch { FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8)); exit(1) }
+        }
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         Task {
@@ -52,20 +56,38 @@ struct PanelRuntimeFailures {
         try check(try state.receive(["transaction": 2, "phase": "succeeded"]) == .ignore, "A completed failed owner cleared its notice.")
         try check(try state.receive(["transaction": 3, "phase": "begin"]) == .clear, "A newer owner could not recover.")
         try check(try state.receive(["transaction": 3, "phase": "succeeded"]) == .clear, "Success did not clear the notice.")
+        try check(try state.receive(["transaction": 4, "phase": "begin"]) == .clear, "Cancellation owner did not begin.")
+        try check(try state.receive(["transaction": 3, "phase": "cancelled", "reason": "historyChanged"]) == .ignore,
+                  "An old cancellation changed the current notice.")
+        try check(try state.receive(["transaction": 4, "phase": "cancelled", "reason": "historyChanged"])
+                    == .status("PhotoCraft history was restored. Choose the preset again."),
+                  "A restored history was reported as an Apply failure.")
+        try check(try state.receive(["transaction": 4, "phase": "failed", "message": "late"]) == .ignore,
+                  "A wrapper replaced an ended cancellation.")
+        try check(try state.receive(["transaction": 5, "phase": "begin"]) == .clear, "Recovery after cancellation failed.")
+        try check(try state.receive(["transaction": 5, "phase": "cancelled", "reason": "userCancelled"]) == .clear,
+                  "Cancelling a picker showed a failure.")
+        try check(try state.receive(["transaction": 6, "phase": "begin"]) == .clear, "Native failure owner did not begin.")
+        _ = state.nativeFailure("Own cause before cancel")
+        try check(try state.receive(["transaction": 6, "phase": "cancelled", "reason": "userCancelled"]) == .ignore,
+                  "Cancellation erased a native failure.")
         let invalid: [[String: Any]] = [
             ["transaction": true, "phase": "begin"], ["transaction": 0, "phase": "begin"],
             ["transaction": 4.5, "phase": "begin"], ["transaction": 4, "phase": "unknown"],
             ["transaction": 4, "phase": "begin", "message": "unexpected"],
             ["transaction": 4, "phase": "failed", "message": ""],
             ["transaction": 4, "phase": "failed", "message": String(repeating: "x", count: 481)],
-            ["transaction": 4, "phase": "begin", "extra": true]
+            ["transaction": 4, "phase": "begin", "extra": true],
+            ["transaction": 7, "phase": "cancelled", "reason": "unknown"],
+            ["transaction": 7, "phase": "cancelled", "reason": "historyChanged", "message": "untrusted"],
+            ["transaction": 7, "phase": "failed", "reason": "historyChanged", "message": "untrusted"]
         ]
         for report in invalid {
             do { _ = try state.receive(report) }
             catch { continue }
             throw Failure("A malformed or oversized notice was accepted.")
         }
-        try check(try state.receive(["transaction": 4, "phase": "begin"]) == .clear,
+        try check(try state.receive(["transaction": 7, "phase": "begin"]) == .clear,
                   "Rejected input changed the notice owner.")
     }
 
@@ -91,6 +113,9 @@ struct PanelRuntimeFailures {
                             _ = try await message.webView?.callAsyncJavaScript("pluginCraftClearActionError()", arguments: [:], in: nil, contentWorld: .page)
                         case .show(let reason):
                             _ = try await message.webView?.callAsyncJavaScript("pluginCraftShowActionError('Own panel could not finish Apply', reason)",
+                                arguments: ["reason": reason], in: nil, contentWorld: .page)
+                        case .status(let reason):
+                            _ = try await message.webView?.callAsyncJavaScript("pluginCraftShowActionStatus(reason)",
                                 arguments: ["reason": reason], in: nil, contentWorld: .page)
                         }
                         replyHandler(true, nil)

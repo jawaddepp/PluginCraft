@@ -705,8 +705,12 @@ async function checkPreparedInputAcrossHistoryRestore() {
             addEventListener() {}, pluginCraftJob: {
                 width: 2, height: 2, nativeActions: true, persistentApply: true, editorHistorySync: true,
                 editableLayer: {name: pixel.name, generatorSettings: {preset: hostPreset}}, editorDestinationKey: key,
-                async request(operation, {command, descriptor, phase}) {
-                    if (operation === 'actionRuntime') { phases.push(phase); return true; }
+                async request(operation, {command, descriptor, phase, reason}) {
+                    if (operation === 'actionRuntime') {
+                        if (phase === 'cancelled') assert.equal(reason, 'historyChanged');
+                        else assert.equal(reason, undefined);
+                        phases.push(phase); return true;
+                    }
                     if (operation === 'editorHistorySync') {
                         if (syncCalls++ > 0) return {state: 'unchanged'};
                         started();
@@ -757,10 +761,10 @@ async function checkPreparedInputAcrossHistoryRestore() {
             assert.equal(hostPreset, 'Marker');
             assert.deepEqual(commands, ['begin', 'step', 'finish']);
         } else {
-            await assert.rejects(prepared, /after this Apply was prepared/, outcome);
+            await assert.rejects(prepared, /history changed before this Apply could run/, outcome);
             assert.equal(calls, 0, 'a stale prepared callback must not run');
             assert.deepEqual(commands, [], 'a stale prepared turn must not open or mutate a worker');
-            assert.deepEqual(phases, ['begin', 'failed']);
+            assert.deepEqual(phases, ['begin', 'cancelled']);
             if (outcome === 'restored') {
                 assert.equal(app.activeDocument.activeLayers[0], original, 'fresh uses keep the canonical handle');
                 assert.equal(hostPreset, 'Midcentury');
@@ -772,6 +776,125 @@ async function checkPreparedInputAcrossHistoryRestore() {
                 assert.equal(app.activeDocument.activeLayers[0].kind, 'pixel');
             }
         }
+    }
+}
+
+async function checkInputAfterUnshownHistoryRestore() {
+    // Original synthetic fixture. The editor's history returns to an earlier delivered effect
+    // before the click, but the panel has not shown that yet: no history notice reached it
+    // ('preflight': the click's own check learns the restore), or its check was still reading the
+    // restored effect when two clicks came ('checking'). Each click prepared its layer ID and
+    // settings against the undone version, so neither its callback nor a worker sees it. The
+    // panel shows the restored effect after the refused clicks; an automatic Apply from that
+    // notice and the next click then edit the restored effect, once each, under its new key.
+    for (const route of ['preflight', 'checking']) {
+        let hostPreset = 'Marker', key = 'key Marker', undone = false, adopted = false;
+        let syncStarted, releaseSync, noticed, autoApply = null;
+        const started = new Promise(resolve => { syncStarted = resolve; });
+        const held = new Promise(resolve => { releaseSync = resolve; });
+        const events = [], outcomes = [], timers = [];
+        const hostState = () => ({...root, layers: [{...pixel, kind: 'Smart Object',
+            actionProperties: {generatorSettings: {preset: hostPreset}}}]});
+        const context = vm.createContext({Uint8Array, Date, window: {},
+            setTimeout: (callback, delay) => delay >= 150 ? timers.push(callback) : setTimeout(callback, delay),
+            addEventListener() {}, pluginCraftJob: {
+                width: 2, height: 2, nativeActions: true, persistentApply: true, editorHistorySync: true,
+                editableLayer: {name: pixel.name, generatorSettings: {preset: hostPreset}}, editorDestinationKey: key,
+                async request(operation, {command, descriptor, phase, reason}) {
+                    if (operation === 'actionRuntime') {
+                        if (phase === 'cancelled') assert.equal(reason, 'historyChanged');
+                        else assert.equal(reason, undefined);
+                        events.push('runtime ' + phase); return true;
+                    }
+                    if (operation === 'editorHistorySync') {
+                        events.push('sync');
+                        if (route === 'checking' && !adopted) { syncStarted(); await held; }
+                        if (!undone || adopted) return {state: 'unchanged'};
+                        adopted = true;
+                        hostPreset = 'Midcentury'; key = 'key Midcentury';
+                        return {state: 'restored', editorDestinationKey: key, editableLayerState: hostState(),
+                            editableLayer: {name: pixel.name, generatorSettings: {preset: hostPreset}}};
+                    }
+                    assert.equal(operation, 'actionWorkspace');
+                    events.push(command);
+                    if (command === 'begin') return {state: hostState()};
+                    if (command === 'finish') return {editableLayer: {name: pixel.name,
+                        generatorSettings: {preset: hostPreset}, editorDestinationKey: key}};
+                    if (command === 'abort') return true;
+                    assert.equal(command, 'step');
+                    assert.deepEqual(copy(descriptor._target), [{_ref: 'property', _property: 'generatorSettings'}, layerRef(pixel.id)]);
+                    hostPreset = descriptor.to.preset;
+                    return {state: hostState()};
+                }
+            }});
+        vm.runInContext(fs.readFileSync(require.resolve('../PanelRuntime/photoshop.js'), 'utf8'), context);
+        const {action, app, core} = context.pluginCraftPhotoshop;
+        const original = app.activeDocument.activeLayers[0];
+        const settingsOf = id => action.batchPlay([{_obj: 'get', _target: [{_property: 'generatorSettings'}, layerRef(id)]}],
+            {synchronousExecution: true})[0].generatorSettings.preset;
+        const apply = (id, preset) => core.executeAsModal(async () => {
+            events.push('callback ' + preset);
+            const [reply] = await action.batchPlay([{_obj: 'set',
+                _target: [{_ref: 'property', _property: 'generatorSettings'}, layerRef(id)], to: {preset}}]);
+            if (reply._obj === 'error') throw new Error(reply.message);
+        }, {commandName: 'Own preset'});
+        const click = preset => {
+            context.window.event = {isTrusted: true, type: 'click'};
+            try { return apply(app.activeDocument.activeLayers[0].id, preset); }
+            finally { delete context.window.event; }
+        };
+        const settle = (preset, outcome) => outcome.then(() => outcomes.push('applied ' + preset), error => {
+            assert.match(error.message, /history changed before this Apply could run/);
+            outcomes.push('refused ' + preset);
+        });
+        // A panel that shows the selected effect's settings and, once, reapplies what it shows.
+        await action.addNotificationListener(['select'], () => {
+            const id = app.activeDocument.activeLayers[0].id;
+            const shown = settingsOf(id);
+            events.push('shown ' + shown);
+            if (shown === 'Midcentury' && autoApply === null) autoApply = settle('Auto', apply(id, shown + ' auto'));
+            noticed?.();
+        });
+        const notice = () => new Promise(resolve => { noticed = resolve; });
+        const shown = async preset => { while (!events.includes('shown ' + preset)) await notice(); };
+        await shown('Marker');
+        events.length = 0;
+
+        undone = true;
+        let refused;
+        if (route === 'preflight') {
+            refused = [settle('Poster', click('Poster'))];
+        } else {
+            context.pluginCraftEditorHistoryChanged();
+            timers.shift()();
+            timers.length = 0;
+            await started;
+            refused = [settle('Poster', click('Poster')), settle('Pen', click('Pen'))];
+            releaseSync();
+        }
+        await Promise.all(refused);
+        const refusals = route === 'checking' ? ['refused Poster', 'refused Pen'] : ['refused Poster'];
+        assert.deepEqual(outcomes, refusals, route);
+        await shown('Midcentury');
+        await autoApply;
+        await shown('Midcentury auto');
+        // Each refused click checks the history, then fails before its callback or any worker.
+        const refusal = ['sync', 'runtime begin', 'runtime cancelled'];
+        assert.deepEqual(events, [...(route === 'checking' ? ['sync'] : []), ...Array(refused.length).fill(refusal).flat(),
+            'shown Midcentury', 'sync', 'runtime begin', 'begin', 'callback Midcentury auto', 'step', 'finish',
+            'runtime succeeded', 'shown Midcentury auto'], route);
+        assert.deepEqual(outcomes, [...refusals, 'applied Auto'], route);
+        assert.equal(app.activeDocument.activeLayers[0], original, 'the restored effect keeps the canonical handle');
+
+        events.length = 0;
+        outcomes.length = 0;
+        await settle('Poster', click('Poster'));
+        await shown('Poster');
+        assert.deepEqual(events, ['sync', 'runtime begin', 'begin', 'callback Poster', 'step', 'finish', 'runtime succeeded',
+            'shown Poster'], route);
+        assert.deepEqual(outcomes, ['applied Poster'], route);
+        assert.equal(hostPreset, 'Poster');
+        assert.equal(key, 'key Midcentury');
     }
 }
 
@@ -871,6 +994,7 @@ async function main() {
     await checkGeneratorSettingsPayload();
     await checkEditorHistorySync();
     await checkPreparedInputAcrossHistoryRestore();
+    await checkInputAfterUnshownHistoryRestore();
     await checkEditorHistoryAppearance();
     const requests = [];
     const pixelReads = [];

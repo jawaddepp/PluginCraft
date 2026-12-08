@@ -810,6 +810,48 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
                 command("layer.setProps", {"layer": before["activeLayer"], "visible": False})
         print("Native composite Apply produced a separate RGB document, preserved the layer stack, and refused a stale composite.")
 
+        # A content stamp also moves for changes outside the rendered image. Re-capture those
+        # changes, but still refuse when a visibility edit changed the captured pixels.
+        for change in ("deselect", "collapse", "hide-then-deselect"):
+            command("file.new", {"name": "Composite Neutral " + change, "width": 64, "height": 48, "background": "white"})
+            neutral_tab = control(port, token, "ui.inspect")["session"]["active"]
+            paint = command("layer.new.layer", {"name": "Own swatch"})["layer"]
+            command("select.rect", {"x": 8, "y": 8, "width": 48, "height": 32})
+            command("edit.fill", {"contents": "color", "color": [0.2, 0.4, 0.8, 1.0]})
+            command("select.deselect")
+            neutral_group = command("layer.groupLayers", {"layer": paint, "name": "Own group"})["layer"]
+            command("layer.setExpanded", {"layer": neutral_group, "expanded": True})
+            if change != "collapse":
+                command("select.rect", {"x": 1, "y": 1, "width": 8, "height": 8})
+            with subprocess.Popen([*composite_args, sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as run:
+                try:
+                    assert select.select([run.stdout], [], [], 45)[0], "Waiting for composite preview"
+                    captured = run.stdout.readline().strip()
+                    if change == "collapse":
+                        command("layer.setExpanded", {"layer": neutral_group, "expanded": False})
+                    else:
+                        if change == "hide-then-deselect":
+                            command("layer.setProps", {"layer": neutral_group, "visible": False})
+                        command("select.deselect")
+                    changed = document()
+                    _, error = run.communicate("apply\n", timeout=60)
+                finally:
+                    if run.poll() is None:
+                        run.kill()
+            if change == "hide-then-deselect":
+                assert run.returncode == 2 and "composite changed" in error and document() == changed, error
+            else:
+                assert run.returncode == 0, error
+                control(port, token, "app.save", {"path": "Composite-neutral-" + change + ".png"})
+                actual = subprocess.check_output([runner, "--sample-center", exchange / ("Composite-neutral-" + change + ".png")], text=True)
+                assert actual.strip() == captured, (actual, captured)
+                command("file.close", {"save": "discard"})
+                command("document.activate", {"document": neutral_tab})
+                assert document() == changed
+            command("file.close", {"save": "discard"})
+        command("document.activate", {"document": original_index})
+
         command("layer.select", {"layer": group})
         before = document()
         subprocess.run([runner, str(port), token_file, exchange, "--place-asset", exchange / asset, "--composite-selection"],

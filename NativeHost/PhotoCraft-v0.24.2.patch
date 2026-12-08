@@ -1079,10 +1079,10 @@ index 0000000..2cdd70a
 +}
 diff --git a/apps/photocraft/src/actionjson/adjust.rs b/apps/photocraft/src/actionjson/adjust.rs
 new file mode 100644
-index 0000000..56fb7cf
+index 0000000..594dd4f
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/adjust.rs
-@@ -0,0 +1,652 @@
+@@ -0,0 +1,755 @@
 +//! Native commands for Photoshop pixel adjustments and layer translation.
 +use photocraft_engine::{EngineError, Result, Session};
 +use serde_json::{Value, json};
@@ -1194,6 +1194,9 @@ index 0000000..56fb7cf
 +    }
 +    let id = state.active_layer.ok_or_else(|| invalid("offset", "no active pixel layer"))?;
 +    let layer = state.doc.layer(id).ok_or(EngineError::NoLayer(id))?;
++    if layer.is_group() {
++        return offset_group(session, id, dx, dy);
++    }
 +    if matches!(layer.content, photocraft_doc::LayerContent::Smart(_)) {
 +        // Smart objects use the native editable Offset filter. Its background option means
 +        // transparent on a smart layer, matching the engine's PSD Offset mapping:
@@ -1213,37 +1216,131 @@ index 0000000..56fb7cf
 +        let pixels = layer
 +            .surface_mut()
 +            .ok_or_else(|| invalid("offset", &format!("the active layer is {article} {kind} layer; offset requires a pixel layer or smart object")))?;
-+        let bounds = pixels.content_bounds();
-+        let (width, height) = (i64::from(bounds.width()), i64::from(bounds.height()));
-+        let channels = pixels.channels();
-+        if width == 0 || height == 0 {
++        if pixels.content_bounds().is_empty() {
 +            return Err(invalid("offset", "the active pixel layer is empty"));
 +        }
-+        if width.checked_mul(height).is_none_or(|area| area > 16_777_216) {
-+            return Err(invalid("offset", &format!("the {width} × {height} px layer exceeds the background-fill limit of 16,777,216 pixels")));
-+        }
-+        if !matches!(channels, 3 | 4) {
-+            return Err(invalid("offset", "background fill requires RGB or RGBA pixels"));
-+        }
-+        let original = pixels.read_region(bounds);
-+        let mut shifted = Vec::with_capacity(original.len());
-+        for y in 0..height {
-+            for x in 0..width {
-+                let (sx, sy) = (x - dx, y - dy);
-+                if (0..width).contains(&sx) && (0..height).contains(&sy) {
-+                    let start = (sy * width + sx) as usize * channels;
-+                    shifted.extend_from_slice(
-+                        original.get(start..start + channels).ok_or_else(|| invalid("offset", "pixel storage does not match layer bounds"))?,
-+                    );
-+                } else {
-+                    shifted.extend_from_slice(&background[..channels]);
-+                }
-+            }
-+        }
-+        pixels.write_region(bounds, &shifted);
-+        Ok(())
++        shift_pixels(pixels, dx, dy, &background)
 +    })?;
 +    Ok(json!({"layer":id.0}))
++}
++
++/// Moves a pixel layer's samples by (`dx`, `dy`) within its content bounds; uncovered samples take
++/// the background colour. Its mask is not a pixel channel of the layer and stays in place.
++fn shift_pixels(pixels: &mut photocraft_raster::Surface, dx: i64, dy: i64, background: &[f32; 4]) -> Result<()> {
++    let bounds = pixels.content_bounds();
++    let (width, height) = (i64::from(bounds.width()), i64::from(bounds.height()));
++    let channels = pixels.channels();
++    if width.checked_mul(height).is_none_or(|area| area > 16_777_216) {
++        return Err(invalid("offset", &format!("the {width} × {height} px layer exceeds the background-fill limit of 16,777,216 pixels")));
++    }
++    if !matches!(channels, 3 | 4) {
++        return Err(invalid("offset", "background fill requires RGB or RGBA pixels"));
++    }
++    let original = pixels.read_region(bounds);
++    let mut shifted = Vec::with_capacity(original.len());
++    for y in 0..height {
++        for x in 0..width {
++            let (sx, sy) = (x - dx, y - dy);
++            if (0..width).contains(&sx) && (0..height).contains(&sy) {
++                let start = (sy * width + sx) as usize * channels;
++                shifted.extend_from_slice(original.get(start..start + channels).ok_or_else(|| invalid("offset", "pixel storage does not match layer bounds"))?);
++            } else {
++                shifted.extend_from_slice(&background[..channels]);
++            }
++        }
++    }
++    pixels.write_region(bounds, &shifted);
++    Ok(())
++}
++
++/// What Offset changes inside an active Group.
++enum GroupMember {
++    Pixels,
++    Smart,
++}
++
++/// The layers an Offset on `group` changes, checked before anything changes. Convert to Layers
++/// returns a Group around an unpacked Smart Object's contents whenever the object's own mask,
++/// style or blending can't fold into one content layer (and for several layers), so a panel that
++/// offsets the layer it just unpacked meets a Group. Offset there acts on what the group holds, as
++/// it would on each layer by itself: pixel layers and Smart Objects, nested groups included. An
++/// adjustment or solid colour fill renders the same wherever it is and has nothing to move. Any
++/// other layer (type, shape, gradient or pattern fill) would be left behind while the rest moved,
++/// so the whole step is refused, as is a locked layer.
++fn group_members(doc: &photocraft_doc::Document, group: &photocraft_doc::Layer, out: &mut Vec<(photocraft_doc::LayerId, GroupMember)>) -> Result<()> {
++    use photocraft_doc::{Fill, LayerContent};
++    for layer in group.children().into_iter().flatten() {
++        let member = match &layer.content {
++            LayerContent::Group(_) => {
++                group_members(doc, layer, out)?;
++                continue;
++            }
++            LayerContent::Adjustment(_) | LayerContent::Fill(Fill::Solid(_)) => continue,
++            LayerContent::Raster(pixels) if pixels.content_bounds().is_empty() => continue,
++            LayerContent::Raster(_) => GroupMember::Pixels,
++            LayerContent::Smart(_) => GroupMember::Smart,
++            other => {
++                return Err(invalid(
++                    "offset",
++                    &format!(
++                        "the active group contains {} {} layer \"{}\"; offset applies only to pixel layers and smart objects",
++                        other.article(),
++                        other.kind_name(),
++                        layer.name
++                    ),
++                ));
++            }
++        };
++        let locks = doc.effective_locks(layer.id);
++        if locks.pixels || locks.transparency || locks.all {
++            return Err(invalid("offset", &format!("the layer \"{}\" in the active group has locked pixels or transparency", layer.name)));
++        }
++        out.push((layer.id, member));
++    }
++    Ok(())
++}
++
++/// Offset on the active Group as one undoable edit: every member changes, or none does. Pixel
++/// layers take the background colour as on a pixel layer; Smart Objects keep their source and get
++/// the editable Offset filter with transparent edges, as on a Smart Object. Masks stay in place.
++fn offset_group(session: &mut Session, group: photocraft_doc::LayerId, dx: i64, dy: i64) -> Result<Value> {
++    let doc = &session.active().ok_or(EngineError::NoDocument)?.doc;
++    let locks = doc.effective_locks(group);
++    if locks.pixels || locks.transparency || locks.all {
++        return Err(invalid("offset", "the active group has locked pixels or transparency"));
++    }
++    let mut members = Vec::new();
++    group_members(doc, doc.layer(group).ok_or(EngineError::NoLayer(group))?, &mut members)?;
++    // Empty and uniform contents have no samples to move. Keep their version and history,
++    // just as they are: a panel may build a group before adding its first visible member.
++    if members.is_empty() {
++        return Ok(json!({"layer":group.0}));
++    }
++    let background = session.tools.background;
++    let params = json!({"horizontal":dx,"vertical":dy,"undefinedAreas":"transparent"});
++    session.edit("Offset", |doc, _| {
++        for (id, member) in &members {
++            let layer = doc.layer_mut(*id).ok_or(EngineError::NoLayer(*id))?;
++            match (member, &mut layer.content) {
++                (GroupMember::Pixels, photocraft_doc::LayerContent::Raster(pixels)) => shift_pixels(pixels, dx, dy, &background)?,
++                (GroupMember::Smart, photocraft_doc::LayerContent::Smart(smart)) => {
++                    let name = layer.name.clone();
++                    smart.smart_filters.push(photocraft_doc::SmartFilter {
++                        command: "filter.other.offset".into(),
++                        params: params.clone(),
++                        blend: photocraft_color::BlendMode::Normal,
++                        opacity: 1.0,
++                        visible: true,
++                    });
++                    if !photocraft_engine::smart_cmds::refresh(doc, *id)? {
++                        return Err(invalid("offset", &format!("the smart object \"{name}\" in the active group can't be re-rendered from its contents")));
++                    }
++                }
++                _ => return Err(EngineError::NoLayer(*id)),
++            }
++        }
++        Ok(json!({"layer":group.0}))
++    })
 +}
 +
 +/// A matrix row stores source RGB coefficients and a constant, all in percent. Missing source
@@ -1576,8 +1673,10 @@ index 0000000..56fb7cf
 +        session.execute("select.all", json!({})).unwrap();
 +        rejected(&mut session, &offset(), "pixel selection");
 +        session.execute("select.deselect", json!({})).unwrap();
-+        session.execute("layer.groupLayers", json!({})).unwrap();
-+        rejected(&mut session, &offset(), "Group");
++        // A group's lock is still respected even when none of its members needs an edit.
++        session.execute("layer.new.group", json!({})).unwrap();
++        session.execute("layer.lockLayers", json!({"pixels":true})).unwrap();
++        rejected(&mut session, &offset(), "locked");
 +
 +        for lock in ["pixels", "transparency", "all"] {
 +            let mut session = source();
@@ -1734,6 +1833,369 @@ index 0000000..56fb7cf
 +            assert_eq!(pixels(&session), after_pixels);
 +        }
 +    }
++}
++
++#[cfg(test)]
++#[path = "adjust_group_offset_tests.rs"]
++mod group_offset_tests;
+diff --git a/apps/photocraft/src/actionjson/adjust_group_offset_tests.rs b/apps/photocraft/src/actionjson/adjust_group_offset_tests.rs
+new file mode 100644
+index 0000000..4cbb0d4
+--- /dev/null
++++ b/apps/photocraft/src/actionjson/adjust_group_offset_tests.rs
+@@ -0,0 +1,353 @@
++//! Offset (`{"_obj":"offset","fill":background}`) while a Group is the active layer.
++//!
++//! Convert to Layers returns a Group named after the Smart Object whenever the object's own
++//! properties (a cutout layer mask, a style, Blend If, …) cannot fold into its one content layer,
++//! and for several content layers. An Apply that unpacks the editable source of an earlier Apply
++//! therefore meets a Group where a panel offsets the layer it just unpacked. All fixtures are
++//! generated here (swatch blocks on a transparent canvas, rectangle masks); the steps are our
++//! own model of such an Apply, not a capture.
++use super::*;
++use photocraft_doc::{Layer, LayerContent, LayerId, SmartSource};
++
++fn offset(dx: i64, dy: i64) -> Value {
++    json!({"_obj":"offset","horizontal":dx,"vertical":dy,"fill":{"_enum":"fillMode","_value":"background"}})
++}
++
++/// A 16 x 12 transparent canvas whose one pixel layer holds an opaque block of unequal swatches
++/// (a transparent cutout), so a shifted or wrapped sample is visible in every channel.
++fn cutout() -> Session {
++    let mut session = Session::new();
++    session.execute("file.new", json!({"width":16,"height":12,"background":"transparent"})).unwrap();
++    session.tools.background = [0.2, 0.4, 0.6, 1.0];
++    let id = session.active().unwrap().active_layer.unwrap();
++    let block = photocraft_geom::Rect::new(3, 2, 13, 10);
++    let samples: Vec<f32> = (0..80).flat_map(|i| [17 + i * 3, 230 - i * 2, 40 + i, 255]).map(|v| v as f32 / 255.).collect();
++    session
++        .edit("Own cutout swatches", |doc, _| {
++            doc.layer_mut(id).unwrap().surface_mut().unwrap().write_region(block, &samples);
++            Ok(())
++        })
++        .unwrap();
++    session
++}
++
++fn rect_mask(session: &mut Session, x: i32, y: i32, width: i32, height: i32) {
++    session.execute("select.rect", json!({"x":x,"y":y,"width":width,"height":height})).unwrap();
++    session.execute("layer.layerMask.revealSelection", json!({})).unwrap();
++    assert!(session.active().unwrap().doc.selection.is_none(), "the mask consumes the selection");
++}
++
++fn active(session: &Session) -> LayerId {
++    session.active().unwrap().active_layer.unwrap()
++}
++
++fn layer(session: &Session, id: LayerId) -> &Layer {
++    session.active().unwrap().doc.layer(id).unwrap()
++}
++
++fn composite(session: &Session) -> Vec<u8> {
++    photocraft_compose::flatten(&session.active().unwrap().doc).to_rgba8().pixels
++}
++
++fn mask_samples(layer: &Layer) -> Option<Vec<f32>> {
++    layer.mask.as_ref().map(|mask| mask.surface.read_region(photocraft_geom::Rect::new(-4, -4, 20, 16)))
++}
++
++/// The tree's identities, kinds and nesting.
++fn shape(session: &Session) -> Vec<(Vec<usize>, LayerId, &'static str)> {
++    session.active().unwrap().doc.walk().into_iter().map(|(path, _, layer)| (path, layer.id, layer.content.kind_name())).collect()
++}
++
++/// Independently computed native samples of `before` offset by (dx, dy) within its content
++/// bounds, uncovered samples taking `background`; quantized through the same storage.
++fn shifted(before: &photocraft_raster::Surface, dx: i32, dy: i32, background: [f32; 4]) -> Vec<f32> {
++    let bounds = before.content_bounds();
++    let fill = photocraft_raster::from_rgba(&before.format(), background);
++    let mut samples = Vec::new();
++    for y in bounds.y0..bounds.y1 {
++        for x in bounds.x0..bounds.x1 {
++            let (sx, sy) = (i64::from(x) - i64::from(dx), i64::from(y) - i64::from(dy));
++            if sx >= i64::from(bounds.x0) && sx < i64::from(bounds.x1) && sy >= i64::from(bounds.y0) && sy < i64::from(bounds.y1) {
++                samples.extend(before.pixel(sx as i32, sy as i32));
++            } else {
++                samples.extend_from_slice(&fill);
++            }
++        }
++    }
++    let mut expected = photocraft_raster::Surface::new(before.format());
++    expected.write_region(bounds, &samples);
++    expected.read_region(bounds)
++}
++
++/// The cutout as an editable Smart Object with a rectangle cutout mask, unpacked again: the mask
++/// cannot fold into the content layer, so the unpacked result is a Group around that layer.
++fn unpacked_cutout() -> Session {
++    let mut session = cutout();
++    session.execute("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
++    rect_mask(&mut session, 5, 3, 7, 6);
++    let unpacked = session.execute("layer.smartObjects.convertToLayers", json!({})).unwrap();
++    assert_eq!(unpacked["group"], true, "the masked object must unpack to a Group: {unpacked}");
++    session
++}
++
++#[test]
++fn offset_on_an_unpacked_group_shifts_its_layer_and_keeps_the_group_mask_in_place() {
++    for (dx, dy) in [(1_i32, -1_i32), (-3, 2), (0, 0), (i32::MIN, i32::MAX)] {
++        let mut session = unpacked_cutout();
++        let group = active(&session);
++        let child = layer(&session, group).children().unwrap()[0].id;
++        let before_child = layer(&session, child).surface().unwrap().clone();
++        let group_mask = mask_samples(layer(&session, group));
++        assert!(group_mask.is_some());
++        let before_shape = shape(&session);
++        let before_pixels = composite(&session);
++        let history = session.active().unwrap().history.past_len();
++        let selected = session.active().unwrap().selected_layers().to_vec();
++
++        execute(&mut session, &offset(dx.into(), dy.into())).unwrap();
++
++        let after_child = layer(&session, child).surface().unwrap();
++        assert_eq!(after_child.format(), before_child.format());
++        let bounds = before_child.content_bounds();
++        assert_eq!(after_child.read_region(bounds), shifted(&before_child, dx, dy, session.tools.background), "{dx}/{dy}");
++        assert_eq!(mask_samples(layer(&session, group)), group_mask, "a filter moves pixels, never the group's cutout mask");
++        assert_eq!(shape(&session), before_shape, "the group and its layer stay as they were, without flattening");
++        assert_eq!(active(&session), group);
++        assert_eq!(session.active().unwrap().selected_layers(), selected);
++        assert_eq!(session.active().unwrap().history.past_len(), history + 1, "one undoable step");
++        if (dx, dy) == (0, 0) {
++            assert_eq!(composite(&session), before_pixels);
++        } else {
++            assert_ne!(composite(&session), before_pixels, "{dx}/{dy} must change the rendered image");
++        }
++    }
++}
++
++/// A Group holding a nested Group with a filtered Smart Object, a masked pixel layer and an
++/// adjustment layer, under a group cutout mask.
++fn mixed_group() -> (Session, [LayerId; 5]) {
++    let mut session = cutout();
++    session.execute("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
++    session.execute("filter.stylize.solarize", json!({})).unwrap();
++    let smart = active(&session);
++    session.execute("layer.new.layer", json!({"name":"Own paint"})).unwrap();
++    let paint = active(&session);
++    session.execute("select.rect", json!({"x":1,"y":6,"width":9,"height":5})).unwrap();
++    session.execute("edit.fill", json!({"color":"#c83c1e"})).unwrap();
++    session.execute("select.deselect", json!({})).unwrap();
++    rect_mask(&mut session, 2, 7, 6, 3);
++    session.execute("layer.newAdjustmentLayer.invert", json!({})).unwrap();
++    let adjustment = active(&session);
++    let (mut inner, mut outer) = (LayerId(0), LayerId(0));
++    session
++        .edit("Own nested groups", |doc, _| {
++            let mut taken = std::mem::take(&mut doc.layers);
++            let index = taken.iter().position(|l| l.id == smart).unwrap();
++            let smart_layer = taken.remove(index);
++            let nested = Layer::group("Own inner", vec![smart_layer]);
++            inner = nested.id;
++            let mut children = vec![nested];
++            children.extend(taken);
++            let group = Layer::group("Own outer", children);
++            outer = group.id;
++            doc.layers = vec![group].into();
++            Ok(())
++        })
++        .unwrap();
++    session.restore_layer_selection(Some(outer), &[outer], Some(outer)).unwrap();
++    rect_mask(&mut session, 0, 0, 12, 9);
++    (session, [outer, inner, smart, paint, adjustment])
++}
++
++fn smart_object(layer: &Layer) -> &photocraft_doc::SmartObject {
++    match &layer.content {
++        LayerContent::Smart(smart) => smart,
++        _ => panic!("the Smart Object must stay editable"),
++    }
++}
++
++#[test]
++fn group_offset_reaches_every_nested_pixel_layer_and_smart_object_in_one_undoable_edit() {
++    for (dx, dy) in [(2_i32, 1_i32), (-1, -2), (i32::MAX, i32::MIN)] {
++        let (mut session, [outer, _, smart, paint, adjustment]) = mixed_group();
++        let before = session.active().unwrap().doc.clone();
++        let before_pixels = composite(&session);
++        let before_smart = smart_object(layer(&session, smart)).clone();
++        let before_paint = layer(&session, paint).surface().unwrap().clone();
++        let masks = (mask_samples(layer(&session, outer)), mask_samples(layer(&session, paint)));
++        let before_adjustment = layer(&session, adjustment).clone();
++        let before_shape = shape(&session);
++        let history = session.active().unwrap().history.past_len();
++
++        let result = execute(&mut session, &offset(dx.into(), dy.into())).unwrap();
++        assert_eq!(result["layer"], outer.0);
++
++        let after_smart = smart_object(layer(&session, smart));
++        assert_eq!(after_smart.contents_id, before_smart.contents_id);
++        match (&before_smart.source, &after_smart.source) {
++            (SmartSource::Embedded { bytes: a, .. }, SmartSource::Embedded { bytes: b, .. }) => {
++                assert!(std::sync::Arc::ptr_eq(a, b), "the editable source must not be re-encoded")
++            }
++            _ => panic!("the generated source must stay embedded"),
++        }
++        assert_eq!(after_smart.transform, before_smart.transform);
++        assert_eq!(after_smart.smart_filters[..before_smart.smart_filters.len()], before_smart.smart_filters);
++        let added = &after_smart.smart_filters[before_smart.smart_filters.len()..];
++        assert_eq!(added.len(), 1, "one editable Offset filter on the Smart Object");
++        assert_eq!(added[0].command, "filter.other.offset");
++        assert_eq!(added[0].params, json!({"horizontal":dx,"vertical":dy,"undefinedAreas":"transparent"}));
++        assert_ne!(after_smart.cache, before_smart.cache, "the Smart Object's preview must be re-rendered");
++
++        let bounds = before_paint.content_bounds();
++        assert_eq!(layer(&session, paint).surface().unwrap().read_region(bounds), shifted(&before_paint, dx, dy, session.tools.background));
++        assert_eq!((mask_samples(layer(&session, outer)), mask_samples(layer(&session, paint))), masks, "masks stay in place");
++        assert_eq!(*layer(&session, adjustment), before_adjustment, "an adjustment has no pixels to move");
++        assert_eq!(shape(&session), before_shape);
++        assert_eq!(active(&session), outer);
++        assert_eq!(session.active().unwrap().history.past_len(), history + 1);
++        let after = session.active().unwrap().doc.clone();
++        let after_pixels = composite(&session);
++        assert_ne!(after_pixels, before_pixels);
++        assert!(session.undo());
++        assert_eq!(session.active().unwrap().doc.layers, before.layers);
++        assert_eq!(composite(&session), before_pixels);
++        assert!(session.redo());
++        assert_eq!(session.active().unwrap().doc.layers, after.layers);
++    }
++}
++
++fn refused(session: &mut Session, descriptor: &Value, context: &str) {
++    let original = session.active().unwrap().doc.clone();
++    let history = session.active().unwrap().history.past_len();
++    let active = session.active().unwrap().active_layer;
++    let error = execute(session, descriptor).unwrap_err().to_string();
++    assert!(error.contains(context), "{error}");
++    assert!(std::sync::Arc::ptr_eq(&original, &session.active().unwrap().doc), "a refusal must not create a revision");
++    assert_eq!(session.active().unwrap().history.past_len(), history);
++    assert_eq!(session.active().unwrap().active_layer, active);
++}
++
++#[test]
++fn group_offset_on_an_empty_or_uniform_group_succeeds_without_an_edit() {
++    for uniform_members in [false, true] {
++        let mut session = cutout();
++        let mut group = LayerId(0);
++        session
++            .edit("Own empty or uniform group", |doc, active| {
++                let mut children = Vec::new();
++                if uniform_members {
++                    let format = doc.layers[0].surface().unwrap().format();
++                    children.push(Layer::new("Own empty raster", LayerContent::Raster(photocraft_raster::Surface::new(format))));
++                    children.push(Layer::group("Own empty nested group", Vec::new()));
++                    children.push(Layer::new("Own uniform fill", LayerContent::Fill(photocraft_doc::Fill::Solid(photocraft_color::Color::BLACK))));
++                }
++                let layer = Layer::group("Own unchanged group", children);
++                group = layer.id;
++                doc.layers.push(layer);
++                *active = Some(group);
++                Ok(())
++            })
++            .unwrap();
++        let before = session.active().unwrap().doc.clone();
++        let history = session.active().unwrap().history.past_len();
++        let result = execute(&mut session, &offset(3, -2)).unwrap();
++        assert_eq!(result, json!({"layer":group.0}));
++        assert!(std::sync::Arc::ptr_eq(&before, &session.active().unwrap().doc), "offsetting nothing must keep the document version");
++        assert_eq!(session.active().unwrap().history.past_len(), history);
++        assert_eq!(active(&session), group);
++    }
++}
++
++#[test]
++fn group_offset_refuses_without_a_partial_edit_when_any_layer_cannot_be_offset() {
++    // A gradient fill layer is generated, not pixels: offsetting the rest would leave it behind.
++    let (mut session, [outer, ..]) = mixed_group();
++    session
++        .edit("Own gradient fill", |doc, _| {
++            let stops = vec![(0.0, photocraft_color::Color::BLACK), (1.0, photocraft_color::Color::WHITE)];
++            let fill = photocraft_doc::Fill::gradient(stops, 0.0, 1.0, Default::default(), false);
++            let gradient = Layer::new("Own gradient", LayerContent::Fill(fill));
++            doc.layer_mut(outer).unwrap().children_mut().unwrap().push(gradient);
++            Ok(())
++        })
++        .unwrap();
++    refused(&mut session, &offset(1, 1), "Fill");
++
++    for lock in ["pixels", "transparency", "all"] {
++        for which in 0..3 {
++            let (mut session, [outer, _, smart, paint, _]) = mixed_group();
++            let locked = [outer, smart, paint][which];
++            session
++                .edit("Own lock", |doc, _| {
++                    assert!(doc.layer_mut(locked).unwrap().locks.set(lock, true));
++                    Ok(())
++                })
++                .unwrap();
++            refused(&mut session, &offset(1, 1), "locked");
++        }
++    }
++
++    let (mut selected, _) = mixed_group();
++    selected.execute("select.all", json!({})).unwrap();
++    refused(&mut selected, &offset(1, 1), "pixel selection");
++
++    // The first member has already shifted when a later sparse surface exceeds the budget.
++    // A refusal must discard those earlier writes as well as the failing member's edit.
++    let mut late = unpacked_cutout();
++    let group = active(&late);
++    late.edit("Own sparse oversized member", |doc, _| {
++        let format = doc.layer(group).unwrap().children().unwrap()[0].surface().unwrap().format();
++        let mut pixels = photocraft_raster::Surface::new(format);
++        pixels.write_region(photocraft_geom::Rect::new(0, 0, 1, 1), &[1.0, 0.0, 0.0, 1.0]);
++        pixels.write_region(photocraft_geom::Rect::new(4096, 4096, 4097, 4097), &[0.0, 1.0, 0.0, 1.0]);
++        doc.layer_mut(group).unwrap().children_mut().unwrap().push(Layer::new("Own sparse member", LayerContent::Raster(pixels)));
++        Ok(())
++    })
++    .unwrap();
++    refused(&mut late, &offset(1, 1), "background-fill limit");
++}
++
++/// The real worker loop: an Apply that starts from an earlier Apply's editable source (here a
++/// masked cutout Smart Object), unpacks it and offsets the unpacked layer.
++#[test]
++fn worker_offsets_the_group_an_unpacked_masked_source_leaves_active() {
++    let mut session = cutout();
++    session.execute("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
++    rect_mask(&mut session, 5, 3, 7, 6);
++    let (_, _, bytes) = super::super::transfer::encode(&session.active().unwrap().doc, true, false, super::super::MAX_NATIVE_BYTES).unwrap();
++    let run = |steps: &[Value]| {
++        let dir = tempfile::tempdir().unwrap();
++        std::fs::write(dir.path().join("source.pcraft"), &bytes).unwrap();
++        let mut requests = vec![json!({"command":"begin","id":1,"sourceLayerIndex":0})];
++        requests.extend(steps.iter().cloned());
++        requests.push(json!({"command":"finish","id":99,"renderOnly":true}));
++        let _turn = super::super::transport_tests::SESSIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++        let input = requests.iter().map(|r| format!("{r}\n")).collect::<String>();
++        let mut out = Vec::new();
++        super::super::serve_session(
++            dir.path().canonicalize().unwrap(),
++            &mut input.as_bytes(),
++            &mut out,
++            super::super::Memory { limit: 8 << 30, resident: || 0, transfer: super::super::MAX_NATIVE_BYTES },
++        )
++        .unwrap();
++        let replies: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
++        let png = dir.path().join("result.png");
++        (replies, png.exists().then(|| std::fs::read(png).unwrap()))
++    };
++    let convert = json!({"command":"step","id":2,"descriptor":{"_obj":"placedLayerConvertToLayers"}});
++    let step = json!({"command":"step","id":3,"descriptor":offset(2, -1)});
++    let (unshifted, plain) = run(std::slice::from_ref(&convert));
++    let (replies, shifted) = run(&[convert, step]);
++    assert!(replies.iter().all(|reply| reply["ok"] == true), "{replies:?}");
++    let state = |reply: &Value| reply["result"]["state"].clone();
++    let group = state(&replies[1])["activeLayer"].clone();
++    assert_eq!(state(&replies[1])["layers"][0]["kind"], "Group", "the unpacked masked source is a Group: {replies:?}");
++    assert_eq!(state(&replies[1])["layers"][0]["id"], group);
++    assert_eq!(state(&replies[2])["activeLayer"], group, "the offset keeps the unpacked Group active");
++    assert_eq!(state(&replies[2])["layers"][0]["kind"], "Group");
++    assert_eq!(state(&replies[2])["layers"][0]["children"].as_array().map(Vec::len), Some(1));
++    assert_eq!(state(&replies[2])["layers"][0]["hasMask"], true);
++    assert_ne!(shifted.unwrap(), plain.unwrap(), "the delivered render must carry the offset");
++    assert!(unshifted.iter().all(|reply| reply["ok"] == true));
 +}
 diff --git a/apps/photocraft/src/actionjson/assets.rs b/apps/photocraft/src/actionjson/assets.rs
 new file mode 100644
@@ -3092,10 +3554,10 @@ index 0000000..5707e67
 +}
 diff --git a/apps/photocraft/src/actionjson/mapper.rs b/apps/photocraft/src/actionjson/mapper.rs
 new file mode 100644
-index 0000000..48a13b4
+index 0000000..4b3cf6a
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/mapper.rs
-@@ -0,0 +1,351 @@
+@@ -0,0 +1,356 @@
 +//! Translate supported Photoshop Action Manager JSON into PhotoCraft commands. The caller
 +//! chooses an isolated session and owns its document lifecycle and publication.
 +
@@ -3103,11 +3565,13 @@ index 0000000..48a13b4
 +
 +use photocraft_engine::{EngineError, Result};
 +
++mod diagnose;
++
 +/// Translate one supported mutation. Unsupported events and options fail before any edit.
 +pub fn translate(descriptor: &Value) -> Result<(&'static str, Value)> {
-+    let unsupported = || EngineError::BadParams { cmd: "plugincraft.batchPlay".into(), msg: "unsupported Photoshop action or options".into() };
++    let unsupported = || EngineError::BadParams { cmd: "plugincraft.batchPlay".into(), msg: diagnose::explain(descriptor) };
 +    let name = descriptor.get("_obj").and_then(Value::as_str).ok_or_else(unsupported)?;
-+    match name {
++    let translated = match name {
 +        "set" => set(descriptor),
 +        "make" => group(descriptor),
 +        "select" => select(descriptor),
@@ -3162,7 +3626,10 @@ index 0000000..48a13b4
 +        "transform" => transform(descriptor),
 +        _ => None,
 +    }
-+    .ok_or_else(unsupported)
++    .ok_or_else(unsupported);
++    #[cfg(test)]
++    assert!(translated.is_err() || diagnose::lists_every_field(descriptor), "diagnose::KNOWN must list every field of {descriptor}");
++    translated
 +}
 +
 +fn fields(value: &Value, allowed: &[&str]) -> bool {
@@ -3447,12 +3914,190 @@ index 0000000..48a13b4
 +
 +#[cfg(test)]
 +mod tests;
+diff --git a/apps/photocraft/src/actionjson/mapper/diagnose.rs b/apps/photocraft/src/actionjson/mapper/diagnose.rs
+new file mode 100644
+index 0000000..a77e5b4
+--- /dev/null
++++ b/apps/photocraft/src/actionjson/mapper/diagnose.rs
+@@ -0,0 +1,172 @@
++//! Explain why `translate` refused a descriptor, so a panel's failing step can be identified
++//! from its error alone. The message names the action and the refused field or dialog mode,
++//! and gives the descriptor's shape: field names and the descriptor grammar's class, unit and
++//! reference identifiers. Strings, numbers, names, paths, IDs and enumeration values appear
++//! only as their JSON type, and text that is not a plain identifier is never repeated.
++
++use serde_json::Value;
++
++/// Fields each action accepts in any supported variant, including the variants
++/// `actionjson::apply` and the workspace loop handle before `translate`.
++const KNOWN: &[(&str, &[&str])] = &[
++    ("set", &["_target", "to"]),
++    ("make", &["_target", "from", "using", "new", "at", "duplicate"]),
++    ("select", &["_target", "makeVisible", "selectionModifier", "layerID"]),
++    ("delete", &["_target"]),
++    ("move", &["_target", "to"]),
++    ("get", &["_target"]),
++    ("placedLayerConvertToLayers", &[]),
++    ("ungroupLayersEvent", &["_target"]),
++    ("newPlacedLayer", &[]),
++    ("placedLayerEditContents", &["forceNotify"]),
++    ("copyToLayer", &[]),
++    ("invert", &[]),
++    ("rasterizeLayer", &["_target", "what"]),
++    ("mergeLayersNew", &[]),
++    ("applyLocking", &["_target", "layerLocking"]),
++    ("gaussianBlur", &["radius"]),
++    ("surfaceBlur", &["radius", "threshold"]),
++    ("unsharpMask", &["radius", "amount", "threshold"]),
++    ("oilPaint", &["lightingOn", "stylization", "cleanliness", "brushScale", "microBrush", "lightDirection", "specularity"]),
++    ("blackAndWhite", &["presetKind", "red", "yellow", "grain", "cyan", "blue", "magenta", "useTint", "tintColor"]),
++    ("canvasSize", &["width", "height", "horizontal", "vertical"]),
++    ("convertToProfile", &["_target", "toMode", "intent", "dither", "flatten", "mapBlack", "rasterizePlaced", "shadowMode"]),
++    ("transform", &["_target", "freeTransformCenterState", "position", "offset", "width", "height", "linked", "interfaceIconFrameDimmed"]),
++    ("close", &["lowerCase", "saving", "forceNotify"]),
++    ("save", &[]),
++];
++
++/// Keys whose string value is a class, unit or property identifier of the descriptor grammar.
++const IDENTIFIER_KEYS: &[&str] = &["_obj", "_ref", "_class", "_enum", "_unit", "_property"];
++/// Public dialog modes; any other text is reported as unrecognized.
++const DIALOG_MODES: &[&str] = &["display", "dontDisplay", "silent"];
++const MAX_SHAPE: usize = 200;
++const MAX_FIELDS: usize = 3;
++/// The engine error adds about 50 bytes of its own prefix.
++const MAX_MESSAGE: usize = 440;
++
++/// Fields every action may carry; `mapper::action_fields` checks their values.
++const METADATA: &[&str] = &["_obj", "_isCommand", "_options"];
++const PREFIX: &str = "unsupported Photoshop action or options";
++
++pub(super) fn known_fields(action: &str) -> Option<&'static [&'static str]> {
++    KNOWN.iter().find(|(name, _)| *name == action).map(|(_, fields)| *fields)
++}
++
++fn identifier(text: &str) -> Option<&str> {
++    let mut chars = text.chars();
++    let first = chars.next()?;
++    (text.len() <= 40 && (first.is_ascii_alphabetic() || first == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some(text)
++}
++
++pub(super) fn explain(descriptor: &Value) -> String {
++    let mut message = reason(descriptor);
++    // Only ASCII is written, so any byte index is a character boundary.
++    if message.len() > MAX_MESSAGE {
++        message.truncate(MAX_MESSAGE);
++        message.push_str("...");
++    }
++    message
++}
++
++/// In tests, every field of a descriptor `translate` accepted must be listed in `KNOWN`, so a
++/// refusal never blames a supported field.
++#[cfg(test)]
++pub(super) fn lists_every_field(descriptor: &Value) -> bool {
++    let known = descriptor.get("_obj").and_then(Value::as_str).and_then(known_fields).unwrap_or_default();
++    descriptor.as_object().is_some_and(|fields| fields.keys().all(|key| METADATA.contains(&key.as_str()) || known.contains(&key.as_str())))
++}
++
++fn reason(descriptor: &Value) -> String {
++    let Some(action) = descriptor.get("_obj").and_then(Value::as_str) else {
++        return format!("{PREFIX}: the descriptor names no action");
++    };
++    let Some(action) = identifier(action) else {
++        return format!("{PREFIX}: the action name is not a recognized identifier");
++    };
++    let shape = shape(descriptor);
++    let Some(known) = known_fields(action) else {
++        return format!("{PREFIX}: action \"{action}\" is not supported; shape {shape}");
++    };
++    let fields = descriptor.as_object().into_iter().flatten();
++    let unknown: Vec<&str> = fields.map(|(key, _)| key.as_str()).filter(|key| !METADATA.contains(key) && !known.contains(key)).collect();
++    if !unknown.is_empty() {
++        let mut named: Vec<String> =
++            unknown.iter().take(MAX_FIELDS).map(|key| identifier(key).map_or_else(|| "an unrecognized name".into(), |key| format!("\"{key}\""))).collect();
++        if unknown.len() > MAX_FIELDS {
++            named.push(format!("{} more", unknown.len() - MAX_FIELDS));
++        }
++        return format!("{PREFIX}: action \"{action}\" has unsupported field {}; shape {shape}", named.join(", "));
++    }
++    if descriptor.get("_isCommand").is_some_and(|flag| !flag.is_boolean()) {
++        return format!("{PREFIX}: action \"{action}\" has a non-boolean \"_isCommand\"; shape {shape}");
++    }
++    if let Some(options) = descriptor.get("_options")
++        && *options != serde_json::json!({"dialogOptions": "dontDisplay"})
++    {
++        let mode = options.get("dialogOptions").and_then(Value::as_str).filter(|mode| DIALOG_MODES.contains(mode));
++        let requested = mode.map_or_else(|| "unrecognized dialog options".into(), |mode| format!("dialog mode \"{mode}\""));
++        return format!("{PREFIX}: action \"{action}\" requests {requested}; only noninteractive \"dontDisplay\" is supported; shape {shape}");
++    }
++    format!(
++        "{PREFIX}: action \"{action}\" has supported fields, but a target, reference, unit, enumeration or range is outside the supported contract; shape {shape}"
++    )
++}
++
++/// A bounded, value-free outline of the descriptor.
++fn shape(descriptor: &Value) -> String {
++    let mut out = String::new();
++    outline(descriptor, 0, &mut out);
++    if out.len() > MAX_SHAPE {
++        out.truncate(MAX_SHAPE);
++        out.push_str("...");
++    }
++    out
++}
++
++fn outline(value: &Value, depth: usize, out: &mut String) {
++    if out.len() > MAX_SHAPE {
++        return;
++    }
++    match value {
++        Value::Null => out.push_str("null"),
++        Value::Bool(_) => out.push_str("bool"),
++        Value::Number(_) => out.push_str("num"),
++        Value::String(_) => out.push_str("str"),
++        Value::Array(_) | Value::Object(_) if depth >= 4 => out.push_str(if value.is_array() { "[...]" } else { "{...}" }),
++        Value::Array(items) => {
++            out.push('[');
++            for (i, item) in items.iter().take(MAX_FIELDS).enumerate() {
++                if i > 0 {
++                    out.push(',');
++                }
++                outline(item, depth + 1, out);
++            }
++            if items.len() > MAX_FIELDS {
++                out.push_str(&format!(",...+{}", items.len() - MAX_FIELDS));
++            }
++            out.push(']');
++        }
++        Value::Object(fields) => {
++            out.push('{');
++            for (i, (key, item)) in fields.iter().take(8).enumerate() {
++                if i > 0 {
++                    out.push(',');
++                }
++                out.push_str(identifier(key).unwrap_or("?"));
++                out.push(':');
++                match item.as_str() {
++                    Some(text) if IDENTIFIER_KEYS.contains(&key.as_str()) => out.push_str(identifier(text).unwrap_or("str")),
++                    _ => outline(item, depth + 1, out),
++                }
++                if out.len() > MAX_SHAPE {
++                    return;
++                }
++            }
++            if fields.len() > 8 {
++                out.push_str(&format!(",...+{}", fields.len() - 8));
++            }
++            out.push('}');
++        }
++    }
++}
 diff --git a/apps/photocraft/src/actionjson/mapper/tests.rs b/apps/photocraft/src/actionjson/mapper/tests.rs
 new file mode 100644
-index 0000000..bebd854
+index 0000000..039691f
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/mapper/tests.rs
-@@ -0,0 +1,406 @@
+@@ -0,0 +1,467 @@
 +use super::translate;
 +use photocraft_engine::{Session, doc::LayerContent, inspect};
 +use serde_json::{Value, json};
@@ -3858,6 +4503,67 @@ index 0000000..bebd854
 +    assert_eq!(session.active_index(), Some(0));
 +    run(&mut session, json!({"_obj":"placedLayerEditContents"}));
 +    assert_eq!(inspect::document(session.active().unwrap())["width"], 40);
++}
++
++fn rejection(descriptor: Value) -> String {
++    translate(&descriptor).unwrap_err().to_string()
++}
++
++/// The clause before `; shape` names what was refused; the shape repeats every field.
++fn reason(message: &str) -> &str {
++    message.split("; shape").next().unwrap()
++}
++
++#[test]
++fn unsupported_actions_name_the_refused_action_field_or_mode_without_descriptor_values() {
++    let own_name = "Own private layer 7f3a";
++    let unknown_action = rejection(json!({"_obj":"ownUnlistedEvent","_target":[{"_ref":"layer","_name":own_name}]}));
++    let unknown_field = rejection(json!({"_obj":"gaussianBlur","radius":pixel(4.25),"ownExtraField":{"_path":"/private/own.psd"}}));
++    let bad_value = rejection(set(json!({"_obj":"layer","opacity":{"_unit":"pixelsUnit","_value":61.5}})));
++    let interactive = rejection(json!({"_obj":"newPlacedLayer","_options":{"dialogOptions":"display"}}));
++
++    assert!(unknown_action.contains("ownUnlistedEvent"), "{unknown_action}");
++    assert!(reason(&unknown_field).contains("ownExtraField") && !reason(&unknown_field).contains("radius"), "{unknown_field}");
++    // A supported field set with a refused value is not blamed on a field; the shape shows the unit.
++    assert!(reason(&bad_value).contains("\"set\"") && !reason(&bad_value).contains("opacity") && bad_value.contains("pixelsUnit"), "{bad_value}");
++    assert!(reason(&interactive).contains("display") && reason(&interactive).contains("newPlacedLayer"), "{interactive}");
++    let reasons = [&unknown_action, &unknown_field, &bad_value, &interactive].map(|m| reason(m));
++    for (i, a) in reasons.iter().enumerate() {
++        assert!(reasons[i + 1..].iter().all(|b| a != b), "{reasons:?}");
++    }
++    for message in [&unknown_action, &unknown_field, &bad_value, &interactive] {
++        for value in [own_name, "61.5", "4.25", "/private"] {
++            assert!(!message.contains(value), "{message} leaks {value}");
++        }
++    }
++}
++
++#[test]
++fn unsupported_action_diagnostics_stay_bounded_and_never_echo_unrecognized_text() {
++    let long = "x".repeat(10_000);
++    let mut wide = serde_json::Map::new();
++    for i in 0..5_000 {
++        wide.insert(format!("ownField{i}"), json!(i));
++    }
++    wide.insert("_obj".into(), json!("set"));
++    let mut deep = json!("leaf");
++    for _ in 0..200 {
++        deep = json!({"_obj":"layer","to":[deep]});
++    }
++    for descriptor in [
++        json!({"_obj":"own action\nwith spaces"}),
++        json!({"_obj":long}),
++        json!({"_obj":"set", long.clone(): 1, "bad key\n": 2}),
++        Value::Object(wide),
++        json!({"_obj":"set","_target":[target("layer")],"to":deep}),
++        json!({"_obj":"newPlacedLayer","_options":{"dialogOptions":long}}),
++        json!({"_obj":7}),
++        json!([]),
++    ] {
++        let message = rejection(descriptor);
++        assert!(message.len() <= 512, "{} bytes", message.len());
++        assert!(!message.contains("xxxxxxxx") && !message.contains("spaces") && !message.contains('\n'), "{message}");
++    }
 +}
 diff --git a/apps/photocraft/src/actionjson/pixels.rs b/apps/photocraft/src/actionjson/pixels.rs
 new file mode 100644

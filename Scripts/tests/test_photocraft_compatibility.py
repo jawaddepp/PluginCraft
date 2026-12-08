@@ -174,19 +174,31 @@ class CompatibilityTests(unittest.TestCase):
                  "rewrapping_unpacked_contents_after_a_psd_restore_keeps_only_the_files_in_use",
                  "wrapping_an_unedited_restored_smart_object_keeps_the_file_it_uses")
         lines = "".join(f"test actionjson::layered_transfer_tests::{name} ... ok\n" for name in names)
-        passing = lines + "test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out;\n"
-        for invalid in (passing.replace("50 passed", "0 passed"),
-                        passing.replace("50 passed", "47 passed"),
-                        passing.replace("50 passed", "49 passed"),
+        for module, names in (
+            ("adjust::group_offset_tests", (
+                "offset_on_an_unpacked_group_shifts_its_layer_and_keeps_the_group_mask_in_place",
+                "group_offset_reaches_every_nested_pixel_layer_and_smart_object_in_one_undoable_edit",
+                "group_offset_on_an_empty_or_uniform_group_succeeds_without_an_edit",
+                "group_offset_refuses_without_a_partial_edit_when_any_layer_cannot_be_offset",
+                "worker_offsets_the_group_an_unpacked_masked_source_leaves_active")),
+            ("mapper::tests", (
+                "unsupported_action_diagnostics_stay_bounded_and_never_echo_unrecognized_text",
+                "unsupported_actions_name_the_refused_action_field_or_mode_without_descriptor_values")),
+        ):
+            lines += "".join(f"test actionjson::{module}::{name} ... ok\n" for name in names)
+        passing = lines + "test result: ok. 57 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out;\n"
+        for invalid in (passing.replace("57 passed", "0 passed"),
+                        passing.replace("57 passed", "47 passed"),
+                        passing.replace("57 passed", "56 passed"),
                         passing.replace("0 ignored", "1 ignored"),
                         *(passing.replace(line + "\n", "") for line in lines.splitlines())):
             log.write_text(invalid)
             with self.assertRaises(compatibility.QualificationError):
                 compatibility.worker_test_count(log)
         log.write_text(passing)
-        self.assertEqual(compatibility.worker_test_count(log), 50)
-        log.write_text(passing.replace("50 passed", "51 passed"))
-        self.assertGreater(compatibility.worker_test_count(log), 50)
+        self.assertEqual(compatibility.worker_test_count(log), 57)
+        log.write_text(passing.replace("57 passed", "58 passed"))
+        self.assertGreater(compatibility.worker_test_count(log), 57)
 
     def test_history_gate_requires_both_stamp_regressions_and_no_ignored_tests(self):
         log = self.root / "history.log"

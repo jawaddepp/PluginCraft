@@ -22,7 +22,7 @@ library="$work/libPluginCraftHost.dylib"
   Shared/UXPWire.swift Sources/CCXPackage.swift Sources/PhotoCraftBridge.swift Sources/UXPPanelHost.swift Sources/PanelNetworkPolicy.swift Sources/EditorPanelDock.swift \
   Sources/PanelRemoteWebView.swift Sources/PanelPreviewCache.swift Sources/PanelHTTPTransfer.swift \
   Sources/UXPPixels.swift Sources/NativeActionWorkspace.swift Sources/SavedCCXLibrary.swift Sources/PanelFolderGrants.swift \
-  NativeHost/EmbeddedPhotoCraft.swift NativeHost/SavedCCXPicker.swift "$work/install.o" -o "$library" \
+  NativeHost/EmbeddedPhotoCraft.swift NativeHost/SavedCCXPicker.swift Sources/PanelColorPicker.swift "$work/install.o" -o "$library" \
   -Xlinker -install_name -Xlinker @rpath/libPluginCraftHost.dylib
 
 (
