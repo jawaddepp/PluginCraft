@@ -75,6 +75,8 @@ Run `./install-native.sh --check` to compare your official PhotoCraft version wi
 
 Native workspace checkpoints are included in the 0.24.3 source integration. The older source baselines retain the conservative refusal when a discarded preview contains native edits.
 
+The 0.24.3 source integration also restores the canvas pins for Field, Iris, Spin and Tilt-Shift Blur. Enable **View → Show → Edit Pins** to show them; dragging a pin or its handles updates the dialog's geometry fields. Pins belong to the active document's primary canvas. This backports [PhotoCraft's upstream repair #21940](https://github.com/storytold/photocraft/pull/21940) by Dan (Bobderto) and David Mann. Path Blur controls are outside this repair.
+
 To update a separate source-built app, save your work, quit **PhotoCraft with PluginCraft**, and run the installer from the newer PluginCraft source.
 
 ### Build from a local PhotoCraft checkout
