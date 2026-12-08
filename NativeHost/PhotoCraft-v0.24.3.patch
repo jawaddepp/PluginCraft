@@ -2524,10 +2524,10 @@ index 0000000..8ebe978
 +}
 diff --git a/apps/photocraft/src/actionjson/layered_transfer_tests.rs b/apps/photocraft/src/actionjson/layered_transfer_tests.rs
 new file mode 100644
-index 0000000..ec6d5e6
+index 0000000..5707e67
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/layered_transfer_tests.rs
-@@ -0,0 +1,557 @@
+@@ -0,0 +1,562 @@
 +//! Layered results after the host re-exports a restored effect as PSD (Undo or Redo, then Apply).
 +//!
 +//! Fixtures are generated here: a gradient/checker source and pseudo-random "dot" layers with
@@ -3075,9 +3075,14 @@ index 0000000..ec6d5e6
 +fn wrapping_an_unedited_restored_smart_object_keeps_the_file_it_uses() {
 +    let first = tempfile::tempdir().unwrap();
 +    let index = first_apply(first.path(), false);
-+    let restored = apply_after_restore(first.path(), index, |_| MAX_NATIVE_BYTES, |worker| {
-+        worker.step(json!({"_obj":"newPlacedLayer"}));
-+    });
++    let restored = apply_after_restore(
++        first.path(),
++        index,
++        |_| MAX_NATIVE_BYTES,
++        |worker| {
++            worker.step(json!({"_obj":"newPlacedLayer"}));
++        },
++    );
 +    let (reply, delivered) = restored.from_psd;
 +    native_bytes(&reply);
 +    let (from_psd, from_native) = (tree(&delivered.unwrap()), tree(&restored.from_native.1));
