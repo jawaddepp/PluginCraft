@@ -88,6 +88,8 @@ jobs:
           node --version
           xcrun swiftc --version
       - name: Qualify source, native worker, bridge and installer
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 Scripts/photocraft_compatibility.py qualify \
             --candidate "$RUNNER_TEMP/discovery/candidate.json" \
