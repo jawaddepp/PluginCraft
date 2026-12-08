@@ -4,7 +4,7 @@ PluginCraft runs supported Photoshop UXP commands and HTML panels directly from 
 
 ## Quick start on macOS
 
-1. Download `PluginCraft-v0.4.18-Patcher-arm64.zip` from the [latest PluginCraft release](https://github.com/jawaddepp/PluginCraft/releases/latest). Unzip it on an Apple silicon Mac with macOS 13 or newer. Keep this patcher: it can find compatible support for other official PhotoCraft versions automatically.
+1. Download `PluginCraft-v0.4.19-Patcher-arm64.zip` from the [latest PluginCraft release](https://github.com/jawaddepp/PluginCraft/releases/latest). Unzip it on an Apple silicon Mac with macOS 13 or newer. Keep this patcher: it can find compatible support for other official PhotoCraft versions automatically.
 2. Save your work and quit **PhotoCraft**. Open **PhotoCraft PluginCraft Patcher** and click **Apply Patch**. It detects the exact installed build and uses its bundled support or downloads a matching verified package from PluginCraft's GitHub releases. You can cancel preparation before patching begins. The default target is `/Applications/PhotoCraft.app`; use **Choose App…** for another copy in a folder you can write to.
 3. Open **PhotoCraft** at its usual location. Its icon, bundle ID, and settings are preserved. If **Allow Agent Control** is disabled in PhotoCraft under **Preferences → Integrations**, enable it and relaunch PhotoCraft to use PluginCraft.
 
@@ -15,6 +15,8 @@ If you use a patcher from PluginCraft 0.4.17 or earlier, download the new patche
 To update PluginCraft on the same PhotoCraft version, quit PhotoCraft and open the new patcher. Click **Restore** and **Done**. Open the new patcher again and click **Apply Patch** to install the update.
 
 If you've already updated PhotoCraft itself, quit it and open the same patcher. It looks for support matching the new version and executable fingerprint. Each PhotoCraft version has its own backup folder, preserving earlier backups. If support has not passed qualification yet, the patcher explains this and leaves the app unchanged. The small universal download retrieves support online. Larger version-labelled downloads bundle one payload for offline installation and can fetch support for other versions through the same interface.
+
+The v0.4.19 offline package and native color-preview rollback update are qualified for PhotoCraft **0.24.3**. On earlier PhotoCraft versions, the universal patcher retrieves their latest separately qualified package, which may have an earlier PluginCraft version.
 
 Compatibility releases are prepared by a scheduled build workflow. It merges a new official source release into the reviewed integration, builds it, and requires automated worker, bridge, installer recovery, signature, and package checks before publication. Source conflicts or failed checks stop publication and can require maintenance. A qualified payload is still required for each build; the universal interface does not guarantee compatibility with an unreleased version.
 
