@@ -582,8 +582,10 @@
         if (modal.workspace) return modal.workspace;
         verifyCapturedSource(modal);
         modal.workspaceAttempted = true;
-        const { state: snapshot } = await workspaceRequest(modal, { command: 'begin' });
-        const workspace = { documents: new Map(), documentAliases: new Map(), activeID: null };
+        const response = await workspaceRequest(modal, { command: 'begin' });
+        const { state: snapshot, result } = response;
+        const workspace = { documents: new Map(), documentAliases: new Map(), activeID: null,
+            historyCheckpoints: result?.historyCheckpoints === true && response.historyCheckpoints === true };
         const doc = captureWorkspaceState(workspace, snapshot);
         const prepared = modal.reservedDestination;
         if (prepared && prepared.key === editorDestination?.key && prepared.id !== sourceID &&
@@ -591,7 +593,34 @@
             doc.reservedRoot = {preparedID: prepared.id, openedID: sourceID};
         }
         modal.workspace = workspace;
+        // Scopes opened before the first native action all share this unchanged native input.
+        // Install their checkpoints before any queued action can mutate it. A scope whose own
+        // boundary task is already queued belongs after the earlier tasks, so it is skipped here.
+        for (const suspension of modal.suspensions) {
+            if (!suspension.nativePending) await checkpointHistory(modal, suspension);
+        }
         return workspace;
+    }
+
+    function copyWorkspace(workspace) {
+        if (!workspace) return null;
+        return {...workspace, documentAliases: new Map(workspace.documentAliases),
+            documents: new Map(Array.from(workspace.documents, ([id, doc]) => [id, {...doc,
+                aliases: new Map(doc.aliases), rawLayerIDs: new Map(doc.rawLayerIDs), handles: new Map(doc.handles),
+                roots: doc.roots.slice(), selection: doc.selection.slice(),
+                reservedRoot: doc.reservedRoot && {...doc.reservedRoot},
+                layers: new Map(Array.from(doc.layers, ([layerID, layer]) => [layerID, {...layer,
+                    children: layer.children.slice(), bounds: {...layer.bounds},
+                    actionProperties: layer.actionProperties == null ? layer.actionProperties : JSON.parse(JSON.stringify(layer.actionProperties))
+                }]))
+            }]))};
+    }
+
+    async function checkpointHistory(modal, suspension) {
+        if (suspension.nativeCheckpoint || !modal.workspace?.historyCheckpoints) return;
+        await workspaceRequest(modal, {command: 'checkpoint', checkpointID: suspension.id});
+        suspension.workspace = copyWorkspace(modal.workspace);
+        suspension.nativeCheckpoint = true;
     }
 
     function workspaceRequest(modal, params) {
@@ -1280,51 +1309,106 @@
             if (transaction !== modal || modal.finishing) throw new Error('The history suspension belongs to an ended operation.');
             if (foreignModalInput()) throw new Error('The history suspension belongs to another input operation.');
         };
+        const captureHistoryScope = suspension => {
+            Object.assign(suspension, {saved: snapshot(), wrote: modal.wrote,
+                unsupportedAction: modal.unsupportedAction, nativeMutationVersion: modal.nativeMutationVersion,
+                nativeChanged: modal.nativeChanged === true, preview: modal.preview, releaseLayers: modal.releaseLayers});
+        };
         const hostControl = Object.freeze({
             async suspendHistory(options) {
                 requireHistoryOwner();
-                // Register directly on the queue present at this call. Later tasks must start
-                // after the snapshot; an idle scope stays synchronous, including virtual mode.
-                if (modal.busy > 0) {
-                    await modal.workspaceQueue;
-                    requireHistoryOwner();
-                }
                 const id = options.documentID ?? options.historyStateInfo?.target?.find(ref => ref._ref === 'document')?._id;
                 const title = options.name ?? options.historyStateInfo?.name;
                 verifyDocument(id);
-                const suspension = {
-                    id: nextHistoryID++, saved: snapshot(), wrote: modal.wrote,
-                    unsupportedAction: modal.unsupportedAction, nativeMutationVersion: modal.nativeMutationVersion
-                };
-                // A nested scope suspends inside the outer one; neither replaces the other.
+                if (modal.suspensions.length >= 32 || !Number.isSafeInteger(nextHistoryID)) {
+                    throw new Error('The operation exceeded the supported history suspension limit.');
+                }
+                const nativePending = modal.workspaceRequested || modal.workspace != null;
+                const suspension = {id: nextHistoryID++, nativePending, nativeCheckpoint: false};
                 modal.suspensions.push(suspension);
-                modal.preview ||= /^(?:Filter Archive )?preview$/i.test(title || '');
-                modal.releaseLayers ||= releasesLayerStructure(title);
+                const capture = () => {
+                    requireHistoryOwner();
+                    verifyDocument(id);
+                    captureHistoryScope(suspension);
+                    modal.preview ||= /^(?:Filter Archive )?preview$/i.test(title || '');
+                    modal.releaseLayers ||= releasesLayerStructure(title);
+                };
+                if (nativePending) {
+                    // Queue the checkpoint at this call, before any later native action. An
+                    // extra await before enqueueing would move the boundary past that action.
+                    await workspaceTask(async () => {
+                        capture();
+                        await checkpointHistory(modal, suspension);
+                        suspension.nativePending = false;
+                    });
+                } else {
+                    // Virtual-only scopes retain their synchronous call-time boundary. If a
+                    // native workspace starts later, startWorkspace installs their checkpoints.
+                    capture();
+                }
                 return suspension.id;
             },
             async resumeHistory(id, commit = true) {
                 requireHistoryOwner();
-                // Finish only work issued before this call, without absorbing later tasks or
-                // yielding while idle. The await reaction precedes any later queued work.
-                if (modal.busy > 0) {
-                    await modal.workspaceQueue;
+                const calledIndex = modal.suspensions.findIndex(suspension => suspension.id === id && !suspension.closing);
+                if (calledIndex < 0) {
+                    throw new Error('The history suspension is no longer active.');
+                }
+                const ending = commit ? [modal.suspensions[calledIndex]] : modal.suspensions.slice(calledIndex);
+                for (const scope of ending) scope.closing = true;
+                const resume = async () => {
                     requireHistoryOwner();
-                }
-                const index = modal.suspensions.findIndex(suspension => suspension.id === id);
-                if (index < 0) throw new Error('The history suspension is no longer active.');
-                const suspension = modal.suspensions[index];
-                if (!commit) {
-                    if (modal.nativeMutationVersion !== suspension.nativeMutationVersion) {
-                        modal.workspaceFailure ??= new Error('The native Photoshop operation rolled back its history.');
+                    const index = modal.suspensions.findIndex(suspension => suspension.id === id);
+                    if (index < 0) throw new Error('The history suspension is no longer active.');
+                    const suspension = modal.suspensions[index];
+                    if (!commit) {
+                        if (suspension.nativeCheckpoint) {
+                            const restored = await workspaceRequest(modal, {command: 'restoreCheckpoint', checkpointID: id});
+                            requireHistoryOwner();
+                            const workspace = copyWorkspace(suspension.workspace);
+                            const expected = workspace?.documents.get(workspace.activeID);
+                            if (!expected || restored?.state?.documentId !== expected.rawID ||
+                                restored.state.width !== expected.width || restored.state.height !== expected.height) {
+                                throw new Error('PhotoCraft restored a different native history checkpoint.');
+                            }
+                            // Keep IDs and pre-scope handles, discard aliases for anything created
+                            // inside the scope, and refresh the restored active document metadata.
+                            captureWorkspaceState(workspace, restored.state);
+                            for (const [docID, doc] of workspace.documents) {
+                                const live = modal.workspace.documents.get(docID);
+                                if (!live || live.rawID !== doc.rawID) continue;
+                                doc.handle ??= live.handle;
+                                for (const [layerID, handle] of live.handles) {
+                                    if (!doc.handles.has(layerID) && doc.layers.has(workspaceLayerID(doc, layerID))) {
+                                        doc.handles.set(layerID, handle);
+                                    }
+                                }
+                            }
+                            modal.workspace = workspace;
+                        } else if (modal.nativeMutationVersion !== suspension.nativeMutationVersion) {
+                            // Older workers and direct asset placement have no reversible native
+                            // checkpoint. They keep the conservative whole-operation refusal.
+                            modal.workspaceFailure ??= new Error('The native Photoshop operation rolled back its history.');
+                        }
+                        restore(suspension.saved);
+                        modal.wrote = suspension.wrote;
+                        modal.unsupportedAction = suspension.unsupportedAction;
+                        modal.nativeChanged = suspension.nativeChanged;
+                        modal.preview = suspension.preview;
+                        modal.releaseLayers = suspension.releaseLayers;
+                    } else {
+                        if (suspension.nativeCheckpoint) {
+                            await workspaceRequest(modal, {command: 'releaseCheckpoint', checkpointID: id});
+                            requireHistoryOwner();
+                        }
                     }
-                    restore(suspension.saved);
-                    modal.wrote = suspension.wrote;
-                    modal.unsupportedAction = suspension.unsupportedAction;
-                    // Rolling back a scope also ends the scopes opened inside it.
-                    modal.suspensions.length = index;
-                } else {
-                    modal.suspensions.splice(index, 1);
-                }
+                    // A later unawaited suspend belongs after this boundary, even if it was
+                    // already reserved while this restore waited on an earlier worker step.
+                    modal.suspensions = modal.suspensions.filter(scope => !ending.includes(scope));
+                };
+                // Register the restore/release before work issued after this call. The queue
+                // also latches a checkpoint failure even if a plug-in catches its rejection.
+                return modal.workspaceRequested || modal.workspace != null ? workspaceTask(resume) : resume();
             }
         });
         try {

@@ -43,7 +43,7 @@ REQUIRED_GATES = {
     "reviewed-patch-apply", "reviewed-patch-reverse-check", "parity-forward", "parity-reverse",
     "helper-tests", "resolver-tests", "swift-host-typecheck", "editor-dock-key-tests", "history-sync-smoke", "history-version-tests", "history-version-test-count", "worker-tests", "worker-test-count",
     "panelactions", "panelnativeactions", "panelactionordering", "paneldownloadbridge", "panelstorageurl", "panelkeyboardshortcuts",
-    "panelcolorpicker", "panelcolorpickerintegration", "panel-feedback-logic",
+    "panelcolorpicker", "panelcolorpickerintegration", "panelnativehistory", "panel-feedback-logic",
     "ccx-smoke", "uxp-smoke", "panel-smoke", "native-release-build", "native-cli-build",
     "candidate-signature", "native-history-sync", "actual-worker-native-and-psd-reapply", "official-developer-id", "official-arm64", "patcher-build", "payload-format-smoke",
     "patcher-package", "inplace-and-native-bridge", "official-stock-still-signed", "patcher-archive-parity",
@@ -618,7 +618,7 @@ def qualify(root: Path, candidate_path: Path, work: Path, output: Path) -> dict:
     gates.run("rust-toolchain", ["rustc", "--version"], env=env)
     gates.run("node-toolchain", ["node", "--version"])
     gates.run("helper-tests", [sys.executable, "-m", "unittest", "discover", "-s", "Scripts/tests", "-v"], cwd=root)
-    for suite in ("PanelActions", "PanelNativeActions", "PanelActionOrdering", "PanelDownloadBridge", "PanelStorageURL", "PanelKeyboardShortcuts", "PanelColorPicker", "PanelColorPickerIntegration"):
+    for suite in ("PanelActions", "PanelNativeActions", "PanelActionOrdering", "PanelDownloadBridge", "PanelStorageURL", "PanelKeyboardShortcuts", "PanelColorPicker", "PanelColorPickerIntegration", "PanelNativeHistory"):
         gates.run(suite.lower(), ["node", f"Tests/{suite}.cjs"], cwd=root)
     gates.run("panel-feedback-logic", [root / "Tests/PanelFeedbackLogic.sh"], cwd=root)
     gates.run("swift-host-typecheck", ["/usr/bin/xcrun", "swiftc", "-typecheck", "-warnings-as-errors", "-swift-version", "6", "Shared/UXPWire.swift", *sorted(root.glob("Sources/*.swift"))], cwd=root)

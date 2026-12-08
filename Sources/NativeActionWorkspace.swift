@@ -10,6 +10,8 @@ final class NativeActionWorkspace: @unchecked Sendable {
     private static let maxMessageBytes = 2 * 1_024 * 1_024
     private static let maxSteps = 512
     private static let timeout: UInt64 = 45_000_000_000
+    /// Requests whose failure the worker may report as recoverable (it changed no document).
+    private static let recoverableCommands: Set<String> = ["step", "checkpoint", "restoreCheckpoint", "releaseCheckpoint"]
 
     /// The worker's `value` and `state`, parsed once by Foundation. They are immutable
     /// property-list objects that WebKit accepts as a panel reply without another encoding pass.
@@ -149,7 +151,10 @@ final class NativeActionWorkspace: @unchecked Sendable {
             }
             guard ok else {
                 let reason = reply.error ?? "The Photoshop action could not run."
-                if reply.recoverable, command == "step" { throw RecoverableFailure(errorDescription: reason) }
+                // A failed read or history checkpoint request left the worker's documents as they were.
+                if reply.recoverable, Self.recoverableCommands.contains(command) {
+                    throw RecoverableFailure(errorDescription: reason)
+                }
                 throw WorkspaceFailure(reason)
             }
             if command == "finish" {

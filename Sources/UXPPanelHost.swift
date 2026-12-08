@@ -1127,6 +1127,20 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                 fields["options"] = staged.options
                 workerCommand = "writePixels"
                 upload = staged.bytes
+            case "checkpoint", "restoreCheckpoint", "releaseCheckpoint":
+                // Pixel uploads must be complete. A pending placement cannot be captured or
+                // restored by the worker, but releasing an old checkpoint is safe when committing it.
+                guard pixelUpload == nil else { throw PanelError("There is an incomplete Photoshop pixel write.") }
+                guard command == "releaseCheckpoint" || pendingPlacement == nil else {
+                    throw PanelError("Place a downloaded asset in its own Photoshop operation.")
+                }
+                guard let number = parameters["checkpointID"] as? NSNumber,
+                      CFGetTypeID(number) != CFBooleanGetTypeID(),
+                      case let value = number.doubleValue, value.isFinite, value.rounded(.towardZero) == value,
+                      (1...9_007_199_254_740_991).contains(value) else {
+                    throw PanelError("The Photoshop history checkpoint ID is invalid.")
+                }
+                fields["checkpointID"] = .integer(Int64(value))
             default:
                 throw PanelError("The Photoshop action workspace operation is unsupported.")
             }
@@ -1169,6 +1183,12 @@ private final class PanelWindow: NSObject, NSWindowDelegate, WKNavigationDelegat
                                 var response: [String: Any] = [:]
                                 response["result"] = answer.result?.value
                                 response["state"] = answer.result?.state
+                                if command == "begin" {
+                                    // Both this host and the worker must support all three
+                                    // checkpoint commands; an older host never sets this flag.
+                                    response["historyCheckpoints"] =
+                                        (answer.result?.value as? [String: Any])?["historyCheckpoints"] as? Bool == true
+                                }
                                 replyHandler(response, nil)
                             }
                         } catch {

@@ -1,19 +1,27 @@
 diff --git a/apps/photocraft/Cargo.toml b/apps/photocraft/Cargo.toml
-index ee3c587..4f05c58 100644
+index ee3c587bd80fc99ccbc5d6b408c77ed532fab118..4f05c58db0380577ef13d49bf596038b58cbca71 100644
 --- a/apps/photocraft/Cargo.toml
 +++ b/apps/photocraft/Cargo.toml
-@@ -13,0 +14,2 @@ heif = ["photocraft-codecs/heif"]
+@@ -11,6 +11,8 @@ build = "build.rs"
+ # Open HEIC/HEIF photos (the optional craft-heif crate). Not default so distributors choose
+ # it; official builds (CI, packaging/, release) build with `--features heif`.
+ heif = ["photocraft-codecs/heif"]
 +# Enables PluginCraft's native menu entry and its social/web export interface.
 +plugincraft = ["photocraft-ui-egui/plugincraft"]
+ 
+ [lints]
+ workspace = true
 diff --git a/apps/photocraft/src/actionjson.rs b/apps/photocraft/src/actionjson.rs
 new file mode 100644
-index 0000000..2cdd70a
+index 0000000000000000000000000000000000000000..27dae221c914efa84d54845326b0836a48c5b475
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson.rs
-@@ -0,0 +1,1066 @@
+@@ -0,0 +1,1147 @@
 +//! A disposable engine session. Only the host supplies exchange paths.
 +mod adjust;
 +mod assets;
++#[cfg(test)]
++mod checkpoint_tests;
 +mod effects;
 +#[cfg(test)]
 +mod layered_transfer_tests;
@@ -21,7 +29,7 @@ index 0000000..2cdd70a
 +mod pixels;
 +mod transfer;
 +use photocraft_engine::{
-+    EngineError, Session,
++    EngineError, Session, WorkspaceCheckpoint,
 +    doc::{Document, LayerContent, LayerId},
 +    smart_cmds,
 +};
@@ -360,9 +368,85 @@ index 0000000..2cdd70a
 +/// after each step still applies.
 +const MIN_TRANSFORM_BYTES: u64 = 16 << 20;
 +
-+/// Pixel bytes of every open document and of the history state kept for its rollback.
-+fn held_bytes(s: &Session) -> u64 {
++/// Pixel bytes of every open document and of the history state kept for its rollback, and the
++/// tiles only the session's history checkpoints still hold (each tile counted once).
++fn held_bytes(s: &Session, checkpoints: &[(u64, WorkspaceCheckpoint)]) -> u64 {
++    if !checkpoints.is_empty() {
++        return s.workspace_pixel_bytes(checkpoints.iter().map(|(_, checkpoint)| checkpoint));
++    }
 +    s.documents().iter().map(|d| d.history.pixel_bytes(&d.doc) as u64).fold(0, u64::saturating_add)
++}
++
++/// Live history checkpoints a session keeps: one per suspended history scope the panel nests.
++const MAX_CHECKPOINTS: usize = 32;
++
++/// A checkpoint ID: a positive integer JavaScript represents exactly.
++fn checkpoint_id(req: &Value) -> Result<u64, Error> {
++    req.get("checkpointID")
++        .and_then(Value::as_u64)
++        .filter(|id| (1..=(1u64 << 53) - 1).contains(id))
++        .ok_or_else(|| "The Photoshop history checkpoint ID must be a positive safe integer.".into())
++}
++
++/// A `step` that reads, or a checkpoint request: one that fails without changing the documents,
++/// so the panel may go on after it (Photoshop reports a failed `get` without ending the operation).
++fn keeps_documents_on_failure(command: &str, action: &str) -> bool {
++    (command == "step" && action == "get") || matches!(command, "checkpoint" | "restoreCheckpoint" | "releaseCheckpoint")
++}
++
++/// Tells the panel, in the `begin` reply, that this worker suspends history scopes with checkpoints.
++fn advertise_checkpoints(begin: &mut Value) {
++    if let Some(fields) = begin.as_object_mut() {
++        fields.insert("historyCheckpoints".into(), json!(true));
++    }
++}
++
++/// A session's suspended history scopes, oldest first, and every ID the panel ever gave one: a
++/// restored or released ID names no later checkpoint. Dropped with the session.
++#[derive(Default)]
++struct Checkpoints {
++    live: Vec<(u64, WorkspaceCheckpoint)>,
++    used: std::collections::HashSet<u64>,
++}
++
++impl Checkpoints {
++    fn position(&self, id: u64) -> Result<usize, Error> {
++        self.live
++            .iter()
++            .position(|(live, _)| *live == id)
++            .ok_or_else(|| "This Photoshop history checkpoint is unknown, or was already restored or released.".into())
++    }
++
++    /// `checkpoint`, `restoreCheckpoint` or `releaseCheckpoint`. A refused request changes nothing.
++    fn serve(&mut self, s: &mut Session, command: &str, req: &Value) -> Result<Value, Error> {
++        let id = checkpoint_id(req)?;
++        match command {
++            "checkpoint" => {
++                if self.used.contains(&id) {
++                    return Err("This Photoshop history checkpoint ID was already used.".into());
++                }
++                if self.live.len() >= MAX_CHECKPOINTS {
++                    return Err(format!("The panel nested more than {MAX_CHECKPOINTS} Photoshop history scopes.").into());
++                }
++                let checkpoint = s.workspace_checkpoint()?;
++                self.used.insert(id);
++                self.live.push((id, checkpoint));
++                Ok(json!({"checkpointID":id,"live":self.live.len()}))
++            }
++            "restoreCheckpoint" => {
++                let index = self.position(id)?;
++                s.restore_workspace_checkpoint(&self.live[index].1)?;
++                // The scopes opened inside it ended with it.
++                let released = self.live.drain(index..).skip(1).map(|(younger, _)| younger).collect::<Vec<_>>();
++                let documents = s.documents().iter().map(|d| json!({"documentId":d.doc.id.0,"name":d.doc.name})).collect::<Vec<_>>();
++                Ok(json!({"checkpointID":id,"released":released,"activeDocumentId":s.active().map(|d| d.doc.id.0),"documents":documents}))
++            }
++            _ => {
++                self.live.remove(self.position(id)?);
++                Ok(json!({"checkpointID":id,"live":self.live.len()}))
++            }
++        }
++    }
 +}
 +
 +/// The bytes one transform result may take: a quarter of what the worker has left under `limit`,
@@ -431,6 +515,7 @@ index 0000000..2cdd70a
 +    photocraft_engine::transform_cmds::set_budget_source(Some("the Photoshop filter workspace allows for one transform result on this Mac".into()));
 +    let mut root_size = None;
 +    let mut source_siblings = None;
++    let mut checkpoints = Checkpoints::default();
 +    for _ in 0..512 {
 +        let mut line = String::new();
 +        if (&mut input).take(65537).read_line(&mut line)? == 0 {
@@ -444,10 +529,10 @@ index 0000000..2cdd70a
 +        let action = req["descriptor"]["_obj"].as_str().unwrap_or("");
 +        // A failed read leaves the session as it was and the panel may go on (Photoshop reports a
 +        // failed `get` without ending the operation); a failed edit ends the workspace.
-+        let read_only = command == "step" && action == "get";
++        let read_only = keeps_documents_on_failure(command, action);
 +        let before = read_only.then(|| session_fingerprint(&s));
 +        if matches!(action, "transform" | "placeEvent") {
-+            photocraft_engine::transform_cmds::set_budget(transform_budget(limit, held_bytes(&s)));
++            photocraft_engine::transform_cmds::set_budget(transform_budget(limit, held_bytes(&s, &checkpoints.live)));
 +        }
 +        let result = (|| -> Result<Value, Error> {
 +            let value = match command {
@@ -474,7 +559,8 @@ index 0000000..2cdd70a
 +                    if u64::from(size.width) * u64::from(size.height) > MAX_SOURCE_PIXELS {
 +                        return Err("source too large".into());
 +                    }
-+                    let v = photocraft_engine::file_cmds::open_bytes_as(&mut s, name, &bytes, Some(ext), None)?;
++                    let mut v = photocraft_engine::file_cmds::open_bytes_as(&mut s, name, &bytes, Some(ext), None)?;
++                    advertise_checkpoints(&mut v);
 +                    // A PNG is a captured layer, not a newly opened editor document. Opaque
 +                    // PNG import can create a locked Background, while the panel's virtual
 +                    // source is an ordinary pixel layer. Keep those contracts identical before
@@ -547,6 +633,7 @@ index 0000000..2cdd70a
 +                        apply(&mut s, desc)?
 +                    }
 +                }
++                "checkpoint" | "restoreCheckpoint" | "releaseCheckpoint" if root_size.is_some() => checkpoints.serve(&mut s, command, &req)?,
 +                "readPixels" if root_size.is_some() => pixels::read(&s, &dir, &req["options"])?,
 +                "writePixels" if root_size.is_some() => pixels::write(&mut s, &dir, &req["options"], &req["file"])?,
 +                "finish" if root_size.is_some() => {
@@ -1079,7 +1166,7 @@ index 0000000..2cdd70a
 +}
 diff --git a/apps/photocraft/src/actionjson/adjust.rs b/apps/photocraft/src/actionjson/adjust.rs
 new file mode 100644
-index 0000000..594dd4f
+index 0000000000000000000000000000000000000000..594dd4ff3fdfa1bc0a0028bad85d07f7d1bed0b3
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/adjust.rs
 @@ -0,0 +1,755 @@
@@ -1840,7 +1927,7 @@ index 0000000..594dd4f
 +mod group_offset_tests;
 diff --git a/apps/photocraft/src/actionjson/adjust_group_offset_tests.rs b/apps/photocraft/src/actionjson/adjust_group_offset_tests.rs
 new file mode 100644
-index 0000000..4cbb0d4
+index 0000000000000000000000000000000000000000..4cbb0d4cdfef5741df2e4607039be96ce44b53c3
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/adjust_group_offset_tests.rs
 @@ -0,0 +1,353 @@
@@ -2199,7 +2286,7 @@ index 0000000..4cbb0d4
 +}
 diff --git a/apps/photocraft/src/actionjson/assets.rs b/apps/photocraft/src/actionjson/assets.rs
 new file mode 100644
-index 0000000..59ac90d
+index 0000000000000000000000000000000000000000..59ac90dac7d898bcc0dbaad94d53a6a66aeb43fc
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/assets.rs
 @@ -0,0 +1,242 @@
@@ -2445,9 +2532,330 @@ index 0000000..59ac90d
 +        }
 +    }
 +}
+diff --git a/apps/photocraft/src/actionjson/checkpoint_tests.rs b/apps/photocraft/src/actionjson/checkpoint_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b65907b17d88abf03ed88e5a1f2b43ca18fdd7c
+--- /dev/null
++++ b/apps/photocraft/src/actionjson/checkpoint_tests.rs
+@@ -0,0 +1,315 @@
++//! History checkpoints: a panel suspends a history scope, edits, and either keeps the edits
++//! (`releaseCheckpoint`) or abandons them (`restoreCheckpoint`, Photoshop's `resumeHistory(false)`).
++//!
++//! Fixtures are generated here (an own two-colour PNG and pseudo-random RGBA); the request
++//! sequences are our own model of a colour picker previewing on the canvas, then rolling back.
++use super::transport_tests::SESSIONS;
++use super::*;
++use std::io::{BufReader, PipeWriter};
++use std::path::{Path, PathBuf};
++
++const W: u32 = 24;
++const H: u32 = 16;
++
++/// An own opaque `W` x `H` capture: a blue rectangle on white, so Smart Object contents cover the canvas.
++fn source(dir: &Path) {
++    let mut session = Session::new();
++    session.execute("file.new", json!({"width":W,"height":H,"background":"transparent"})).unwrap();
++    session.execute("select.all", json!({})).unwrap();
++    session.execute("edit.fill", json!({"color":"#ffffff"})).unwrap();
++    session.execute("select.rect", json!({"x":3,"y":2,"width":11,"height":9})).unwrap();
++    session.execute("edit.fill", json!({"color":"#3366cc"})).unwrap();
++    session.execute("select.deselect", json!({})).unwrap();
++    let png = photocraft_io::export(&session.active().unwrap().doc, "png", &photocraft_io::ExportOptions::default()).unwrap().bytes;
++    std::fs::write(dir.join("source.png"), png).unwrap();
++}
++
++/// Opaque pseudo-random RGBA covering the canvas.
++fn noise(seed: u32) -> Vec<u8> {
++    let mut state = seed.wrapping_mul(2_654_435_761) | 1;
++    let mut rgba = vec![0u8; (W * H * 4) as usize];
++    for px in rgba.chunks_exact_mut(4) {
++        state ^= state << 13;
++        state ^= state >> 17;
++        state ^= state << 5;
++        let [r, g, b, _] = state.to_le_bytes();
++        px.copy_from_slice(&[r, g, b, 255]);
++    }
++    rgba
++}
++
++/// A worker session on its own thread, so pixel files can be staged and read between requests.
++struct Worker {
++    dir: PathBuf,
++    input: Option<PipeWriter>,
++    output: BufReader<std::io::PipeReader>,
++    thread: Option<std::thread::JoinHandle<()>>,
++    next: u64,
++    _turn: std::sync::MutexGuard<'static, ()>,
++}
++
++impl Worker {
++    fn start(dir: &Path) -> Self {
++        let turn = SESSIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++        let (request_reader, input) = std::io::pipe().unwrap();
++        let (reply_reader, mut replies) = std::io::pipe().unwrap();
++        let root = dir.canonicalize().unwrap();
++        let memory = Memory { limit: 8 << 30, resident: || 0, transfer: MAX_NATIVE_BYTES };
++        let thread = std::thread::spawn(move || serve_session(root, &mut BufReader::new(request_reader), &mut replies, memory).unwrap());
++        Self { dir: dir.into(), input: Some(input), output: BufReader::new(reply_reader), thread: Some(thread), next: 0, _turn: turn }
++    }
++
++    /// The reply, or `None` when the worker ended without one.
++    fn send(&mut self, mut request: Value) -> Option<Value> {
++        self.next += 1;
++        request["id"] = json!(self.next);
++        writeln!(self.input.as_mut()?, "{request}").ok()?;
++        let mut line = String::new();
++        self.output.read_line(&mut line).ok()?;
++        (!line.is_empty()).then(|| serde_json::from_str(&line).unwrap())
++    }
++
++    fn ok(&mut self, request: Value) -> Value {
++        let reply = self.send(request.clone()).unwrap_or_else(|| panic!("the worker ended before answering {request}"));
++        assert_eq!(reply["ok"], true, "{request} -> {reply}");
++        reply["result"].clone()
++    }
++
++    /// A refused request that the worker survives: it answers the next one.
++    fn refused(&mut self, request: Value) -> String {
++        let reply = self.send(request.clone()).unwrap_or_else(|| panic!("the worker ended before answering {request}"));
++        assert_eq!((reply["ok"].clone(), reply["recoverable"].clone()), (json!(false), json!(true)), "{request} -> {reply}");
++        reply["error"].as_str().unwrap().to_string()
++    }
++
++    fn step(&mut self, descriptor: Value) -> Value {
++        self.ok(json!({"command":"step","descriptor":descriptor}))
++    }
++
++    fn checkpoint(&mut self, id: u64) -> Value {
++        self.ok(json!({"command":"checkpoint","checkpointID":id}))
++    }
++
++    fn restore(&mut self, id: u64) -> Value {
++        self.ok(json!({"command":"restoreCheckpoint","checkpointID":id}))
++    }
++
++    fn settings(&mut self) -> Value {
++        self.step(json!({"_obj":"get","_target":generator_target()}))["value"]["generatorSettings"].clone()
++    }
++
++    fn write(&mut self, document: &Value, layer: &Value, rgba: &[u8]) {
++        std::fs::write(self.dir.join("write.rgba"), rgba).unwrap();
++        let options = json!({"documentID":document,"layerID":layer,"width":W,"height":H,"components":4,"replace":true});
++        self.ok(json!({"command":"writePixels","file":"write.rgba","options":options}));
++        std::fs::remove_file(self.dir.join("write.rgba")).unwrap();
++    }
++
++    /// The active document's composite as straight RGBA.
++    fn composite(&mut self, document: &Value) -> Vec<u8> {
++        let options = json!({"documentID":document,"sourceBounds":{"left":0,"top":0,"width":W,"height":H},"colorSpace":"RGB","applyAlpha":false,"bitDepth":8});
++        self.ok(json!({"command":"readPixels","options":options}));
++        let path = self.dir.join("read.rgba");
++        let bytes = std::fs::read(&path).unwrap();
++        std::fs::remove_file(path).unwrap();
++        bytes
++    }
++}
++
++impl Drop for Worker {
++    fn drop(&mut self) {
++        drop(self.input.take());
++        if let Some(thread) = self.thread.take() {
++            let _ = thread.join();
++        }
++    }
++}
++
++fn generator_target() -> Value {
++    json!([{"_ref":"property","_property":"generatorSettings"},{"_ref":"layer","_enum":"ordinal","_value":"targetEnum"}])
++}
++
++/// A preview step of the picker: the chosen colour stored on the Smart Object.
++fn pick(color: &str) -> Value {
++    json!({"_obj":"set","_target":generator_target(),"to":{"_obj":"generatorSettings","color":color}})
++}
++
++fn picked(color: &str) -> Value {
++    json!({"_obj":"generatorSettings","color":color})
++}
++
++/// Nested scopes: abandoning the inner one keeps the outer scope's earlier edit, a new edit after
++/// a rollback succeeds, abandoning the outer one returns to before it, and each restore hands back
++/// the very state (document, layer IDs, selection, settings) the scope started from.
++#[test]
++fn nested_rollback_restores_each_scope_and_the_workspace_keeps_editing() {
++    let dir = tempfile::tempdir().unwrap();
++    source(dir.path());
++    let mut worker = Worker::start(dir.path());
++    let begun = worker.ok(json!({"command":"begin"}));
++    assert_eq!(begun["value"]["historyCheckpoints"], true, "{begun}");
++    worker.step(json!({"_obj":"newPlacedLayer"}));
++    worker.step(pick("red"));
++
++    let outer = worker.checkpoint(1);
++    assert_eq!(outer["value"], json!({"checkpointID":1,"live":1}));
++    worker.step(pick("green"));
++    let inner = worker.checkpoint(2);
++    worker.step(pick("blue"));
++    assert_eq!(worker.settings(), picked("blue"));
++
++    let restored = worker.restore(2);
++    assert_eq!(restored["state"], inner["state"], "the inner scope's state comes back exactly");
++    assert_eq!(restored["value"]["released"], json!([]));
++    assert_eq!(restored["value"]["activeDocumentId"], inner["state"]["documentId"]);
++    assert_eq!(worker.settings(), picked("green"), "the outer scope's earlier edit is kept");
++    worker.step(pick("yellow"));
++    assert_eq!(worker.settings(), picked("yellow"), "an edit after the rollback succeeds");
++
++    let restored = worker.restore(1);
++    assert_eq!(restored["state"], outer["state"]);
++    assert_eq!(worker.settings(), picked("red"));
++
++    // Committed inner scope: releasing it keeps its edit inside the outer one.
++    worker.checkpoint(3);
++    worker.checkpoint(4);
++    worker.step(pick("cyan"));
++    assert_eq!(worker.ok(json!({"command":"releaseCheckpoint","checkpointID":4}))["value"], json!({"checkpointID":4,"live":1}));
++    assert_eq!(worker.settings(), picked("cyan"));
++    worker.ok(json!({"command":"releaseCheckpoint","checkpointID":3}));
++
++    // Restoring an outer scope ends the scopes opened inside it.
++    let start = worker.checkpoint(5);
++    worker.step(pick("magenta"));
++    worker.checkpoint(6);
++    worker.step(pick("black"));
++    let restored = worker.restore(5);
++    assert_eq!(restored["value"]["released"], json!([6]));
++    assert_eq!(restored["state"], start["state"]);
++    for (command, id) in [("restoreCheckpoint", 6), ("releaseCheckpoint", 5), ("restoreCheckpoint", 2)] {
++        let refused = worker.refused(json!({"command":command,"checkpointID":id}));
++        assert!(refused.contains("unknown"), "{refused}");
++    }
++    assert_eq!(worker.settings(), picked("cyan"));
++
++    let finish = worker.send(json!({"command":"finish","renderOnly":true,"retainEditableSource":true})).unwrap();
++    assert_eq!(finish["ok"], true, "{finish}");
++    let mut delivered = Session::new();
++    let bundle = std::fs::read(dir.path().join("result.pcraft")).unwrap();
++    photocraft_engine::file_cmds::open_bytes_as(&mut delivered, "result.pcraft", &bundle, Some("pcraft"), None).unwrap();
++    let index = finish["result"]["value"]["resultLayerIndex"].as_u64().unwrap() as usize;
++    assert_eq!(generator_settings(&delivered.active().unwrap().doc.layers[index]), Some(picked("cyan")));
++}
++
++/// Pixel writes inside Smart Object contents, saved into the parent and closed, roll back with
++/// the scope; a contents document open when the scope began opens again with its link to the
++/// parent, so saving it after the rollback still updates the parent.
++#[test]
++fn rollback_undoes_pixel_writes_and_contents_open_and_close() {
++    let dir = tempfile::tempdir().unwrap();
++    source(dir.path());
++    let mut worker = Worker::start(dir.path());
++    let begun = worker.ok(json!({"command":"begin"}));
++    let root = begun["state"]["documentId"].clone();
++    worker.step(json!({"_obj":"newPlacedLayer"}));
++    let original = worker.composite(&root);
++
++    // Open, paint, save and close the contents inside the scope.
++    let before = worker.checkpoint(1);
++    let contents = worker.step(json!({"_obj":"placedLayerEditContents","forceNotify":true}))["state"].clone();
++    assert_ne!(contents["documentId"], root);
++    let layer = worker.step(json!({"_obj":"copyToLayer"}))["state"]["activeLayer"].clone();
++    worker.write(&contents["documentId"], &layer, &noise(1));
++    worker.step(json!({"_obj":"save"}));
++    worker.step(json!({"_obj":"close"}));
++    assert_ne!(worker.composite(&root), original, "the saved contents changed the parent");
++    let restored = worker.restore(1);
++    assert_eq!(restored["state"], before["state"]);
++    assert_eq!(restored["value"]["documents"].as_array().unwrap().len(), 1, "the contents opened inside the scope closed");
++    assert_eq!(worker.composite(&root), original);
++
++    // A contents document open at the scope's start comes back, active and linked.
++    let contents = worker.step(json!({"_obj":"placedLayerEditContents","forceNotify":true}))["state"].clone();
++    let at_open = worker.checkpoint(2);
++    let layer = worker.step(json!({"_obj":"copyToLayer"}))["state"]["activeLayer"].clone();
++    worker.write(&contents["documentId"], &layer, &noise(2));
++    worker.step(json!({"_obj":"save"}));
++    worker.step(json!({"_obj":"close"}));
++    let restored = worker.restore(2);
++    assert_eq!(restored["state"], at_open["state"]);
++    assert_eq!(restored["value"]["activeDocumentId"], contents["documentId"]);
++    assert_eq!(restored["value"]["documents"].as_array().unwrap().len(), 2);
++    let layer = worker.step(json!({"_obj":"copyToLayer"}))["state"]["activeLayer"].clone();
++    worker.write(&contents["documentId"], &layer, &noise(3));
++    worker.step(json!({"_obj":"save"}));
++    worker.step(json!({"_obj":"close"}));
++    let applied = worker.composite(&root);
++    assert_ne!(applied, original, "the restored link saved the new contents into the parent");
++
++    let finish = worker.send(json!({"command":"finish","renderOnly":true})).unwrap();
++    assert_eq!(finish["ok"], true, "{finish}");
++    let mut decoded = Session::new();
++    let png = std::fs::read(dir.path().join("result.png")).unwrap();
++    photocraft_engine::file_cmds::open_bytes_as(&mut decoded, "result.png", &png, Some("png"), None).unwrap();
++    let delivered = photocraft_compose::flatten(&decoded.active().unwrap().doc).to_rgba8().pixels;
++    assert_eq!(delivered.len(), applied.len());
++    assert_ne!(delivered, original);
++}
++
++/// Malformed, reused, unknown and over-limit IDs are refused without changing the workspace,
++/// and the worker goes on serving.
++#[test]
++fn checkpoint_ids_are_validated_and_the_live_count_is_bounded() {
++    let dir = tempfile::tempdir().unwrap();
++    source(dir.path());
++    let mut worker = Worker::start(dir.path());
++    worker.refused(json!({"command":"checkpoint","checkpointID":1}));
++    let begun = worker.ok(json!({"command":"begin"}));
++    for id in [json!(0), json!(-1), json!(1.5), json!("1"), json!(true), json!(1u64 << 53), Value::Null] {
++        for command in ["checkpoint", "restoreCheckpoint", "releaseCheckpoint"] {
++            let refused = worker.refused(json!({"command":command,"checkpointID":id}));
++            assert!(refused.contains("positive safe integer"), "{id}: {refused}");
++        }
++    }
++    worker.refused(json!({"command":"checkpoint"}));
++    let largest = (1u64 << 53) - 1;
++    worker.checkpoint(largest);
++    worker.ok(json!({"command":"releaseCheckpoint","checkpointID":largest}));
++    assert!(worker.refused(json!({"command":"checkpoint","checkpointID":largest})).contains("already used"));
++    assert!(worker.refused(json!({"command":"restoreCheckpoint","checkpointID":7})).contains("unknown"));
++
++    for id in 1..=MAX_CHECKPOINTS as u64 {
++        worker.checkpoint(id);
++    }
++    assert!(worker.refused(json!({"command":"checkpoint","checkpointID":100})).contains("32"));
++    worker.ok(json!({"command":"releaseCheckpoint","checkpointID":MAX_CHECKPOINTS as u64}));
++    worker.checkpoint(100);
++    let restored = worker.restore(1);
++    assert_eq!(restored["value"]["released"].as_array().unwrap().len(), MAX_CHECKPOINTS - 1);
++    assert_eq!(restored["state"], begun["state"]);
++    worker.step(json!({"_obj":"newPlacedLayer"}));
++    assert_eq!(worker.send(json!({"command":"finish","renderOnly":true})).unwrap()["ok"], true);
++}
++
++/// The transform budget counts what checkpoints alone keep alive: tiles later edits replaced.
++#[test]
++fn checkpoint_retained_tiles_count_against_the_worker_budget_until_released() {
++    let mut s = Session::new();
++    s.execute("file.new", json!({"width":256,"height":256,"background":"transparent"})).unwrap();
++    s.active_mut().unwrap().history.max_states = 1;
++    s.execute("select.all", json!({})).unwrap();
++    s.execute("edit.fill", json!({"color":"#ff0000"})).unwrap();
++    let checkpoint = s.workspace_checkpoint().unwrap();
++    let checkpoints = [(1, checkpoint)];
++    assert_eq!(held_bytes(&s, &checkpoints), s.workspace_pixel_bytes([]), "an untouched checkpoint holds nothing more");
++    for color in ["#00ff00", "#0000ff"] {
++        s.execute("edit.fill", json!({"color":color})).unwrap();
++    }
++    let without = held_bytes(&s, &[]);
++    let with = held_bytes(&s, &checkpoints);
++    assert!(with > without, "{with} > {without}");
++    assert!(transform_budget(1 << 30, with) < transform_budget(1 << 30, without));
++    s.restore_workspace_checkpoint(&checkpoints[0].1).unwrap();
++    let red = photocraft_compose::flatten(&s.active().unwrap().doc).to_rgba8().pixels;
++    assert!(red.chunks_exact(4).all(|px| px == [255, 0, 0, 255]));
++}
 diff --git a/apps/photocraft/src/actionjson/effects.rs b/apps/photocraft/src/actionjson/effects.rs
 new file mode 100644
-index 0000000..8ebe978
+index 0000000000000000000000000000000000000000..8ebe978edc3369fb7aedb95335ba4d9e1eaa868a
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/effects.rs
 @@ -0,0 +1,533 @@
@@ -2986,7 +3394,7 @@ index 0000000..8ebe978
 +}
 diff --git a/apps/photocraft/src/actionjson/layered_transfer_tests.rs b/apps/photocraft/src/actionjson/layered_transfer_tests.rs
 new file mode 100644
-index 0000000..5707e67
+index 0000000000000000000000000000000000000000..5707e674e979f7da271c775fa1c171d48cde4498
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/layered_transfer_tests.rs
 @@ -0,0 +1,562 @@
@@ -3554,7 +3962,7 @@ index 0000000..5707e67
 +}
 diff --git a/apps/photocraft/src/actionjson/mapper.rs b/apps/photocraft/src/actionjson/mapper.rs
 new file mode 100644
-index 0000000..4b3cf6a
+index 0000000000000000000000000000000000000000..4b3cf6a4d0940ac923993ea5db5f7be0812b3f27
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/mapper.rs
 @@ -0,0 +1,356 @@
@@ -3916,7 +4324,7 @@ index 0000000..4b3cf6a
 +mod tests;
 diff --git a/apps/photocraft/src/actionjson/mapper/diagnose.rs b/apps/photocraft/src/actionjson/mapper/diagnose.rs
 new file mode 100644
-index 0000000..a77e5b4
+index 0000000000000000000000000000000000000000..a77e5b4cd30555b38110356735192968cfe6cd0d
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/mapper/diagnose.rs
 @@ -0,0 +1,172 @@
@@ -4094,7 +4502,7 @@ index 0000000..a77e5b4
 +}
 diff --git a/apps/photocraft/src/actionjson/mapper/tests.rs b/apps/photocraft/src/actionjson/mapper/tests.rs
 new file mode 100644
-index 0000000..039691f
+index 0000000000000000000000000000000000000000..039691f7fb75684627a1d3e88d876e0340fd8d2d
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/mapper/tests.rs
 @@ -0,0 +1,467 @@
@@ -4567,7 +4975,7 @@ index 0000000..039691f
 +}
 diff --git a/apps/photocraft/src/actionjson/pixels.rs b/apps/photocraft/src/actionjson/pixels.rs
 new file mode 100644
-index 0000000..7e2192e
+index 0000000000000000000000000000000000000000..7e2192ec6553466b467d5749635e62b179ec6f7a
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/pixels.rs
 @@ -0,0 +1,395 @@
@@ -4968,7 +5376,7 @@ index 0000000..7e2192e
 +}
 diff --git a/apps/photocraft/src/actionjson/transfer.rs b/apps/photocraft/src/actionjson/transfer.rs
 new file mode 100644
-index 0000000..7206c32
+index 0000000000000000000000000000000000000000..7206c3288e546b019c856e3e8f1fe704d458d02a
 --- /dev/null
 +++ b/apps/photocraft/src/actionjson/transfer.rs
 @@ -0,0 +1,51 @@
@@ -5024,20 +5432,29 @@ index 0000000..7206c32
 +    photocraft_io::linked::without_unreferenced_files(doc)
 +}
 diff --git a/apps/photocraft/src/external_svg.rs b/apps/photocraft/src/external_svg.rs
-index 32d76f5..f223c4f 100644
+index 32d76f560bd5ad4d9de1685795094352a232e5c7..f223c4fb2f9a608eeaec82655dc23a44c6ab4d92 100644
 --- a/apps/photocraft/src/external_svg.rs
 +++ b/apps/photocraft/src/external_svg.rs
-@@ -1388 +1388,4 @@ mod native {
+@@ -1385,7 +1385,10 @@ mod native {
+             assert!(owned.read(&stamp).is_err());
+             assert!(owned.overwrite(b"<svg/>").is_err());
+             std::fs::remove_file(&owned.file).unwrap();
 -            rustix::fs::mkfifoat(rustix::fs::CWD, &owned.file, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR).unwrap();
 +            // rustix's mkfifoat is unavailable on Apple targets; use the POSIX utility as
 +            // the plug-in and PSD FIFO tests do, retaining the same private pipe and checks.
 +            let made = std::process::Command::new("mkfifo").args(["-m", "600"]).arg(&owned.file).status().unwrap();
 +            assert!(made.success(), "mkfifo failed: {made}");
+             assert!(owned.stamp().is_err());
+             let began = Instant::now();
+             assert!(owned.read(&stamp).is_err());
 diff --git a/apps/photocraft/src/main.rs b/apps/photocraft/src/main.rs
-index 599dd52..38eb373 100644
+index 599dd521a74328b9310b2081d30253e799dad3b7..38eb37360c624f18243ccdab1c410dc4f08548d2 100644
 --- a/apps/photocraft/src/main.rs
 +++ b/apps/photocraft/src/main.rs
-@@ -373,6 +373,4 @@ fn control_setup_in(
+@@ -370,41 +370,66 @@ fn control_setup_in(
+     let Some(port) = port else {
+         return ControlSetup { control: None, warning: None };
+     };
 -    let listener = match std::net::TcpListener::bind(("127.0.0.1", port)) {
 -        Ok(listener) => listener,
 -        Err(error) => {
@@ -5048,7 +5465,7 @@ index 599dd52..38eb373 100644
 +        std::env::var_os("PLUGINCRAFT_HOST_PORT_FILE").map(std::path::PathBuf::from)
 +    } else {
 +        None
-@@ -380,6 +378,24 @@ fn control_setup_in(
+     };
 -    let (supplied, token_file) = (auth.control_token, auth.control_token_file);
 -    let token = match photocraft_automation::security::server_token(supplied.as_deref(), token_file.as_deref()) {
 -        Ok(token) => token,
@@ -5079,9 +5496,9 @@ index 599dd52..38eb373 100644
 +            eprintln!("photocraft: control token: {token}");
 +        } else {
 +            eprintln!("photocraft: using supplied control token");
-@@ -386,0 +403 @@ fn control_setup_in(
+         }
 +        Ok(((listener, token, workspace), warning))
-@@ -388,9 +405,2 @@ fn control_setup_in(
+     };
 -    if let Some(path) = &token_file {
 -        eprintln!("photocraft: control token file: {}", path.display());
 -    } else if supplied.is_none() {
@@ -5093,16 +5510,21 @@ index 599dd52..38eb373 100644
 -        Ok(workspace) => workspace,
 +    let (control, warning) = match setup() {
 +        Ok(setup) => setup,
-@@ -398 +408,4 @@ fn control_setup_in(
+         Err(error) => {
 -            eprintln!("photocraft: cannot configure automation workspace: {error}");
 +            eprintln!("photocraft: {error}");
 +            if plugincraft_port_file.is_some() {
 +                return ControlSetup { control: None, warning: None };
 +            }
-@@ -403 +416 @@ fn control_setup_in(
+             std::process::exit(2);
+         }
+     };
+     if let Some(warning) = &warning {
 -        eprintln!("photocraft: {warning}");
 +        eprintln!("{warning}");
-@@ -407 +420,13 @@ fn control_setup_in(
+         log::warn!("{warning}");
+     }
+     let warning = warning.map(|w| ControlNotice { title: "Automation folder not used", lines: w.lines().map(str::to_owned).collect() });
 -    ControlSetup { control: Some((listener, token, workspace)), warning }
 +    ControlSetup { control: Some(control), warning }
 +}
@@ -5117,36 +5539,72 @@ index 599dd52..38eb373 100644
 +    writeln!(pending, "{port}")?;
 +    // Publish the complete file without overwriting an existing path or following a symlink.
 +    pending.persist_noclobber(path).map(|_| ()).map_err(|failure| failure.error)
-@@ -499,0 +525,3 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+ }
+ 
+ /// Record this start's backend in the GPU startup marker, if the marker is locked.
+@@ -497,7 +522,14 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
+ #[global_allocator]
+ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+ 
 +#[cfg(all(target_os = "macos", feature = "plugincraft"))]
 +mod actionjson;
 +
-@@ -500,0 +529,4 @@ fn main() -> eframe::Result {
+ fn main() -> eframe::Result {
 +    #[cfg(all(target_os = "macos", feature = "plugincraft"))]
 +    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--plugincraft-workspace")) {
 +        std::process::exit(actionjson::serve());
 +    }
+     let Some(arguments) = prepare_launch() else { return Ok(()) };
+ 
+     // Before anything starts a thread: may re-execute this process with glibc tuned to return
 diff --git a/apps/photocraft/src/services.rs b/apps/photocraft/src/services.rs
-index 70cb79c..3dbc52b 100644
+index 70cb79cdbd5ce7faf6b1c453bd268f4f24c7d7a0..3dbc52b83cf981d674665b113b79df6196436fe0 100644
 --- a/apps/photocraft/src/services.rs
 +++ b/apps/photocraft/src/services.rs
-@@ -536,0 +537 @@ pub fn automation(workspace: Option<photocraft_automation::AuthorizedWorkspace>)
+@@ -534,6 +534,7 @@ fn shell_word(s: &str) -> String {
+ /// What control and MCP requests may read, write and run, through `workspace` (`None`: no
+ /// automation, as without `--control` or an agent connection).
+ pub fn automation(workspace: Option<photocraft_automation::AuthorizedWorkspace>) -> photocraft_ui_egui::AutomationServices {
 +    let write_root = workspace.as_ref().and_then(photocraft_automation::AuthorizedWorkspace::write_folder);
-@@ -546,0 +548,3 @@ pub fn automation(workspace: Option<photocraft_automation::AuthorizedWorkspace>)
+     let read = workspace.clone().map(|workspace| {
+         Box::new(move |path: &str| {
+             let (bytes, save_path) = workspace.read_with_save_path(path).map_err(|error| error.to_string())?;
+@@ -544,6 +545,9 @@ pub fn automation(workspace: Option<photocraft_automation::AuthorizedWorkspace>)
+     let write = workspace.clone().map(|workspace| {
+         Box::new(move |path: &str, bytes: &[u8]| workspace.write(path, bytes).map_err(|error| error.to_string())) as photocraft_ui_egui::AutomationWriteFn
+     });
 +    let write_new = workspace.clone().map(|workspace| {
 +        Box::new(move |path: &str, bytes: &[u8]| workspace.write_new(path, bytes).map_err(|error| error.to_string())) as photocraft_ui_egui::AutomationWriteFn
 +    });
-@@ -569 +573 @@ pub fn automation(workspace: Option<photocraft_automation::AuthorizedWorkspace>)
+     let open_pcraft = workspace.clone().map(|workspace| {
+         Box::new(move |path: &str| {
+             let name = Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path).to_string();
+@@ -566,7 +570,7 @@ pub fn automation(workspace: Option<photocraft_automation::AuthorizedWorkspace>)
+             photocraft_automation::workspace::authorize_desktop_engine_command(id, params).map_err(|error| error.to_string())
+         }) as photocraft_ui_egui::AutomationCommandFn
+     });
 -    photocraft_ui_egui::AutomationServices { read, write, open_pcraft, locate, save, command, authorize }
 +    photocraft_ui_egui::AutomationServices { read, write, write_new, write_root, open_pcraft, locate, save, command, authorize }
-@@ -618,0 +623,2 @@ pub fn native(
+ }
+ 
+ /// What agent requests may read, write and run with the agent settings' folders
+@@ -616,6 +620,8 @@ pub fn native(
+         same_file: Some(Box::new(|a: &str, b: &str| same_entry(Path::new(a), Path::new(b), same_file))),
+         automation_read: automation.read,
+         automation_write: automation.write,
 +        automation_write_new: automation.write_new,
 +        automation_write_root: automation.write_root,
+         automation_open_pcraft: automation.open_pcraft,
+         automation_locate: automation.locate,
+         automation_save: automation.save,
 diff --git a/crates/algo/src/resample.rs b/crates/algo/src/resample.rs
-index 11e990a..a41cacb 100644
+index 11e990aba1f8cd9b33dfc523a9546960b10bc544..a41cacb35dfa86767b3f45db2ad0de0f49a25435 100644
 --- a/crates/algo/src/resample.rs
 +++ b/crates/algo/src/resample.rs
-@@ -391,0 +392,16 @@ pub fn resize_surface_with_interrupt(
+@@ -389,6 +389,22 @@ pub fn resize_surface_with_interrupt(
+     Ok(out)
+ }
+ 
 +/// Canvas-edge-preserving resize with cancellation between passes and output bands.
 +/// As with Image Size, samples at the canvas boundary repeat instead of fading into transparency.
 +pub fn resize_surface_in_canvas_with_interrupt(
@@ -5163,27 +5621,53 @@ index 11e990a..a41cacb 100644
 +    Ok(out)
 +}
 +
+ fn resize_controlled(s: &Surface, sx: f64, sy: f64, filter: Resample, canvas: Option<Rect>, budget: usize, ctl: &photocraft_raster::Interrupt) -> Surface {
+     let mut cur: Option<Surface> = None;
+     let canvas_in = canvas;
 diff --git a/crates/automation/src/headless.rs b/crates/automation/src/headless.rs
-index a2a435d..9477064 100644
+index a2a435d940a7feff2a2adbdeb5bccae4036b8d6b..9477064da6fd34fb2966a6c1a5e261f7eb5ff562 100644
 --- a/crates/automation/src/headless.rs
 +++ b/crates/automation/src/headless.rs
-@@ -204 +204 @@ impl Headless {
+@@ -201,13 +201,14 @@ impl Headless {
+     /// Open a file with custom import options and make it the active document.
+     pub fn open_with_options(&mut self, path: &Path, opts: &photocraft_io::ImportOptions) -> Result<Value, AutomationError> {
+         let requested = path.to_str().ok_or_else(|| AutomationError::BadRequest("automation paths must be valid UTF-8".into()))?;
 -        let (mut o, save_path) = match &self.filesystem {
 +        let (mut o, save_path, source_path) = match &self.filesystem {
-@@ -206 +206 @@ impl Headless {
+             Filesystem::Denied => return Err(AutomationError::BadRequest("automation filesystem access is not granted: read authority is absent".into())),
 -            Filesystem::TrustedLocal => (files::open_with_options(path, opts)?, Some(requested.to_string())),
 +            Filesystem::TrustedLocal => (files::open_with_options(path, opts)?, Some(requested.to_string()), Some(requested.to_string())),
-@@ -210 +210,2 @@ impl Headless {
+             Filesystem::Workspace(workspace) => {
+                 let (bytes, save_path) = workspace.read_with_save_path(requested)?;
+                 let name = path.file_name().and_then(|name| name.to_str()).unwrap_or(requested);
 -                (files::open_bytes_with_options(name, &bytes, opts)?, save_path)
 +                let source = workspace.location(requested).map(|location| location.to_string_lossy().into_owned());
 +                (files::open_bytes_with_options(name, &bytes, opts)?, save_path, source)
-@@ -224,0 +226 @@ impl Headless {
+             }
+         };
+         // Preferences › Raw Defaults › Resolution, as the app's File › Open applies it.
+@@ -222,6 +223,7 @@ impl Headless {
+         let index = self.session.add_document(o.document, path.filter(|_| !o.source_read_only));
+         if let Some(st) = self.session.active_mut() {
+             st.source_read_only = o.source_read_only;
 +            st.source_path = source_path;
-@@ -614,0 +617,3 @@ impl Headless {
+         }
+         let d = &self.session.documents()[index];
+         let mut warnings = o.warnings;
+@@ -612,6 +614,9 @@ impl Headless {
+     fn admit(&mut self, id: &str, params: Value) -> Result<Admitted, AutomationError> {
+         let params = if params.is_null() { json!({}) } else { params };
+         if !matches!(&self.filesystem, Filesystem::TrustedLocal) {
 +            if id == "file.export.social" {
 +                return self.export_social(&params).map(Admitted::Done);
 +            }
-@@ -642,0 +648,32 @@ impl Headless {
+             if id == "file.export.renderVideo" {
+                 return self.render_video(params, |_, _| true).map(Admitted::Done);
+             }
+@@ -640,6 +645,38 @@ impl Headless {
+ }
+ 
+ impl Headless {
 +    /// Export a snapshot through the same encoder as the native panel, using only the
 +    /// granted write capability. Nested engine actions retain the ambient-path refusal.
 +    fn export_social(&mut self, params: &Value) -> Result<Value, AutomationError> {
@@ -5216,11 +5700,17 @@ index a2a435d..9477064 100644
 +        Ok(report)
 +    }
 +
+     /// A direct automation Render Video uses only the launch-time write capability. Nested
+     /// engine actions still reject this filesystem command until they can carry capabilities.
+     pub(crate) fn render_video(&mut self, params: Value, progress: impl FnMut(usize, usize) -> bool) -> Result<Value, AutomationError> {
 diff --git a/crates/automation/src/rpc/tests.rs b/crates/automation/src/rpc/tests.rs
-index a61d684..31aa8e0 100644
+index a61d684caaf971e3d41bde28f5c9b9b6487b22ea..31aa8e0f7f1a0447ccdbf6a806a271294d820221 100644
 --- a/crates/automation/src/rpc/tests.rs
 +++ b/crates/automation/src/rpc/tests.rs
-@@ -6,0 +7,80 @@ fn session() -> Mutex<Headless> {
+@@ -4,6 +4,86 @@ fn session() -> Mutex<Headless> {
+     Mutex::new(Headless::trusted_local())
+ }
+ 
 +#[test]
 +fn social_export_scopes_writes_preserves_open_sources_and_does_not_edit_the_document() {
 +    struct Scratch(std::path::PathBuf);
@@ -5301,22 +5791,34 @@ index a61d684..31aa8e0 100644
 +    drop(h);
 +}
 +
+ #[test]
+ fn document_activation_reply_survives_engine_rpc() {
+     let h = session();
 diff --git a/crates/automation/src/server.rs b/crates/automation/src/server.rs
-index 7ad375c..a6acea0 100644
+index 7ad375c47ebe75d2d7a43bdba9d3bf2d4c3ad4cb..a6acea0ffb8f5cdd77e58cf60bdc7f7d39fa35ef 100644
 --- a/crates/automation/src/server.rs
 +++ b/crates/automation/src/server.rs
-@@ -1072 +1072,5 @@ impl PhotocraftMcp {
+@@ -1069,7 +1069,11 @@ impl PhotocraftMcp {
+             .into_iter()
+             .filter(|c| {
+                 let Some(id) = c.get("id").and_then(Value::as_str) else { return false };
 -                let allowed = if headless {
 +                let allowed = if id == "file.export.social" {
 +                    // Both adapters intercept this export and publish its bytes through
 +                    // their granted write capability; the ambient engine path stays denied.
 +                    true
 +                } else if headless {
+                     id == "file.export.renderVideo" || crate::workspace::authorize_engine_command(id, &params).is_ok()
+                 } else {
+                     crate::workspace::authorize_desktop_engine_command(id, &params).is_ok()
 diff --git a/crates/automation/src/workspace.rs b/crates/automation/src/workspace.rs
-index 7e8c036..bab5cc0 100644
+index 7e8c03610546f5555e8ea770df857c625a8caf87..bab5cc0daa204110b4587a6f4a9561aaac25bd2b 100644
 --- a/crates/automation/src/workspace.rs
 +++ b/crates/automation/src/workspace.rs
-@@ -190,0 +191,30 @@ impl AuthorizedWorkspace {
+@@ -188,6 +188,36 @@ impl AuthorizedWorkspace {
+         self.write_stream(path, &mut |w| w.write_all(bytes))
+     }
+ 
 +    /// Publish a complete new export beneath the write capability. An occupied destination,
 +    /// including a symlink, is never replaced, even if it appeared while encoding the image.
 +    pub fn write_new(&self, path: &str, bytes: &[u8]) -> Result<(), AutomationError> {
@@ -5347,9 +5849,21 @@ index 7e8c036..bab5cc0 100644
 +        Ok(())
 +    }
 +
-@@ -738,0 +769 @@ pub fn authorize_engine_command(id: &str, params: &Value) -> Result<(), Automati
+     /// [`Self::write`] with the file's bytes produced by `write` straight into the temporary
+     /// file (it may seek back to patch lengths), so a large PSD/PSB is never held in memory
+     /// whole (#5333). The same refusals, the same atomic replace.
+@@ -736,6 +766,7 @@ pub fn authorize_engine_command(id: &str, params: &Value) -> Result<(), Automati
+             | "file.scripts.flattenAllMasks"
+             | "file.scripts.deleteAllEmptyLayers"
+             | "file.export.exportPreferences"
 +            | "file.export.socialPresets"
-@@ -783 +814,8 @@ pub fn authorize_desktop_engine_command(id: &str, params: &Value) -> Result<(),
+     );
+     if id.starts_with("file.") && !safe_file_command {
+         return Err(command_error(id));
+@@ -780,7 +811,14 @@ pub fn authorize_engine_command(id: &str, params: &Value) -> Result<(), Automati
+ /// The path-free Measurement Log CSV reply is available only to headless automation.
+ pub fn authorize_desktop_engine_command(id: &str, params: &Value) -> Result<(), AutomationError> {
+     authorize_engine_command(id, params)?;
 -    if id.starts_with("image.mode.") || id == "measurementLog.export" {
 +    // A bit-depth change does not resolve colour profiles. PluginCraft's RGB
 +    // conversion explicitly selects an in-memory builtin instead of a working space.
@@ -5359,11 +5873,17 @@ index 7e8c036..bab5cc0 100644
 +        _ => false,
 +    });
 +    if (id.starts_with("image.mode.") && !safe_mode) || id == "measurementLog.export" {
+         return Err(command_error(id));
+     }
+     Ok(())
 diff --git a/crates/automation/src/workspace/tests.rs b/crates/automation/src/workspace/tests.rs
-index 63a9bf2..a50a732 100644
+index 63a9bf27424ba88cd0ce3c8763c74c4acb1207c5..a50a732d0352954bdfbcd82b199a3af32d2c7e2a 100644
 --- a/crates/automation/src/workspace/tests.rs
 +++ b/crates/automation/src/workspace/tests.rs
-@@ -80,0 +81,26 @@ fn roots_folders_are_removed_when_the_test_thread_ends() {
+@@ -78,6 +78,32 @@ fn roots_folders_are_removed_when_the_test_thread_ends() {
+     }
+ }
+ 
 +#[test]
 +fn new_exports_preserve_collisions_and_clean_their_temporary_files() {
 +    let (inside, _, workspace) = roots("social-export-create");
@@ -5390,7 +5910,13 @@ index 63a9bf2..a50a732 100644
 +    assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 2);
 +}
 +
-@@ -1779,0 +1806,11 @@ fn csh_import_requires_inline_data_in_automation() {
+ #[test]
+ fn export_cleanup_owns_only_created_files_even_during_unwind() {
+     let (inside, _, workspace) = roots("export-cleanup");
+@@ -1777,6 +1803,17 @@ fn csh_import_requires_inline_data_in_automation() {
+     assert!(error.to_string().contains("uses ambient filesystem paths and is disabled"), "{error}");
+ }
+ 
 +#[test]
 +fn desktop_filter_conversions_do_not_resolve_ambient_profiles() {
 +    for id in ["image.mode.bits8", "image.mode.bits16", "image.mode.bits32"] {
@@ -5402,15 +5928,24 @@ index 63a9bf2..a50a732 100644
 +    }
 +}
 +
+ /// A one-shape CSH set (version 2) named `name`, with a single open one-knot subpath.
+ fn one_shape_csh(name: &str) -> Vec<u8> {
+     use craft_psd::path::{PathData, PsdKnot, PsdSubpath};
 diff --git a/crates/compose/src/ctx.rs b/crates/compose/src/ctx.rs
-index cada572..4e3a791 100644
+index cada57212f7b792ed7ad4136457f51cfb710b4bc..4e3a7911607f6fb540c2494d097b4066fa850dcf 100644
 --- a/crates/compose/src/ctx.rs
 +++ b/crates/compose/src/ctx.rs
-@@ -221,0 +222,3 @@ where
+@@ -219,15 +219,63 @@ where
+ {
+     let mut todo = Vec::new();
+     effect_layers(layers, rect, 0, &mut todo);
 +    // Every layer after its descendants (they follow it in `todo`): a styled group's shape then
 +    // composites children whose own maps this render already holds instead of building them again.
 +    todo.reverse();
-@@ -226 +229,10 @@ where
+     let build = |l: &std::borrow::Cow<Layer>| setting(&mut || effect_maps_with(l, rect, cx, alloc).map(|_| ()));
+     #[cfg(not(target_arch = "wasm32"))]
+     if todo.len() > 1 {
+         use rayon::prelude::*;
 -        return todo.par_iter().try_for_each(build);
 +        // Running every build at once held every styled layer's whole-region float buffers
 +        // together: merging a group of four styled groups on a 4096 x 4096 canvas peaked at
@@ -5422,7 +5957,10 @@ index cada572..4e3a791 100644
 +            todo[batch].par_iter().try_for_each(build)?;
 +        }
 +        return Ok(());
-@@ -230,0 +243,36 @@ where
+     }
+     todo.iter().try_for_each(build)
+ }
+ 
 +#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 +/// Most estimated bytes of effect-map builds [`prepare_effects`] runs at the same time. A single
 +/// build larger than this still runs, alone.
@@ -5459,7 +5997,13 @@ index cada572..4e3a791 100644
 +    out
 +}
 +
-@@ -252,0 +301,18 @@ pub(crate) fn effect_layers<'l>(layers: &'l [Layer], rect: Rect, depth: u32, out
+ /// The visible layers of `layers` (groups included) with effects that can reach `rect`.
+ pub(crate) fn effect_layers<'l>(layers: &'l [Layer], rect: Rect, depth: u32, out: &mut Vec<std::borrow::Cow<'l, Layer>>) {
+     let mut base_visible = true;
+@@ -250,3 +298,21 @@ pub(crate) fn effect_layers<'l>(layers: &'l [Layer], rect: Rect, depth: u32, out
+         }
+     }
+ }
 +
 +#[cfg(test)]
 +mod prepare_tests {
@@ -5479,16 +6023,28 @@ index cada572..4e3a791 100644
 +    }
 +}
 diff --git a/crates/compose/src/extents.rs b/crates/compose/src/extents.rs
-index 587689e..c972fb1 100644
+index 587689e9bba504dbadaa947a20cd03eee474eeea..c972fb1292d7ee4af01aa0acc3ca7b650e3c85e4 100644
 --- a/crates/compose/src/extents.rs
 +++ b/crates/compose/src/extents.rs
-@@ -1 +1 @@
+@@ -1,4 +1,4 @@
 -use super::content::{render_content_with, surface_to_buffer_with};
 +use super::content::{RENDER_TILE, render_content_with, surface_to_buffer_with};
-@@ -133 +133 @@ pub(crate) fn effect_shape_with<A: BufferAlloc>(layer: &Layer, rect: Rect, cx: &
+ use super::ctx::Ctx;
+ use super::{
+     BlendMode, BufferAlloc, Document, InfallibleBufferAlloc, Layer, LayerContent, Rect, adjustment_quantum, advanced, bounds, effects, masks, shape_split,
+@@ -130,7 +130,7 @@ pub(crate) fn effect_shape_with<A: BufferAlloc>(layer: &Layer, rect: Rect, cx: &
+         return Ok(mask_vals(layer, rect, cx).unwrap_or_else(|| vec![1.0; n]));
+     }
+     let Some(path) = effect_outline(layer).filter(|_| n > 0) else {
 -        return Ok(render_content_with(layer, rect, cx, alloc)?.map(|b| b.px.iter().map(|p| p[3]).collect()).unwrap_or_else(|| vec![0.0; n]));
 +        return content_alpha(layer, rect, cx, alloc);
-@@ -165,0 +166,33 @@ pub(crate) fn effect_shape_with<A: BufferAlloc>(layer: &Layer, rect: Rect, cx: &
+     };
+     // Unmasked: the masks scale the shape, they aren't the fill's transparency.
+     let a: Vec<f32> = match layer.surface() {
+@@ -163,6 +163,39 @@ pub(crate) fn effect_shape_with<A: BufferAlloc>(layer: &Layer, rect: Rect, cx: &
+     Ok(out)
+ }
+ 
 +/// The alpha of `layer`'s rendered content over `rect`, rendered in bands of [`RENDER_TILE`] rows
 +/// (concurrently off wasm) so that no RGBA buffer of the whole region is held: a styled group's
 +/// shape over a 4096 x 4096 canvas took a 256 MB composite on one thread. Content renders the same
@@ -5522,18 +6078,30 @@ index 587689e..c972fb1 100644
 +    Ok(out)
 +}
 +
+ /// The frame layer-effect gradients and linked patterns are laid out in, when it isn't the
+ /// layer's pixel bounds: a shape layer's path bounds, truncated to whole pixels. Its rendered
+ /// pixels can extend past the path (transparent anti-aliasing margin), which Photoshop ignores:
 diff --git a/crates/compose/src/lib.rs b/crates/compose/src/lib.rs
-index e7a5004..c1f7636 100644
+index e7a50048ab69339be8055d26d69d290b363aed06..c1f763611dd2828d88597782d85946aefbfd2fac 100644
 --- a/crates/compose/src/lib.rs
 +++ b/crates/compose/src/lib.rs
-@@ -193 +193 @@ impl Buffer {
+@@ -190,7 +190,7 @@ impl Buffer {
+ 
+ /// Selects infallible compatibility behavior or propagating buffer allocation errors in the
+ /// shared compositor core.
 -pub(crate) trait BufferAlloc {
 +pub(crate) trait BufferAlloc: Sync {
+     type Error: Send;
+     fn filled(&self, rect: Rect, color: [f32; 4]) -> Result<Buffer, Self::Error>;
+     fn clone(&self, buffer: &Buffer) -> Result<Buffer, Self::Error>;
 diff --git a/crates/compose/src/tests.rs b/crates/compose/src/tests.rs
-index 280ecd0..205a9f7 100644
+index 280ecd0a77fef0d6700bd2ae18f664869208e303..205a9f75f79c2fc05fdae72dfb1cf43f36db8c52 100644
 --- a/crates/compose/src/tests.rs
 +++ b/crates/compose/src/tests.rs
-@@ -5055,0 +5056,36 @@ fn align_edges_toggle_rerenders_a_shape_under_a_layer_effect() {
+@@ -5053,4 +5053,40 @@ fn align_edges_toggle_rerenders_a_shape_under_a_layer_effect() {
+     assert!(!close4(at(&off, 9), [1.0; 4]), "unaligned the stroke covers half of column 9");
+ }
+ 
 +/// A styled group's effect shape is its content's alpha. It is rendered in bands of
 +/// `content::RENDER_TILE` rows so no whole-region RGBA buffer is held; the bands must give exactly
 +/// the alpha the whole region does, across band edges, with Blend If, a feathered mask (which blurs
@@ -5570,11 +6138,15 @@ index 280ecd0..205a9f7 100644
 +    assert!(banded.iter().zip(&whole).all(|(a, b)| a.to_bits() == b.to_bits()), "banded alpha differs from the whole region's");
 +}
 +
+ mod fx_move;
 diff --git a/crates/engine-core/src/cmd/adjust_cmds/tests.rs b/crates/engine-core/src/cmd/adjust_cmds/tests.rs
-index 04833b0..f666fa9 100644
+index 04833b0899b5a9bde7a997116a42d137e166eda4..f666fa90efb7e28770f238e1aa462f70f4a50404 100644
 --- a/crates/engine-core/src/cmd/adjust_cmds/tests.rs
 +++ b/crates/engine-core/src/cmd/adjust_cmds/tests.rs
-@@ -1223,0 +1224,22 @@ fn black_white_auto_spreads_the_greys() {
+@@ -1221,6 +1221,28 @@ fn black_white_auto_spreads_the_greys() {
+     assert!(gap(&got.clone().try_into().unwrap()) > 1.0 / 32.0, "{got:?}");
+ }
+ 
 +#[test]
 +fn registered_black_white_commands_accept_fractional_colours_and_reject_malformed_ones() {
 +    let tint = [225.125_f64 / 255., 111.5 / 255., 3.75 / 255.];
@@ -5597,28 +6169,64 @@ index 04833b0..f666fa9 100644
 +    }
 +}
 +
+ /// #9301 review: as in the reference application, Auto reads the whole canvas whatever the
+ /// selection, the adjustment's mask or its clip base; a smart filter's Auto reads the pixels below
+ /// that filter, not the filtered result; a canvas too large to analyse is an error, not the
 diff --git a/crates/engine-core/src/cmd/file_cmds.rs b/crates/engine-core/src/cmd/file_cmds.rs
-index dad390b..d775e99 100644
+index dad390bdd43aff75ef2dc71c172577e0bacdb829..d775e99b7b6e904d4adfa7ed8a6858a926c0ec8c 100644
 --- a/crates/engine-core/src/cmd/file_cmds.rs
 +++ b/crates/engine-core/src/cmd/file_cmds.rs
-@@ -52 +52,3 @@ use info::{exposure_text, find_element};
+@@ -49,7 +49,9 @@ use info::file_info;
+ pub use info::{CAMERA_FIELDS, camera_data, copyright_marked, read_file_info, starting_xmp, write_file_info};
+ #[cfg(test)]
+ use info::{exposure_text, find_element};
 -pub use open::{PLACE_EMBEDDED, RAW_LAYOUT_KEYS, open_bytes_as, open_bytes_as_with_options, place_bytes, raw_defaults, raw_layout_param};
 +pub use open::{
 +    PLACE_EMBEDDED, RAW_LAYOUT_KEYS, open_bytes_as, open_bytes_as_with_options, place_bytes, place_plugincraft_asset, raw_defaults, raw_layout_param,
 +};
+ pub(crate) use open::{PlaceInput, apply_place, import, import_with_options, tag_exr_colorspace};
+ use open::{approve_memory, close_all, close_others, open_as, place, revert};
+ pub(crate) use open::{batch_open_notice, batch_open_params, remember_batch_open};
 diff --git a/crates/engine-core/src/cmd/file_cmds/open.rs b/crates/engine-core/src/cmd/file_cmds/open.rs
-index 5a17afa..fe1c2e7 100644
+index 5a17afae8a45d4e76e67cf1752fd5641281f6003..fe1c2e747968adb197fca0f5320c8a4bf0fb3add 100644
 --- a/crates/engine-core/src/cmd/file_cmds/open.rs
 +++ b/crates/engine-core/src/cmd/file_cmds/open.rs
-@@ -3,0 +4 @@ use crate::color_cmds::ColorExt;
+@@ -1,6 +1,7 @@
+ use super::paths::{file_name, read_file, stem, template_name};
+ use super::{Arc, Document, EngineError, Layer, LayerContent, LayerId, PixelFormat, PlaceSteps, Result, Session, Value, json, str_param};
+ use crate::color_cmds::ColorExt;
 +use crate::layer_place::Place;
-@@ -215,0 +217 @@ pub fn open_bytes_as_with_options(
+ 
+ #[cfg(test)]
+ #[path = "place_locked_frame_tests.rs"]
+@@ -213,6 +214,7 @@ pub fn open_bytes_as_with_options(
+     let mut doc = r.document;
+     tag_exr_colorspace(s, &decode_name, &mut doc);
+     raw_defaults(s, &r.warnings, &mut doc);
 +    let source_path = path.clone();
-@@ -232,0 +235 @@ pub fn open_bytes_as_with_options(
+     let path = match template_name(s, name) {
+         Some(untitled) => {
+             doc.name = untitled;
+@@ -230,6 +232,7 @@ pub fn open_bytes_as_with_options(
+     let (i, color) = s.open_document(doc, path.filter(|_| !r.source_read_only));
+     if let Some(st) = s.active_mut() {
+         st.source_read_only = r.source_read_only;
 +        st.source_path = source_path;
-@@ -322,0 +326 @@ fn open_photoshop_raw(s: &mut Session, path: &str, bytes: &[u8], layout: &photoc
+     }
+     let mut warnings = r.warnings;
+     if let Some(settings) = raw_settings
+@@ -320,6 +323,7 @@ fn open_photoshop_raw(s: &mut Session, path: &str, bytes: &[u8], layout: &photoc
+     let (i, color) = s.open_document(doc, None);
+     if let Some(st) = s.active_mut() {
+         st.source_read_only = r.source_read_only;
 +        st.source_path = Some(path.to_owned());
-@@ -426,0 +431,32 @@ pub fn place_bytes(s: &mut Session, name: &str, bytes: Vec<u8>, linked: Option<S
+     }
+     batch_open_notice(s, &name, &r.warnings, &color);
+     Ok(json!({"document": i, "color": color, "warnings": r.warnings}))
+@@ -424,6 +428,38 @@ pub fn place_bytes(s: &mut Session, name: &str, bytes: Vec<u8>, linked: Option<S
+     place_input(s, input)
+ }
+ 
 +/// Place a downloaded plug-in asset as a new embedded Smart Object on the active canvas.
 +/// The caller provides bytes through its read capability and verifies the document/selection.
 +pub fn place_plugincraft_asset(s: &mut Session, name: &str, bytes: Vec<u8>) -> Result<Value> {
@@ -5651,31 +6259,70 @@ index 5a17afa..fe1c2e7 100644
 +    place_input(s, input)
 +}
 +
-@@ -467,0 +504,2 @@ pub(crate) struct PlaceInput {
+ /// Run a place: in the background when the command was started with [`Session::start`].
+ fn place_input(s: &mut Session, input: PlaceInput) -> Result<Value> {
+     let label = input.job_label();
+@@ -465,6 +501,8 @@ pub(crate) struct PlaceInput {
+     /// The frame the image goes into: the active layer's, `"frame"` in the params, or none
+     /// (`"frame": false`). Its image renders through a smart object.
+     pub(super) frame: Option<(LayerId, photocraft_doc::Frame)>,
 +    /// Override the stock insertion policy for a caller that has already checked its target.
 +    pub(super) slot: Option<Place>,
-@@ -542,0 +581 @@ impl PlaceInput {
+ }
+ 
+ impl PlaceInput {
+@@ -540,6 +578,7 @@ impl PlaceInput {
+                 PlaceFile::Path(_) => Some(Arc::clone(&d.doc)),
+             },
+             frame,
 +            slot: None,
-@@ -589,0 +629 @@ pub(crate) struct Prepared {
+             params,
+             file,
+             linked,
+@@ -587,11 +626,12 @@ pub(crate) struct Prepared {
+     pub(super) frame: Option<LayerId>,
+     /// The place was centred on the selection, which it removes in the same step.
+     pub(super) deselect: bool,
 +    pub(super) slot: Option<Place>,
-@@ -594 +634 @@ pub(crate) fn apply_place(s: &mut Session, p: Prepared) -> Result<Value> {
+ }
+ 
+ /// Insert the prepared layer as one undo step and report the place. Runs on the session's thread.
+ pub(crate) fn apply_place(s: &mut Session, p: Prepared) -> Result<Value> {
 -    let Prepared { warnings, content, layer_name, label, scale, bounds, smart, frame, deselect } = p;
 +    let Prepared { warnings, content, layer_name, label, scale, bounds, smart, frame, deselect, slot } = p;
-@@ -616 +656,2 @@ pub(crate) fn apply_place(s: &mut Session, p: Prepared) -> Result<Value> {
+     let embedded_frame =
+         frame.filter(|_| matches!(&content, LayerContent::Smart(object) if matches!(&object.source, photocraft_doc::SmartSource::Embedded { .. })));
+     let label = if let Some(frame_id) = embedded_frame {
+@@ -613,7 +653,8 @@ pub(crate) fn apply_place(s: &mut Session, p: Prepared) -> Result<Value> {
+                 *active = Some(frame_id);
+             }
+         } else {
 -            crate::layer_place::insert_new(doc, *active, layer, place_slot(doc, *active));
 +            let slot = slot.unwrap_or_else(|| place_slot(doc, *active));
 +            crate::layer_place::insert_new(doc, *active, layer, slot);
+             *active = Some(id);
+         }
+         if deselect {
 diff --git a/crates/engine-core/src/cmd/file_cmds/place_steps.rs b/crates/engine-core/src/cmd/file_cmds/place_steps.rs
-index 1ec8fd4..fa517ac 100644
+index 1ec8fd43333bf7250bbb5f491809424c7cd0601b..fa517acebfa69c8fd22df2cd9c87f07f402977c5 100644
 --- a/crates/engine-core/src/cmd/file_cmds/place_steps.rs
 +++ b/crates/engine-core/src/cmd/file_cmds/place_steps.rs
-@@ -293,0 +294 @@ impl PlaceSteps {
+@@ -291,6 +291,7 @@ impl PlaceSteps {
+             smart,
+             frame: input.frame.as_ref().map(|(id, _)| *id),
+             deselect: input.on_selection.is_some(),
 +            slot: input.slot,
+         })
+     }
+ }
 diff --git a/crates/engine-core/src/cmd/image_cmds.rs b/crates/engine-core/src/cmd/image_cmds.rs
-index 3878164..b037e81 100644
+index 38781647f038b646be48ad64d3280de3c7e4ad68..b037e811ac4f54dfb4cbee849b189868d74a4557 100644
 --- a/crates/engine-core/src/cmd/image_cmds.rs
 +++ b/crates/engine-core/src/cmd/image_cmds.rs
-@@ -1648,0 +1649,50 @@ fn duplicate_with_source(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -1646,6 +1646,56 @@ fn duplicate_with_source(s: &mut Session, p: &Value) -> Result<Value> {
+     Ok(out)
+ }
+ 
 +impl Session {
 +    /// A merged Image › Duplicate for PluginCraft's visible-composite capture.
 +    ///
@@ -5726,11 +6373,17 @@ index 3878164..b037e81 100644
 +    }
 +}
 +
+ macro_rules! spec {
+     ($id:literal, $label:literal, [$($m:literal),*], $params:literal, $en:expr, $run:expr) => {
+         CommandSpec { id: $id, label: $label, menu: &[$($m),*], shortcut: None, params: $params, enabled: $en, run: $run, journal: true }
 diff --git a/crates/engine-core/src/cmd/image_cmds/tests.rs b/crates/engine-core/src/cmd/image_cmds/tests.rs
-index 155013c..86e533d 100644
+index 155013c97fec74147c9d74555a10d966c5c88c8f..86e533db9bd110cd7ca0ead1a11c961ce8375998 100644
 --- a/crates/engine-core/src/cmd/image_cmds/tests.rs
 +++ b/crates/engine-core/src/cmd/image_cmds/tests.rs
-@@ -1149,0 +1150,45 @@ fn trim_and_duplicate_merged_on_too_large_document_fail_gracefully_without_panic
+@@ -1147,3 +1147,48 @@ fn trim_and_duplicate_merged_on_too_large_document_fail_gracefully_without_panic
+     assert_eq!(doc(&s).bounds(), initial_bounds, "canvas size unchanged after failed duplicate");
+     assert_eq!(s.active().unwrap().revision, initial_rev, "revision unchanged after failed duplicate");
+ }
 +
 +/// PluginCraft's visible-composite capture merges in the document's own colour model, like
 +/// Stamp Visible, and leaves the source document and its history unchanged.
@@ -5777,13 +6430,22 @@ index 155013c..86e533d 100644
 +    assert!(!doc(&s).layers[0].locks.transparency);
 +}
 diff --git a/crates/engine-core/src/cmd/layer_copy_cmds.rs b/crates/engine-core/src/cmd/layer_copy_cmds.rs
-index 436192d..d526b18 100644
+index 436192d77dafaca5e74eef9b4ddfb0b6634ce18b..d526b189f9218402264cbba3a160cee9cd95b83e 100644
 --- a/crates/engine-core/src/cmd/layer_copy_cmds.rs
 +++ b/crates/engine-core/src/cmd/layer_copy_cmds.rs
-@@ -15 +15 @@ use std::sync::Arc;
+@@ -12,7 +12,7 @@ use crate::color_cmds::ColorExt;
+ use std::collections::{BTreeSet, HashMap, HashSet};
+ use std::sync::Arc;
+ 
 -use photocraft_color::ColorMode;
 +use photocraft_color::{ColorMode, SampleType};
-@@ -75,0 +76,29 @@ fn prepare_shapes(layers: &mut [Layer], doc: &Document, new_canvas: bool) {
+ use photocraft_doc::text_styles::{CharacterStyleDef, ParagraphStyleDef};
+ use photocraft_doc::{Document, Layer, LayerContent, LayerId, SmartContentsId, TextStyles};
+ use photocraft_geom::Rect;
+@@ -73,6 +73,35 @@ fn prepare_shapes(layers: &mut [Layer], doc: &Document, new_canvas: bool) {
+     }
+ }
+ 
 +/// The guarded filter result is a raster in a draft made from the target document. The bridge
 +/// narrows that draft to 16 bits, copies in the filter's output in the target's color space, then
 +/// linearizes the draft with the engine's 32-bit command. Its resulting linear ICC tag can
@@ -5813,7 +6475,13 @@ index 436192d..d526b18 100644
 +    draft.icc_profile.as_ref() == Some(source_profile)
 +}
 +
-@@ -219,0 +249,56 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+ /// Readies `copies` (a scratch document of the source's colour holding duplicated layers) for
+ /// landing in `dest`: smart objects get fresh contents ids, keeping only the sharing within the
+ /// batch (contents ids belong to a document, so the copies never join objects already in `dest`,
+@@ -217,6 +246,62 @@ pub(crate) fn translate_copies(copies: &mut Document, destination: &Document, dx
+ 
+ /// `layer.copyToDocument`.
+ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
 +    copy_layers_to_document(s, p, None, None)
 +}
 +
@@ -5870,7 +6538,13 @@ index 436192d..d526b18 100644
 +
 +fn copy_layers_to_document(s: &mut Session, p: &Value, guarded_hide: Option<&[LayerId]>, replace: Option<PluginCraftReplacement>) -> Result<Value> {
 +    let hide = guarded_hide.unwrap_or_default();
-@@ -258,0 +344,26 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+     let dest = doc_index(s, p, "document")?.ok_or_else(|| bad("missing `document` (the destination's index)"))?;
+     let src = match doc_index(s, p, "source")? {
+         Some(i) => i,
+@@ -256,6 +341,32 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+             return Err(EngineError::Other(format!("layers can't be copied with a {:?} {role} document", doc.mode)));
+         }
+     }
 +    if let Some(PluginCraftReplacement::Layer(target)) = replace {
 +        let [id] = ids.as_slice() else { return Err(bad("expected one editable result")) };
 +        let same_kind = matches!(
@@ -5897,17 +6571,37 @@ index 436192d..d526b18 100644
 +    {
 +        return Err(bad("PluginCraft needs one raster or Smart Object result and top-level destination pixel layers"));
 +    }
-@@ -292,0 +404 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+     // The copies, bottom to top, in a scratch document of the source's colour so they convert
+     // the way a whole document does.
+     let mut copies = Document::new("", sdoc.size, sdoc.mode, sdoc.depth);
+@@ -290,6 +401,7 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+         }
+         copies.layers.push(l);
+     }
 +    crate::smart_cmds::embed_psd_smart_sources(&sdoc.metadata, &mut copies.layers);
-@@ -305,0 +418,3 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+     // A name other than the copy's own was typed (#9023).
+     let mut typed = None;
+     if let (Some(name), [l]) = (p.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()), copies.layers.as_mut_slice()) {
+@@ -303,6 +415,9 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+     prepare_shapes(&mut copies.layers, &sdoc, false);
+     let bounds = copies.layers.iter().filter_map(crate::layer_multi_cmds::layer_bounds).fold(Rect::EMPTY, |a, b| a.union(&b));
+     let content = if bounds.is_empty() { sdoc.bounds() } else { bounds };
 +    if !hide.is_empty() && matches_plugincraft_hdr_draft(&copies, &ddoc) {
 +        copies.icc_profile.clone_from(&ddoc.icc_profile);
 +    }
-@@ -319,0 +435,3 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+     adapt_copies(s, &mut copies, &ddoc)?;
+     // Placement: centred on the destination's canvas, centred on a point, or offset from where
+     // the layers are in the source (default: the same canvas position).
+@@ -317,15 +432,54 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+     };
+     let (dx, dy) = (dx.round() as i32, dy.round() as i32);
+     translate_copies(&mut copies, &ddoc, dx, dy);
 +    if (replace.is_some() || guarded_hide.is_some()) && sdoc.patterns.iter().any(|p| ddoc.patterns.iter().any(|d| d.id == p.id && d != p)) {
 +        return Err(bad("PluginCraft result conflicts with a destination pattern"));
 +    }
-@@ -323,2 +441,7 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+     let patterns: Vec<_> = sdoc.patterns.iter().filter(|pat| !ddoc.patterns.iter().any(|d| d.id == pat.id)).cloned().collect();
+     let styles = std::mem::take(&mut copies.text_styles);
+     s.set_active(dest);
 -    // One layer or several, the step is "Duplicate Layer" (#14611).
 -    let label = "Duplicate Layer";
 +    let label = match replace {
@@ -5917,14 +6611,15 @@ index 436192d..d526b18 100644
 +        // One layer or several, the step is "Duplicate Layer" (#14611).
 +        None => "Duplicate Layer",
 +    };
-@@ -325,0 +449,6 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+     let edited = s.edit(label, |doc, active| {
 +        // The result and visibility changes commit together. If adapting or inserting the result
 +        // fails, the original content and visibility survive.
 +        for id in hide {
 +            let layer = doc.layer_mut(*id).ok_or(EngineError::NoLayer(*id))?;
 +            layer.visible = false;
 +        }
-@@ -328 +457,26 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
+         doc.patterns.extend(patterns);
+         land_text_styles(doc, styles);
 -        let mut above = *active;
 +        if let Some(PluginCraftReplacement::Layer(target)) = replace {
 +            let incoming = copies.layers.pop().ok_or_else(|| bad("missing editable result"))?;
@@ -5952,19 +6647,34 @@ index 436192d..d526b18 100644
 +        // A destination selection can change without editing the document. Keep the result at
 +        // the replaced layer's stack location even if a different layer is now selected there.
 +        let mut above = hide.last().copied().or(*active);
-@@ -403,0 +558 @@ pub(crate) fn duplicate_to_new_document(s: &mut Session, p: &Value) -> Result<Va
+         let mut new = Vec::with_capacity(copies.layers.len());
+         // The first copy goes where a new layer would; the rest stack above it.
+         let mut place = crate::layer_place::Place::AutoEditable;
+@@ -401,6 +555,7 @@ pub(crate) fn duplicate_to_new_document(s: &mut Session, p: &Value) -> Result<Va
+         }
+         nd.layers.push(l);
+     }
 +    crate::smart_cmds::embed_psd_smart_sources(&sdoc.metadata, &mut nd.layers);
+     // Contents ids belong to a document: fresh ones keep the copies independent of the
+     // source while preserving sharing within the batch (as `adapt_copies` does).
+     let mut contents = HashMap::new();
 diff --git a/crates/engine-core/src/cmd/layer_copy_cmds/tests.rs b/crates/engine-core/src/cmd/layer_copy_cmds/tests.rs
-index ebb5d0a..b848d8e 100644
+index ebb5d0a11c8e5d1010ea1f49efdb8e3e43962282..b848d8e3c1a4d5ea18f9e051e3ff0e97a0da40f3 100644
 --- a/crates/engine-core/src/cmd/layer_copy_cmds/tests.rs
 +++ b/crates/engine-core/src/cmd/layer_copy_cmds/tests.rs
-@@ -0,0 +1,2 @@
+@@ -1,5 +1,7 @@
 +use std::sync::Arc;
 +
-@@ -2 +4 @@ use photocraft_color::{ColorMode, SampleType};
+ use photocraft_color::{ColorMode, SampleType};
 -use photocraft_doc::{Document, LayerContent, LayerId};
 +use photocraft_doc::{Document, LayerContent, LayerId, SmartContentsId, SmartSource};
-@@ -15,0 +18,110 @@ fn copied(r: &Value) -> LayerId {
+ use photocraft_geom::Rect;
+ use serde_json::{Value, json};
+ 
+@@ -13,6 +15,116 @@ fn copied(r: &Value) -> LayerId {
+     LayerId(r["layers"][0].as_u64().unwrap())
+ }
+ 
 +#[test]
 +fn replacing_a_rendered_plugin_result_preserves_identity_and_each_undo_step() {
 +    let mut s = crate::session();
@@ -6075,11 +6785,17 @@ index ebb5d0a..b848d8e 100644
 +    assert_eq!(contents["parentLayer"], restored_id.0);
 +}
 +
+ #[test]
+ fn copying_linked_layers_does_not_join_an_unrelated_destination_group() {
+     let mut s = crate::session();
 diff --git a/crates/engine-core/src/cmd/smart_cmds.rs b/crates/engine-core/src/cmd/smart_cmds.rs
-index e59f980..5365dcd 100644
+index e59f98003c6024b822790c60ac1d5c288ef57bc4..5365dcda8ef49db295aa8ff936862ec1db6c1714 100644
 --- a/crates/engine-core/src/cmd/smart_cmds.rs
 +++ b/crates/engine-core/src/cmd/smart_cmds.rs
-@@ -59,0 +60,7 @@ fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
+@@ -57,8 +57,16 @@ fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
+ // ---------- source encoding / decoding ----------
+ 
+ /// Encodes a document as embedded smart-object contents: an in-memory `.pcraft` bundle.
 +///
 +/// Contents opened from a PSD or PSB keep its embedded files in their preserved global blocks.
 +/// Once a Smart Object inside them is edited, converted or removed, or when layers moved into
@@ -6087,17 +6803,29 @@ index e59f980..5365dcd 100644
 +/// layer of these contents. They are left out as a PSD save leaves them out
 +/// ([`photocraft_io::linked::without_unreferenced_files`]); otherwise they would stay inside the
 +/// new embedded bytes, where no later save of the outer document can see or drop them.
-@@ -61 +68,2 @@ pub fn encode_source(doc: &Document) -> Result<Vec<u8>> {
+ pub fn encode_source(doc: &Document) -> Result<Vec<u8>> {
 -    photocraft_format::save_to_bytes(doc, &Default::default()).map_err(|e| other(format!("can't encode smart object contents: {e}")))
 +    let doc = photocraft_io::linked::without_unreferenced_files(doc);
 +    photocraft_format::save_to_bytes(&doc, &Default::default()).map_err(|e| other(format!("can't encode smart object contents: {e}")))
-@@ -250,0 +259 @@ pub(crate) use source::{restore_unrendered, take_caches};
+ }
+ 
+ /// Decodes smart-object contents (a `.pcraft` bundle, PSD/PSB, or any flat image format).
+@@ -248,6 +256,7 @@ use source::svg_source_image_in;
+ pub use source::vector_scale;
+ pub use source::{SourceImage, purge_source_cache, source_bytes, source_cache_bytes, source_decode_count, source_image, svg_source_image};
+ pub(crate) use source::{restore_unrendered, take_caches};
 +pub(crate) use unpack::embed_psd_smart_sources;
+ 
+ const SO: &[&str] = &["Layer", "Smart Objects"];
+ const SF: &[&str] = &["Layer", "Smart Filter"];
 diff --git a/crates/engine-core/src/cmd/smart_cmds/tests.rs b/crates/engine-core/src/cmd/smart_cmds/tests.rs
-index 0c89966..a318ee6 100644
+index 0c899663ba166374a9f9888770c1089ffc14063a..a318ee6fceb906ede04833aec0060069c68d737b 100644
 --- a/crates/engine-core/src/cmd/smart_cmds/tests.rs
 +++ b/crates/engine-core/src/cmd/smart_cmds/tests.rs
-@@ -1065,0 +1066,47 @@ fn convert_to_layers(s: &mut Session) -> Value {
+@@ -1063,6 +1063,53 @@ fn convert_to_layers(s: &mut Session) -> Value {
+     s.execute("layer.smartObjects.convertToLayers", json!({})).unwrap()
+ }
+ 
 +#[test]
 +fn unpack_restores_a_pattern_overlay_missing_from_the_parent_document() {
 +    let mut s = session(8);
@@ -6145,24 +6873,46 @@ index 0c89966..a318ee6 100644
 +    assert!(max_diff(&before, &flat(&s)) <= 1.0 / 255.0 + 1e-6);
 +}
 +
+ fn active_layer(s: &Session) -> Layer {
+     let d = s.active().unwrap();
+     d.doc.layer(d.active_layer.unwrap()).unwrap().clone()
 diff --git a/crates/engine-core/src/cmd/smart_cmds/unpack.rs b/crates/engine-core/src/cmd/smart_cmds/unpack.rs
-index 2bb946a..c7aa0e6 100644
+index 2bb946a0adc9f4ea7a0049435bc7de7aed390176..c7aa0e69eb668d4d51037e6632459c35d0e588a5 100644
 --- a/crates/engine-core/src/cmd/smart_cmds/unpack.rs
 +++ b/crates/engine-core/src/cmd/smart_cmds/unpack.rs
-@@ -7 +7 @@
+@@ -4,22 +4,23 @@
+ //! smart object directly when those fold into it without changing the look. Smart filters are
+ //! discarded (the result reports how many).
+ 
 -use crate::color_cmds::ColorExt;
 +use std::collections::{HashMap, HashSet};
-@@ -13 +13 @@ use photocraft_color::BlendMode;
+ use std::sync::Arc;
+ 
+ use craft_cms::Intent;
+ use photocraft_algo::transform::Interp;
+ use photocraft_color::BlendMode;
 -use photocraft_doc::{Document, Group, Knockout, Layer, LayerContent, LayerId, Metadata, SmartObject, SmartSource};
 +use photocraft_doc::{Document, Effect, Fill, FxPaint, Group, Knockout, Layer, LayerContent, LayerId, Metadata, Pattern, SmartObject, SmartSource};
-@@ -16,0 +17 @@ use super::{authorize_source, authorized_source_bytes, decode_source, detach_psd
+ use serde_json::{Value, json};
+ 
+ use super::{authorize_source, authorized_source_bytes, decode_source, detach_psd, other, placement, shift_layer, smart};
 +use crate::color_cmds::ColorExt;
-@@ -22 +23 @@ use crate::{EngineError, Result, Session};
+ use crate::commands::layer_param;
+ use crate::{EngineError, Result, Session};
+ 
+ /// The smart object's contents as layers in `doc`'s colour model, profile and depth, still in
+ /// source pixel coordinates. A Background becomes a normal layer (it can't sit above others).
 -fn contents(s: &Session, doc: &Document, sm: &SmartObject, intent: Intent, bpc: bool) -> Result<Vec<Layer>> {
 +fn contents(s: &Session, doc: &Document, sm: &SmartObject, intent: Intent, bpc: bool) -> Result<(Vec<Layer>, Vec<Pattern>)> {
-@@ -46 +46,0 @@ fn contents(s: &Session, doc: &Document, sm: &SmartObject, intent: Intent, bpc:
+     let (name, bytes) = authorized_source_bytes(s, "layer.smartObjects.convertToLayers", &doc.metadata, &sm.source)?
+         .ok_or_else(|| other("the smart object's contents are unavailable (missing linked file?)"))?;
+     let mut src = decode_source(&name, &bytes)?;
+@@ -43,29 +44,115 @@ fn contents(s: &Session, doc: &Document, sm: &SmartObject, intent: Intent, bpc:
+             l.name = "Layer 0".into();
+             l.locks = Default::default();
+         }
 -        embed_nested(&src.metadata, l);
-@@ -48 +48,35 @@ fn contents(s: &Session, doc: &Document, sm: &SmartObject, intent: Intent, bpc:
+     }
 -    Ok(layers)
 +    embed_psd_smart_sources(&src.metadata, &mut layers);
 +    Ok((layers, src.patterns))
@@ -6199,7 +6949,8 @@ index 2bb946a..c7aa0e6 100644
 +        crate::image_cmds::for_each_layer(layers, &mut |layer| remap_layer_patterns(layer, &remapped));
 +    }
 +    imported
-@@ -51,6 +85,13 @@ fn contents(s: &Session, doc: &Document, sm: &SmartObject, intent: Intent, bpc:
+ }
+ 
 -/// Nested PSD placed layers find their files in the contents' own global blocks, which stay
 -/// behind: embed those sources so the nested smart objects keep rendering in the document.
 -fn embed_nested(meta: &Metadata, l: &mut Layer) {
@@ -6219,7 +6970,7 @@ index 2bb946a..c7aa0e6 100644
 +        if let Fill::Pattern { id, .. } = fill {
 +            remap(id);
 +        }
-@@ -58,3 +99,12 @@ fn embed_nested(meta: &Metadata, l: &mut Layer) {
+     };
 -    if let Some(f) = found {
 -        if let LayerContent::Smart(sm) = &mut l.content {
 -            sm.source = SmartSource::Embedded { file_name: f.file_name, bytes: Arc::new(f.bytes) };
@@ -6235,7 +6986,7 @@ index 2bb946a..c7aa0e6 100644
 +            if let Some(stroke) = group.frame_stroke.as_mut() {
 +                fill(&mut stroke.paint);
 +            }
-@@ -62 +112,12 @@ fn embed_nested(meta: &Metadata, l: &mut Layer) {
+         }
 -        detach_psd(l);
 +        _ => {}
 +    }
@@ -6249,12 +7000,14 @@ index 2bb946a..c7aa0e6 100644
 +            Effect::BevelEmboss(bevel) => bevel.texture.as_mut().is_some_and(|texture| remap(&mut texture.id)),
 +            _ => false,
 +        };
-@@ -64,2 +125,2 @@ fn embed_nested(meta: &Metadata, l: &mut Layer) {
+     }
 -    for c in l.children_mut().into_iter().flatten() {
 -        embed_nested(meta, c);
 +    if changed {
 +        layer.effects.psd_raw = None;
-@@ -68,0 +130,26 @@ fn embed_nested(meta: &Metadata, l: &mut Layer) {
+     }
+ }
+ 
 +/// Keep PSD Smart Objects editable when moving layers without their document's global blocks.
 +/// Only resolve embedded payloads from the source metadata. Real external links stay linked.
 +pub(crate) fn embed_psd_smart_sources(meta: &Metadata, layers: &mut [Layer]) {
@@ -6281,7 +7034,13 @@ index 2bb946a..c7aa0e6 100644
 +    embed(meta, layers, &mut HashMap::new());
 +}
 +
-@@ -180,0 +268,26 @@ fn unpacked(so: &Layer, mut layers: Vec<Layer>) -> Layer {
+ /// Moves unpacked layers from source pixels to where the smart object placed them: an exact
+ /// shift for whole-pixel moves, else its transform (type, shapes and nested smart objects stay
+ /// live; Distort and Perspective need them rasterized, as Free Transform does).
+@@ -178,6 +265,32 @@ fn unpacked(so: &Layer, mut layers: Vec<Layer>) -> Layer {
+     g
+ }
+ 
 +/// Embedded contents retain their native identities on decode. A duplicated smart source can
 +/// therefore contain IDs already unpacked elsewhere in this document. Keep safe IDs, but give
 +/// collisions (including duplicate incoming IDs) fresh identities before inserting the layers.
@@ -6308,22 +7067,39 @@ index 2bb946a..c7aa0e6 100644
 +    Ok(())
 +}
 +
-@@ -188 +301 @@ pub(super) fn convert_to_layers(s: &mut Session, p: &Value) -> Result<Value> {
+ pub(super) fn convert_to_layers(s: &mut Session, p: &Value) -> Result<Value> {
+     let id = layer_param(s, p)?;
+     let (intent, bpc) = (s.color().settings.intent(), s.color().settings.bpc);
+@@ -185,14 +298,17 @@ pub(super) fn convert_to_layers(s: &mut Session, p: &Value) -> Result<Value> {
+     let doc = &st.doc;
+     let so = doc.layer(id).ok_or(EngineError::NoLayer(id))?;
+     let sm = smart(doc, id)?;
 -    let mut layers = contents(s, doc, sm, intent, bpc)?;
 +    let (mut layers, patterns) = contents(s, doc, sm, intent, bpc)?;
-@@ -189,0 +303,2 @@ pub(super) fn convert_to_layers(s: &mut Session, p: &Value) -> Result<Value> {
+     place(s, doc, sm, &mut layers)?;
 +    avoid_layer_id_collisions(doc, id, &mut layers)?;
 +    let patterns = unpack_patterns(doc, &mut layers, patterns);
-@@ -195,0 +311 @@ pub(super) fn convert_to_layers(s: &mut Session, p: &Value) -> Result<Value> {
+     let discarded = sm.smart_filters.len();
+     let out = unpacked(so, layers);
+     let (new_id, group) = (out.id, out.is_group());
+     s.edit("Convert Smart Object to Layers", |doc, active| {
+         let path = doc.path_of(id).ok_or(EngineError::NoLayer(id))?;
+         *doc.layer_at_mut(&path).ok_or(EngineError::NoLayer(id))? = out;
 +        doc.patterns.extend(patterns);
-@@ -233,0 +350,4 @@ mod contents_unpack_history_names_tests;
+         *active = Some(new_id);
+         Ok(())
+     })?;
+@@ -231,3 +347,7 @@ fn check_destination_shapes(
+ #[cfg(test)]
+ #[path = "contents_unpack_history_names_tests.rs"]
+ mod contents_unpack_history_names_tests;
 +
 +#[cfg(test)]
 +#[path = "unpack_identity_tests.rs"]
 +mod unpack_identity_tests;
 diff --git a/crates/engine-core/src/cmd/smart_cmds/unpack_identity_tests.rs b/crates/engine-core/src/cmd/smart_cmds/unpack_identity_tests.rs
 new file mode 100644
-index 0000000..96c9275
+index 0000000000000000000000000000000000000000..96c9275a81de291f28e8ae75034429dbac1fcef0
 --- /dev/null
 +++ b/crates/engine-core/src/cmd/smart_cmds/unpack_identity_tests.rs
 @@ -0,0 +1,122 @@
@@ -6450,17 +7226,26 @@ index 0000000..96c9275
 +    assert_eq!(incoming, expected, "freshening changes identity only, including in nested hidden layers");
 +}
 diff --git a/crates/engine-core/src/cmd/table/image/adjustments.rs b/crates/engine-core/src/cmd/table/image/adjustments.rs
-index a8637fb..644a194 100644
+index a8637fb9a3d3ddf32cfcea26db1462756498420b..644a19498898cd8966a802be9ef7b4d1f855f89d 100644
 --- a/crates/engine-core/src/cmd/table/image/adjustments.rs
 +++ b/crates/engine-core/src/cmd/table/image/adjustments.rs
-@@ -36 +36 @@ pub fn specs() -> Vec<CommandSpec> {
+@@ -33,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
+         (
+             "blackWhite",
+             "Black & White…",
 -            r##"{"reds":-200..300=40,"yellows":-200..300=60,"greens":-200..300=40,"cyans":-200..300=60,"blues":-200..300=20,"magentas":-200..300=80,"tint":bool=false,"tintColor":"#rrggbb"}"##,
 +            r##"{"reds":-200..300=40,"yellows":-200..300=60,"greens":-200..300=40,"cyans":-200..300=60,"blues":-200..300=20,"magentas":-200..300=80,"tint":bool=false,"tintColor":color} (tintColor: \"#rrggbb\" or [r,g,b] in 0..1; fractional components retain their precision)"##,
+         ),
+         (
+             "photoFilter",
 diff --git a/crates/engine-core/src/cmd/transform_cmds.rs b/crates/engine-core/src/cmd/transform_cmds.rs
-index 77f9405..d180ce8 100644
+index 77f94050ed932ed4324794332badfc7c44280bc0..d180ce88d0fb55ac0d98e6dec35567304d4342ee 100644
 --- a/crates/engine-core/src/cmd/transform_cmds.rs
 +++ b/crates/engine-core/src/cmd/transform_cmds.rs
-@@ -395,0 +396,14 @@ pub fn budget() -> u64 {
+@@ -393,6 +393,20 @@ pub fn budget() -> u64 {
+     BUDGET.load(Ordering::Relaxed)
+ }
+ 
 +/// What a refusal names as setting [`budget`]; `None` names Memory Usage.
 +static BUDGET_SOURCE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 +
@@ -6475,50 +7260,93 @@ index 77f9405..d180ce8 100644
 +    BUDGET_SOURCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_else(|| "Memory Usage allows (Preferences › Performance)".into())
 +}
 +
-@@ -428 +442 @@ fn check_budget_with_limit(src: Rect, h: &Homography, what: &str, format: PixelF
+ /// What [`check_budget`] holds a result to: [`budget`].
+ #[cfg(not(test))]
+ fn active_budget() -> u64 {
+@@ -425,9 +439,10 @@ fn check_budget_with_limit(src: Rect, h: &Homography, what: &str, format: PixelF
+     if bytes > budget {
+         let mb = |b: u64| b.div_ceil(1 << 20);
+         return Err(EngineError::Other(format!(
 -            "too large to transform: the transformed {what} would be {w} x {ht} px ({} MB), more than the {} MB Memory Usage allows (Preferences › Performance); the document was not changed",
 +            "too large to transform: the transformed {what} would be {w} x {ht} px ({} MB), more than the {} MB {}; the document was not changed",
-@@ -430 +444,2 @@ fn check_budget_with_limit(src: Rect, h: &Homography, what: &str, format: PixelF
+             mb(bytes),
 -            budget >> 20
 +            budget >> 20,
 +            budget_source()
+         )));
+     }
+     if warp_output_clipped(src, h) {
 diff --git a/crates/engine-core/src/doc_state.rs b/crates/engine-core/src/doc_state.rs
-index 50f4ea8..8fbdd92 100644
+index 50f4ea80c93336fc175b03aacb5fd67c963da800..8fbdd92e6de22fd66e33d02eaa71908f93b8b30a 100644
 --- a/crates/engine-core/src/doc_state.rs
 +++ b/crates/engine-core/src/doc_state.rs
-@@ -0,0 +1,2 @@
+@@ -1,15 +1,23 @@
 +use std::sync::atomic::{AtomicU64, Ordering};
 +
-@@ -2,0 +5,2 @@ use super::{Arc, Document, History, LayerId, LayerTarget, channel_cmds, float_cm
+ use super::{Arc, Document, History, LayerId, LayerTarget, channel_cmds, float_cmds, history_cmds, symmetry_cmds};
+ 
 +static NEXT_OPEN_STAMP: AtomicU64 = AtomicU64::new(1);
 +
-@@ -8,0 +13 @@ pub struct DocState {
+ /// Per-document editing state. Plain data: the session holds each in a `Tracked`, whose revision moves with every
+ /// write, view state included.
+ #[derive(Clone, Debug, craft_ui_macros::PlainData)]
+ pub struct DocState {
+     inputs: DocStateInputs,
+     selected_cache: SelectedOrder,
 +    open_stamp: u64,
-@@ -12,0 +18,3 @@ pub struct DocState {
+     pub history: History,
+     /// Anchor of range selection (the last plainly or command-clicked layer).
+     pub layer_anchor: Option<LayerId>,
+     pub path: Option<String>,
 +    /// Original file identity for protecting exports, even when a read-only or capability-
 +    /// scoped open cannot grant implicit Save authority. This is runtime provenance only.
 +    pub source_path: Option<String>,
-@@ -130,0 +139,5 @@ impl DocState {
+     /// An Affinity document (or its preview) must not acquire the native source as its Save path.
+     pub source_read_only: bool,
+     /// Counts the edit steps: save state ([`Self::is_dirty`]) and damage measure from it. Views key on the `Tracked`
+@@ -128,6 +136,11 @@ impl std::ops::Deref for DocState {
+ }
+ 
+ impl DocState {
 +    /// Process-local identity for this open document, independent of the persisted document ID.
 +    pub fn open_stamp(&self) -> u64 {
 +        self.open_stamp
 +    }
 +
-@@ -164,0 +178 @@ impl DocState {
+     /// Trim the history to its budget, counting the tiles only History panel snapshots hold
+     /// against it too (#4530). Returns how many states were dropped.
+     pub fn trim_history(&mut self) -> usize {
+@@ -162,8 +175,10 @@ impl DocState {
+         Self {
+             inputs: DocStateInputs { doc, active_layer, selected_layers: active_layer.into_iter().collect() },
+             selected_cache: SelectedOrder::default(),
 +            open_stamp: NEXT_OPEN_STAMP.fetch_add(1, Ordering::Relaxed),
-@@ -166,0 +181 @@ impl DocState {
+             history,
+             layer_anchor: active_layer,
 +            source_path: path.clone(),
+             path,
+             source_read_only: false,
+             revision: 1,
 diff --git a/crates/engine-core/src/inspect.rs b/crates/engine-core/src/inspect.rs
-index dbca3b7..137b2ad 100644
+index dbca3b7d581cda8c187455b84ccd6133cd447fd6..137b2ad13ab3d96aa93fd063c493affb7438ed7b 100644
 --- a/crates/engine-core/src/inspect.rs
 +++ b/crates/engine-core/src/inspect.rs
-@@ -134,0 +135,5 @@ fn layer_sel(
+@@ -132,6 +132,11 @@ fn layer_sel(
+         "linkGroup": l.link_group,
+         "hasXmp": l.xmp.is_some(),
+     });
 +    // content_bounds measures deviations from the default pixel. A consumer may safely
 +    // omit the area outside those bounds only when it is transparent.
 +    if let LayerContent::Raster(surface) = &l.content {
 +        v["transparentOutsideBounds"] = json!(surface.format().alpha && surface.default_pixel().last() == Some(&0.0));
 +    }
-@@ -232,0 +238,11 @@ mod tests {
+     match &l.content {
+         LayerContent::Group(g) => {
+             v["children"] = Value::Array(g.children.iter().rev().map(|c| layer_sel(c, selected, instances, meta, detail)).collect());
+@@ -230,6 +235,17 @@ mod tests {
+     use photocraft_color::PixelFormat;
+     use photocraft_doc::{LayerMask, Path, VectorMask};
+ 
 +    #[test]
 +    fn inspected_bounds_only_enclose_all_pixels_for_a_transparent_default() {
 +        for alpha in [0.0, 0.5, 1.0] {
@@ -6530,48 +7358,93 @@ index dbca3b7..137b2ad 100644
 +        }
 +    }
 +
+     #[test]
+     fn layer_inspect_reports_text_runs_and_full_effect_data() {
+         let text = photocraft_doc::TextLayer {
 diff --git a/crates/engine-core/src/install.rs b/crates/engine-core/src/install.rs
-index 94c0faf..f093482 100644
+index 94c0faf8dfdfad80a9ec980ff8177141f017125f..f09348249ab53f6ef0d1664bb4b903d6335541ed 100644
 --- a/crates/engine-core/src/install.rs
 +++ b/crates/engine-core/src/install.rs
-@@ -100,0 +101 @@ const TABLES: &[Table] = &[
+@@ -98,6 +98,7 @@ const TABLES: &[Table] = &[
+     ("render_cmds", crate::render_cmds::specs),
+     ("slice_cmds", crate::slice_cmds::specs),
+     ("web_cmds", crate::web_cmds::specs),
 +    ("social_export", crate::social_export::specs),
+     ("automate_cmds", crate::automate_cmds::specs),
+     ("print_cmds", crate::print_cmds::specs),
+     ("installed_profiles", crate::installed_profiles::specs),
 diff --git a/crates/engine-core/src/lib.rs b/crates/engine-core/src/lib.rs
-index 5f0f432..88b7097 100644
+index 5f0f432a6b230f1077483cf4c82b26fb74bbf1f7..d8eb0ce57d4e4d014277b9598dbbc1eaee5c73ae 100644
 --- a/crates/engine-core/src/lib.rs
 +++ b/crates/engine-core/src/lib.rs
-@@ -161,0 +162 @@ pub use cmd::web_cmds;
+@@ -55,11 +55,13 @@ pub mod shortcut_sets;
+ mod slots;
+ pub mod snap;
+ mod state;
++mod workspace_checkpoint;
+ pub use variables_cmds::{
+     DATA_SET_FILE_MISSING, DATA_SET_LAYER_LOCKED, DataSetsExportReport, StoppedDataSet, data_set_preview, export_data_sets_report_with, export_data_sets_with,
+     import_data_sets_text,
+ };
+ pub use video_cmds::render_video_with;
++pub use workspace_checkpoint::WorkspaceCheckpoint;
+ 
+ use std::sync::Arc;
+ 
+@@ -159,6 +161,7 @@ pub use cmd::video_cmds;
+ pub use cmd::vp_cmds;
+ pub use cmd::warp_cmds;
+ pub use cmd::web_cmds;
 +pub mod social_export;
+ pub use cmd::wia_cmds;
+ pub use doc_state::{CopiedStyle, DocState, DocStateInputs, PRECHECKED, ToolState, selected_in};
+ pub use error::{EngineError, Result};
 diff --git a/crates/engine-core/src/memory_gate.rs b/crates/engine-core/src/memory_gate.rs
-index 67fc681..9db9713 100644
+index 67fc6816f3176f3be3d7ea31b059456d99d4c909..9db97139480a34e4f02807673059fccfe142812a 100644
 --- a/crates/engine-core/src/memory_gate.rs
 +++ b/crates/engine-core/src/memory_gate.rs
-@@ -78 +78 @@ pub(crate) fn source_pixels(bytes: &[u8]) -> u64 {
+@@ -75,22 +75,22 @@ fn mb(bytes: u64) -> String {
+ /// header reader here fall back to a size-based guess, so the answer is always an upper-bound
+ /// style estimate rather than an error.
+ pub(crate) fn source_pixels(bytes: &[u8]) -> u64 {
 -    header_pixels(bytes).unwrap_or_else(|| (bytes.len() as u64).saturating_mul(FALLBACK_PX_PER_FILE_BYTE))
 +    header_dimensions(bytes).map_or_else(|| (bytes.len() as u64).saturating_mul(FALLBACK_PX_PER_FILE_BYTE), |(w, h)| u64::from(w) * u64::from(h))
-@@ -81 +81 @@ pub(crate) fn source_pixels(bytes: &[u8]) -> u64 {
+ }
+ 
 -fn header_pixels(bytes: &[u8]) -> Option<u64> {
 +pub(crate) fn header_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-@@ -83 +83 @@ fn header_pixels(bytes: &[u8]) -> Option<u64> {
+     if let Ok((w, h)) = photocraft_codecs::probe_size(bytes) {
 -        return Some(u64::from(w) * u64::from(h));
 +        return Some((w, h));
-@@ -85,2 +85,2 @@ fn header_pixels(bytes: &[u8]) -> Option<u64> {
+     }
 -    let be32 = |at: usize| -> Option<u64> { Some(u64::from(u32::from_be_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))) };
 -    let be16 = |at: usize| -> Option<u64> { Some(u64::from(u16::from_be_bytes(bytes.get(at..at.checked_add(2)?)?.try_into().ok()?))) };
 +    let be32 = |at: usize| -> Option<u32> { Some(u32::from_be_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?)) };
 +    let be16 = |at: usize| -> Option<u32> { Some(u32::from(u16::from_be_bytes(bytes.get(at..at.checked_add(2)?)?.try_into().ok()?))) };
-@@ -89 +89 @@ fn header_pixels(bytes: &[u8]) -> Option<u64> {
+     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+         // IHDR: width, height.
 -        return Some(be32(16)?.saturating_mul(be32(20)?));
 +        return Some((be32(16)?, be32(20)?));
-@@ -93 +93 @@ fn header_pixels(bytes: &[u8]) -> Option<u64> {
+     }
+     if bytes.starts_with(b"8BPS") {
+         // PSD / PSB header: height then width.
 -        return Some(be32(14)?.saturating_mul(be32(18)?));
 +        return Some((be32(18)?, be32(14)?));
-@@ -106 +106 @@ fn header_pixels(bytes: &[u8]) -> Option<u64> {
+     }
+     if bytes.starts_with(&[0xff, 0xd8]) {
+         // JPEG: the first start-of-frame marker holds height then width.
+@@ -103,7 +103,7 @@ fn header_pixels(bytes: &[u8]) -> Option<u64> {
+             let marker = *bytes.get(at + 1)?;
+             match marker {
+                 0xff => at += 1,
 -                0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => return Some(be16(at + 5)?.saturating_mul(be16(at + 7)?)),
 +                0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => return Some((be16(at + 7)?, be16(at + 5)?)),
+                 0xd0..=0xd9 | 0x01 | 0x00 => at += 2,
+                 _ => at = at.checked_add(2)?.checked_add(usize::try_from(be16(at + 2)?).ok()?)?,
+             }
 diff --git a/crates/engine-core/src/social_export.rs b/crates/engine-core/src/social_export.rs
 new file mode 100644
-index 0000000..31520c7
+index 0000000000000000000000000000000000000000..31520c746369dd4d8d04cedbba1138a15aed1b2b
 --- /dev/null
 +++ b/crates/engine-core/src/social_export.rs
 @@ -0,0 +1,849 @@
@@ -7426,7 +8299,7 @@ index 0000000..31520c7
 +mod tests;
 diff --git a/crates/engine-core/src/social_export/tests.rs b/crates/engine-core/src/social_export/tests.rs
 new file mode 100644
-index 0000000..386364b
+index 0000000000000000000000000000000000000000..386364bc3c48a5e9099ff2e563931139a6150e40
 --- /dev/null
 +++ b/crates/engine-core/src/social_export/tests.rs
 @@ -0,0 +1,443 @@
@@ -7873,18 +8746,189 @@ index 0000000..386364b
 +    assert_eq!(std::fs::read(&origin).unwrap(), b"original source");
 +    assert_eq!(std::fs::read(&saved).unwrap(), b"saved source");
 +}
+diff --git a/crates/engine-core/src/workspace_checkpoint.rs b/crates/engine-core/src/workspace_checkpoint.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..45697f29d04a0c64622700c044136ba6c4d8f387
+--- /dev/null
++++ b/crates/engine-core/src/workspace_checkpoint.rs
+@@ -0,0 +1,156 @@
++//! Whole-workspace checkpoints: every open document of a session as it was at one moment, which
++//! a disposable session (PluginCraft's Photoshop workspace) restores when a plug-in abandons a
++//! suspended history scope (`resumeHistory(false)`).
++//!
++//! A checkpoint holds the same shared, copy-on-write document states undo keeps: taking one copies
++//! no pixels, and it retains only the tiles later edits replace. Restoring puts back the documents,
++//! their histories, active and selected layers, the active document, tab and opening order, and the
++//! Edit Contents links between Smart Object contents documents and their parents. Nothing is
++//! replayed: a restored document is the very value that was open.
++use crate::{DocState, EngineError, Result, Session, state::SmartLink};
++use photocraft_doc::DocId;
++use std::collections::HashSet;
++
++/// The open documents of a session at one moment. See the module documentation.
++#[derive(Debug)]
++pub struct WorkspaceCheckpoint {
++    docs: Vec<DocState>,
++    active: Option<usize>,
++    open_document_order: Vec<DocId>,
++    smart_links: Vec<SmartLink>,
++    journal_len: usize,
++}
++
++impl WorkspaceCheckpoint {
++    /// The ids of the documents it holds, in tab order.
++    pub fn document_ids(&self) -> impl Iterator<Item = DocId> + '_ {
++        self.docs.iter().map(|st| st.doc.id)
++    }
++}
++
++/// Why the session can't take or restore a checkpoint now: state outside the open documents
++/// that a checkpoint doesn't hold, and that a restore would leave pointing at the wrong documents.
++fn refusal(s: &Session) -> Option<&'static str> {
++    if s.has_jobs() {
++        Some("a background job is running")
++    } else if !s.held_opens.is_empty() || !s.pending_preflights.is_empty() {
++        Some("a document is waiting to open")
++    } else if s.live_commit.is_some() {
++        Some("a stroke is waiting to be committed")
++    } else if s.recording.playing != 0 || s.action_history.is_some() || s.paused_action_history.iter().any(|lease| lease.strong_count() != 0) {
++        Some("an action is playing or paused")
++    } else {
++        None
++    }
++}
++
++fn refuse(s: &Session, what: &str) -> Result<()> {
++    match refusal(s) {
++        Some(why) => Err(EngineError::Other(format!("the workspace can't be {what} while {why}"))),
++        None => Ok(()),
++    }
++}
++
++impl Session {
++    /// A checkpoint of every open document (see [`WorkspaceCheckpoint`]). It changes nothing.
++    /// Refused while a job, a held open, a pending stroke or an action scope is in progress.
++    pub fn workspace_checkpoint(&self) -> Result<WorkspaceCheckpoint> {
++        refuse(self, "checkpointed")?;
++        Ok(WorkspaceCheckpoint {
++            docs: self.docs.iter().map(|st| (**st).clone()).collect(),
++            active: self.active,
++            open_document_order: self.open_document_order.clone(),
++            smart_links: self.smart_links.clone(),
++            journal_len: self.journal.len(),
++        })
++    }
++
++    /// Put the session's documents back as `checkpoint` holds them: documents opened since are
++    /// closed without updating anything (an Edit Contents document doesn't save into its parent),
++    /// documents closed since open again, and every document's content, history, layer targets and
++    /// links are the checkpoint's. Each restored document is a new tracked value whose revision
++    /// moves past the one it replaces, with unknown damage, so caches and views read it afresh.
++    /// The checkpoint stays as it was, so the caller drops it only once the restore succeeded. On
++    /// refusal (see [`Self::workspace_checkpoint`]) nothing changes.
++    pub fn restore_workspace_checkpoint(&mut self, checkpoint: &WorkspaceCheckpoint) -> Result<()> {
++        refuse(self, "restored")?;
++        let WorkspaceCheckpoint { docs, active, open_document_order, smart_links, journal_len } = checkpoint;
++        let (active, journal_len) = (*active, *journal_len);
++        if active.is_some_and(|i| i >= docs.len()) || (active.is_none() && !docs.is_empty()) {
++            return Err(EngineError::Other("the workspace checkpoint is inconsistent".into()));
++        }
++        let kept: HashSet<DocId> = docs.iter().map(|st| st.doc.id).collect();
++        // Documents the checkpoint doesn't hold close: the hooks forget what is keyed by them (a
++        // clone source, cached Select Subject results). The links they drop are replaced below.
++        let closing: Vec<usize> = self.docs.iter().enumerate().filter(|(_, st)| !kept.contains(&st.doc.id)).map(|(i, _)| i).collect();
++        for index in closing {
++            for hook in &crate::registry::hooks().document_closing {
++                hook(self, index);
++            }
++        }
++        let restored = docs
++            .iter()
++            .map(|st| {
++                let mut st = st.clone();
++                let (revision, pixel_revision) = self
++                    .docs
++                    .iter()
++                    .find(|live| live.doc.id == st.doc.id)
++                    .map_or((st.revision, st.pixel_revision), |live| (live.revision, live.pixel_revision));
++                let clean = !st.is_dirty();
++                st.revision = revision.max(st.revision).saturating_add(1);
++                if clean {
++                    st.saved_revision = st.revision;
++                }
++                st.pixel_revision = pixel_revision.max(st.pixel_revision).saturating_add(1);
++                st.coalesce = None;
++                st.damage_span = None;
++                st.record_unknown_damage();
++                craft_tracked::Tracked::new(st)
++            })
++            .collect::<Vec<_>>();
++        self.pcraft_caches = restored.iter().map(|st| (st.doc.id, Default::default())).collect();
++        self.docs = restored;
++        self.active = active;
++        self.open_document_order = open_document_order.clone();
++        self.smart_links = smart_links.clone();
++        self.journal.truncate(journal_len);
++        self.typed_layer = None;
++        self.coalesce_request = None;
++        self.sampler_map = None;
++        self.symmetry_map = None;
++        #[cfg(any(test, debug_assertions))]
++        {
++            self.hint_before = None;
++        }
++        self.link_stamps.retain(|(doc, _), _| kept.iter().any(|id| id.0 == *doc));
++        if self.link_missing.iter().any(|(doc, _)| !kept.iter().any(|id| id.0 == *doc)) {
++            self.link_missing.retain(|(doc, _)| kept.iter().any(|id| id.0 == *doc));
++        }
++        self.link_scan = None;
++        self.documents_generation = self.documents_generation.wrapping_add(1);
++        self.active_layer_changes = self.active_layer_changes.wrapping_add(1);
++        self.note_active_change();
++        self.sync_tools_mask_target();
++        self.sync_tools_quick_mask();
++        for edited in &crate::registry::hooks().pixels_edited {
++            edited(self);
++        }
++        Ok(())
++    }
++
++    /// Unique pixel bytes of the open documents, the states their histories hold, their History
++    /// panel snapshots and the documents `checkpoints` hold: a tile they share counts once, so a
++    /// checkpoint adds only the tiles edits replaced since it was taken.
++    pub fn workspace_pixel_bytes<'a>(&self, checkpoints: impl IntoIterator<Item = &'a WorkspaceCheckpoint>) -> u64 {
++        let mut seen = HashSet::new();
++        let mut bytes = 0usize;
++        for st in self.docs.iter().map(|st| &**st).chain(checkpoints.into_iter().flat_map(|c| c.docs.iter())) {
++            bytes = bytes.saturating_add(st.history.pixel_bytes_unseen(&st.doc, &mut seen));
++            for snapshot in st.snapshots() {
++                bytes = bytes.saturating_add(photocraft_ops::document_bytes_unseen(&snapshot.doc, &mut seen));
++            }
++        }
++        bytes as u64
++    }
++}
 diff --git a/crates/engine/src/install/command_ids.txt b/crates/engine/src/install/command_ids.txt
-index 6eefaae..76c9c27 100644
+index 6eefaae6a3634143516d46a39aa202b840329142..76c9c2746ceb8e4be6c04eee5d12f5ec2f36e46b 100644
 --- a/crates/engine/src/install/command_ids.txt
 +++ b/crates/engine/src/install/command_ids.txt
-@@ -942,0 +943,2 @@ file.export.quickExport
+@@ -940,6 +940,8 @@ view.clearSlices
+ file.export.saveForWebLegacy
+ file.export.exportPreferences
+ file.export.quickExport
 +file.export.social
 +file.export.socialPresets
+ file.export.share
+ file.generate.imageAssets
+ file.automate.contactSheetII
 diff --git a/crates/engine/tests/it/smart_duplicates.rs b/crates/engine/tests/it/smart_duplicates.rs
-index dd9f2c7..be2353f 100644
+index dd9f2c7b891c092c1444191a355b75abed60ebae..be2353f9e4bbc84d465afc12146cb2b57c55b8ff 100644
 --- a/crates/engine/tests/it/smart_duplicates.rs
 +++ b/crates/engine/tests/it/smart_duplicates.rs
-@@ -299,0 +300,74 @@ fn photoshop_placed_copies_import_as_shared_instances() {
+@@ -297,3 +297,77 @@ fn photoshop_placed_copies_import_as_shared_instances() {
+         );
+     }
+ }
 +
 +#[test]
 +fn plugincraft_replaces_only_target_in_one_undo_step() {
@@ -7960,20 +9004,34 @@ index dd9f2c7..be2353f 100644
 +    assert_eq!(s.active().unwrap().doc, before);
 +}
 diff --git a/crates/format/Cargo.toml b/crates/format/Cargo.toml
-index d22c667..2174b1c 100644
+index d22c6670455b38543f0c0b5b9fd71a297211cc2f..2174b1ca539b101f02d3be22c291c77f1061636b 100644
 --- a/crates/format/Cargo.toml
 +++ b/crates/format/Cargo.toml
-@@ -20,0 +21,2 @@ craft-zip = { workspace = true }
+@@ -18,6 +18,8 @@ photocraft-codecs = { workspace = true }
+ craft-pcraft-format = { workspace = true }
+ craft-pcraft-bundle = { workspace = true }
+ craft-zip = { workspace = true }
 +blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 +ruzstd = "0.9.1"
-@@ -47,2 +48,0 @@ proptest = { workspace = true }
+ serde = { workspace = true }
+ serde_json = { workspace = true, features = ["unbounded_depth", "float_roundtrip"] }
+ thiserror = { workspace = true }
+@@ -44,7 +46,5 @@ winsafe = { version = "0.0.29", features = ["kernel"] }
+ 
+ [dev-dependencies]
+ proptest = { workspace = true }
 -ruzstd = "0.9.1"
 -blake3 = { version = "1.8", default-features = false, features = ["pure"] }
+ flate2 = { workspace = true }
+ crc32fast = "1.5"
 diff --git a/crates/format/src/convert.rs b/crates/format/src/convert.rs
-index 9ea1972..e2c2706 100644
+index 9ea19722fe1f74ceeda166d98722778f531d658c..e2c27067563adfa86ab803d75e7a539c6bd06145 100644
 --- a/crates/format/src/convert.rs
 +++ b/crates/format/src/convert.rs
-@@ -49,0 +50,10 @@ pub(crate) trait Fetch {
+@@ -47,6 +47,16 @@ pub(crate) trait Fetch {
+     fn blob(&mut self, hash: &str) -> Result<Arc<Vec<u8>>>;
+     /// Fetch an optional display payload without allocating beyond its stricter limit.
+     fn blob_bounded(&mut self, hash: &str, limit: usize) -> Result<Arc<Vec<u8>>>;
 +    /// [`Self::tile`] for several tiles, in order, failing with the error the first failing
 +    /// fetch would return. Fetchers may decode them concurrently.
 +    fn tiles(&mut self, wanted: &[(&str, usize)]) -> Result<Vec<Vec<u8>>> {
@@ -7984,10 +9042,22 @@ index 9ea1972..e2c2706 100644
 +    fn defers_tile_hashes(&self) -> bool {
 +        false
 +    }
-@@ -372,0 +383,2 @@ pub(crate) struct Loader<'a> {
+ }
+ 
+ pub(crate) fn hex(bytes: &[u8]) -> String {
+@@ -370,6 +380,8 @@ pub(crate) struct Loader<'a> {
+     /// budget once per distinct tile and hands every reference the same copy-on-write `Arc`
+     /// (#3315). Grouped by sample type: in-memory byte order depends on it.
+     pub tiles: std::collections::HashMap<SampleType, std::collections::HashMap<Hash, Arc<Tile>>>,
 +    /// Decoded tiles whose hashes the fetcher deferred ([`Fetch::defers_tile_hashes`]).
 +    pub unverified: Vec<(Hash, Arc<Tile>, SampleType)>,
-@@ -396,0 +409,9 @@ impl Loader<'_> {
+ }
+ 
+ impl Loader<'_> {
+@@ -394,29 +406,88 @@ impl Loader<'_> {
+         // Both edges of a tile's rectangle must fit in i32 (`TileCoord::rect` multiplies by the
+         // tile size): -8388608 ..= 8388606. A damaged manifest can name any index (#938).
+         let fits = |i: i32| i.checked_mul(TILE_SIZE).is_some() && i.checked_add(1).and_then(|e| e.checked_mul(TILE_SIZE)).is_some();
 +        // Plan the tiles in manifest order, stopping at the first invalid reference. Tiles not
 +        // decoded earlier are then fetched together; the first error in manifest order wins.
 +        enum Planned<'t> {
@@ -7997,32 +9067,31 @@ index 9ea1972..e2c2706 100644
 +        let mut plan = Vec::with_capacity(m.tiles.len());
 +        let mut coords = std::collections::HashSet::new();
 +        let mut invalid = None;
-@@ -399 +420,2 @@ impl Loader<'_> {
+         for t in &m.tiles {
+             if !fits(t.tx) || !fits(t.ty) {
 -                return Err(FormatError::corrupt(format!("tile ({}, {}) is outside the coordinate range", t.tx, t.ty)));
 +                invalid = Some(FormatError::corrupt(format!("tile ({}, {}) is outside the coordinate range", t.tx, t.ty)));
 +                break;
-@@ -402,2 +424,3 @@ impl Loader<'_> {
+             }
+             let c = TileCoord::new(t.tx, t.ty);
 -            if s.tile(c).is_some() {
 -                return Err(FormatError::corrupt(format!("duplicate tile ({}, {})", t.tx, t.ty)));
 +            if !coords.insert((t.tx, t.ty)) {
 +                invalid = Some(FormatError::corrupt(format!("duplicate tile ({}, {})", t.tx, t.ty)));
 +                break;
-@@ -409 +432,2 @@ impl Loader<'_> {
+             }
+             if let Some(tile) = self.tiles.get(&f.sample).and_then(|m| m.get(&t.hash)) {
+                 // One hash names one byte string, so a cached tile of another length means
+                 // the same hash was referenced from formats of different pixel sizes.
+                 if tile.len() != len {
 -                    return Err(FormatError::corrupt(format!("tile {} is referenced with different sizes", t.hash)));
 +                    invalid = Some(FormatError::corrupt(format!("tile {} is referenced with different sizes", t.hash)));
 +                    break;
-@@ -411,2 +435,3 @@ impl Loader<'_> {
--                s.put_tiles([(c, tile.clone())]);
--                continue;
++                }
 +                plan.push((c, Planned::Cached(tile.clone())));
 +            } else {
 +                plan.push((c, Planned::Fetch(t.hash.as_str())));
-@@ -414,5 +439,14 @@ impl Loader<'_> {
--            let mut bytes = self.fetch.tile(&t.hash, len)?;
--            swap_to_le(&mut bytes, f.sample);
--            s.tile_mut(c).bytes_mut().copy_from_slice(&bytes);
--            if let Some(tile) = s.tile(c) {
--                self.tiles.entry(f.sample).or_default().insert(t.hash.clone(), tile.clone());
++            }
 +        }
 +        // A batch bounds the decoded bytes held at once.
 +        const BATCH: usize = 64;
@@ -8036,8 +9105,15 @@ index 9ea1972..e2c2706 100644
 +                    && !wanted.iter().any(|(h, _)| h == hash)
 +                {
 +                    wanted.push((hash, len));
-+                }
-@@ -419,0 +454,37 @@ impl Loader<'_> {
+                 }
+-                s.put_tiles([(c, tile.clone())]);
+-                continue;
+             }
+-            let mut bytes = self.fetch.tile(&t.hash, len)?;
+-            swap_to_le(&mut bytes, f.sample);
+-            s.tile_mut(c).bytes_mut().copy_from_slice(&bytes);
+-            if let Some(tile) = s.tile(c) {
+-                self.tiles.entry(f.sample).or_default().insert(t.hash.clone(), tile.clone());
 +            let fetched = self.fetch.tiles(&wanted)?;
 +            let mut decoded: std::collections::HashMap<&str, Vec<u8>> = wanted.iter().map(|(hash, _)| *hash).zip(fetched).collect();
 +            for (c, p) in &plan[start..end] {
@@ -8070,23 +9146,40 @@ index 9ea1972..e2c2706 100644
 +                    }
 +                    None => {}
 +                }
-+            }
+             }
 +            start = end;
 +        }
 +        if let Some(error) = invalid {
 +            return Err(error);
+         }
+         Ok(s)
+     }
 diff --git a/crates/format/src/store.rs b/crates/format/src/store.rs
-index c1a353a..3a58391 100644
+index c1a353a3ab19c382bf6ed6387641b1bffde48d57..3a58391332a00c6617798f447bae1ab3e36cbc49 100644
 --- a/crates/format/src/store.rs
 +++ b/crates/format/src/store.rs
-@@ -3,3 +3 @@
+@@ -1,8 +1,6 @@
+ //! Object storage (ZIP or directory), incremental writer and loader.
+ 
 -#[cfg(all(test, windows))]
 -use std::collections::HashSet;
 -use std::collections::{BTreeMap, HashMap};
 +use std::collections::{BTreeMap, HashMap, HashSet};
-@@ -23,0 +22 @@ use crate::zip::ZipReader;
+ use std::io::Read;
+ #[cfg(all(test, windows))]
+ use std::io::Write;
+@@ -21,6 +19,7 @@ use crate::convert::{self, Fetch, Loader, Sink, swap_to_le};
+ use crate::manifest::{ContentM, FORMAT_VERSION, Hash, LayerM, Manifest};
+ #[cfg(test)]
+ use crate::zip::ZipReader;
 +use crate::zip::ZipWriter;
-@@ -69 +68,100 @@ fn hash_bytes(b: &[u8]) -> Hash {
+ use crate::{FormatError, LoadOptions, Result, SaveOptions};
+ #[cfg(test)]
+ use craft_pcraft_format::is_valid_hash;
+@@ -66,7 +65,106 @@ fn decompress(data: &[u8], expected: usize, what: &str) -> Result<Vec<u8>> {
+ }
+ 
+ fn hash_bytes(b: &[u8]) -> Hash {
 -    craft_pcraft_bundle::hash_content(b)
 +    par_hash(b, worker_threads()).to_hex().to_string()
 +}
@@ -8188,13 +9281,29 @@ index c1a353a..3a58391 100644
 +        }
 +        None => Ok(()),
 +    }
-@@ -356,0 +455,2 @@ struct LoadFetch<'a> {
+ }
+ 
+ fn png(img: &Rgba8Image) -> Result<Vec<u8>> {
+@@ -354,6 +452,8 @@ struct LoadFetch<'a> {
+     opts: LoadOptions,
+     total: u64,
+     blobs: HashMap<String, Arc<Vec<u8>>>,
 +    /// Tiles are hashed together after decoding ([`verify_tiles`]) instead of one at a time.
 +    defer_tile_hashes: bool,
-@@ -377 +477 @@ impl Fetch for LoadFetch<'_> {
+ }
+ 
+ impl LoadFetch<'_> {
+@@ -374,12 +474,60 @@ impl Fetch for LoadFetch<'_> {
+         self.account(len)?;
+         let z = self.src.get(&path, len + len / 8 + 4096)?;
+         let data = decompress(&z, len, &path)?;
 -        if hash_bytes(&data) != hash {
 +        if !self.defer_tile_hashes && blake3::hash(&data).to_hex().as_str() != hash {
-@@ -382,0 +483,48 @@ impl Fetch for LoadFetch<'_> {
+             return Err(FormatError::corrupt(format!("{path}: content does not match its hash")));
+         }
+         Ok(data)
+     }
+ 
 +    fn defers_tile_hashes(&self) -> bool {
 +        self.defer_tile_hashes
 +    }
@@ -8243,15 +9352,34 @@ index c1a353a..3a58391 100644
 +        }
 +    }
 +
-@@ -445 +593 @@ pub(crate) fn load_measured(src: &dyn ByteSource, opts: &LoadOptions) -> Result<
+     /// Fetch a content-addressed blob under the load options' per-blob limit.
+     fn blob(&mut self, hash: &str) -> Result<Arc<Vec<u8>>> {
+         self.blob_bounded(hash, self.opts.max_blob_bytes)
+@@ -442,7 +590,7 @@ pub(crate) fn load(src: &dyn ByteSource, opts: &LoadOptions) -> Result<Document>
+ pub(crate) fn load_measured(src: &dyn ByteSource, opts: &LoadOptions) -> Result<(Document, u64)> {
+     let m = read_manifest(src, opts)?;
+     admit_canvas(m.document.size, opts)?;
 -    let mut fetch = LoadFetch { src, opts: *opts, total: 0, blobs: HashMap::new() };
 +    let mut fetch = LoadFetch { src, opts: *opts, total: 0, blobs: HashMap::new(), defer_tile_hashes: true };
-@@ -452,0 +601 @@ pub(crate) fn load_measured(src: &dyn ByteSource, opts: &LoadOptions) -> Result<
+     let mut loader = Loader {
+         fetch: &mut fetch,
+         preserve_ids: opts.preserve_ids,
+@@ -450,8 +598,11 @@ pub(crate) fn load_measured(src: &dyn ByteSource, opts: &LoadOptions) -> Result<
+         contents_id_map: HashMap::new(),
+         legacy_linked_contents: HashMap::new(),
+         tiles: HashMap::new(),
 +        unverified: Vec::new(),
-@@ -454,0 +604,2 @@ pub(crate) fn load_measured(src: &dyn ByteSource, opts: &LoadOptions) -> Result<
+     };
+     let document = loader.document(&m.document)?;
 +    // No document is returned until every decoded tile matches its content hash.
 +    verify_tiles(&std::mem::take(&mut loader.unverified))?;
-@@ -529,0 +681,30 @@ impl Sink for Collect<'_> {
+     Ok((document, fetch.total))
+ }
+ 
+@@ -527,6 +678,36 @@ impl Sink for Collect<'_> {
+     }
+ }
+ 
 +/// Finds the tiles and blobs a save would hash that the writer's caches do not name yet.
 +struct Gather<'c> {
 +    hash_cache: &'c TileHashCache,
@@ -8282,9 +9410,21 @@ index c1a353a..3a58391 100644
 +    }
 +}
 +
-@@ -1126,0 +1308 @@ impl PcraftWriter {
+ /// A tile's bytes in little-endian order: the tile itself (kept in memory while this lives), or
+ /// a byte-swapped copy on big-endian machines.
+ enum LeBytes<'a> {
+@@ -1124,6 +1305,7 @@ impl PcraftWriter {
+         self.hash_cache.retain(|_, (w, _)| w.strong_count() > 0);
+         self.blob_hash_cache.retain(|_, (w, _)| w.strong_count() > 0);
+         convert::check_nesting(&doc.layers)?;
 +        self.prehash(doc)?;
-@@ -1149,0 +1332,61 @@ impl PcraftWriter {
+         let mut c = Collect { hash_cache: Some(&mut self.hash_cache), blob_hash_cache: Some(&mut self.blob_hash_cache), ..Default::default() };
+         let document = convert::doc_m(doc, &mut c)?;
+         // Reuse the existing shared build-version override; stable without it is byte-identical.
+@@ -1147,6 +1329,67 @@ impl PcraftWriter {
+         Ok(Prepared { manifest, model, full_composite, objects, stats })
+     }
+ 
 +    /// Hash the document's uncached tiles on worker threads before the manifest pass, which then
 +    /// takes every hash from the caches. The objects and hashes are those of a sequential save.
 +    fn prehash(&mut self, doc: &Document) -> Result<()> {
@@ -8346,24 +9486,42 @@ index c1a353a..3a58391 100644
 +        zip.finish()
 +    }
 +
-@@ -1157,0 +1401,6 @@ impl PcraftWriter {
+     /// Save as a ZIP bundle in memory.
+     pub fn save_zip(&mut self, doc: &Document, opts: &SaveOptions) -> Result<(Vec<u8>, SaveStats)> {
+         self.save_zip_within(doc, opts, ZIP_LIMIT)
+@@ -1155,6 +1398,12 @@ impl PcraftWriter {
+     /// [`Self::save_zip`] with `limit` (bytes, entries) in place of [`ZIP_LIMIT`]: an archive that
+     /// the full-size composite would take past either is saved without that composite.
+     fn save_zip_within(&mut self, doc: &Document, opts: &SaveOptions, limit: (u64, usize)) -> Result<(Vec<u8>, SaveStats)> {
 +        self.save_zip_capped(doc, opts, limit, u64::MAX)
 +    }
 +
 +    /// [`Self::save_zip_within`] that refuses an archive of more than `cap` bytes before it is
 +    /// assembled, when only the compressed objects are held.
 +    fn save_zip_capped(&mut self, doc: &Document, opts: &SaveOptions, limit: (u64, usize), cap: u64) -> Result<(Vec<u8>, SaveStats)> {
-@@ -1196,2 +1445,3 @@ impl PcraftWriter {
+         let generation = photocraft_raster::spill::read_error_generation();
+         // Another thread encodes the previews while the document is collected and its new
+         // objects are compressed on all cores (zstd dominates a full save).
+@@ -1193,10 +1442,12 @@ impl PcraftWriter {
+             entries.push((path, key, data));
+         }
+         // A STORE entry takes a 30-byte local header plus its name and data, and a 46-byte central
 -        // directory record plus its name again; the archive ends with a 22-byte end record. The
 -        // full-size composite is left out rather than fail a save that fits without it.
 +        // directory record plus its name again; the archive ends with a 22-byte end record and,
 +        // above 65,535 entries, a 76-byte ZIP64 end record and locator. The full-size composite is
 +        // left out rather than fail a save that fits without it.
-@@ -1199 +1449,2 @@ impl PcraftWriter {
+         let stored = |name: &str, len: usize| 76 + 2 * name.len() as u64 + len as u64;
 -        let total = 22
 +        let end = |count: usize| if count > u16::MAX as usize { 98_u64 } else { 22 };
 +        let total = end(1 + previews.len() + entries.len())
-@@ -1210,0 +1462,7 @@ impl PcraftWriter {
+             + stored(MANIFEST, p.manifest.len())
+             + previews.iter().map(|(name, data)| stored(name, data.len())).sum::<u64>()
+             + entries.iter().map(|(path, _, data)| stored(path, data.len())).sum::<u64>();
+@@ -1208,6 +1459,13 @@ impl PcraftWriter {
+             manifest = manifest_json(&p.model, false)?;
+             stats.manifest_bytes = manifest.len();
+         }
 +        let archive = end(1 + previews.len() + entries.len())
 +            + stored(MANIFEST, manifest.len())
 +            + previews.iter().map(|(name, data)| stored(name, data.len())).sum::<u64>()
@@ -8371,7 +9529,13 @@ index c1a353a..3a58391 100644
 +        if archive > cap {
 +            return Err(FormatError::LimitExceeded(format!("the compressed bundle needs {archive} bytes, more than the {cap}-byte limit")));
 +        }
-@@ -1619,0 +1878,31 @@ fn parallel_previews_preserve_conversion_blobs_and_propagate_report_limits() {
+         // The shared bundle crate owns the ZIP wire format and validates every stored object.
+         let mut z = craft_pcraft_bundle::ZipBundleWriter::default();
+         z.set_manifest(manifest).map_err(bundle_error)?;
+@@ -1617,6 +1875,37 @@ fn parallel_previews_preserve_conversion_blobs_and_propagate_report_limits() {
+     assert_eq!(crate::load_from_bytes(&recovered).unwrap().metadata.import_conversion, doc.metadata.import_conversion);
+ }
+ 
 +#[cfg(test)]
 +#[test]
 +fn transfer_frames_round_trip_and_fall_back_to_compression() {
@@ -8403,20 +9567,33 @@ index c1a353a..3a58391 100644
 +    assert!(matches!(&refused, FormatError::LimitExceeded(detail) if detail.contains(&compressed.len().to_string())), "{refused}");
 +}
 +
-@@ -1787 +2076 @@ fn an_incompressible_blob_at_its_limit_still_loads() {
+ #[cfg(test)]
+ #[test]
+ fn zip_save_leaves_the_full_composite_out_past_the_zip_limit() {
+@@ -1784,12 +2073,16 @@ fn an_incompressible_blob_at_its_limit_still_loads() {
+     assert!(z.len() > data.len(), "the fixture must not compress");
+     let hash = hash_bytes(&data);
+     let src = One(blob_path(&hash).unwrap(), z);
 -    let mut fetch = LoadFetch { src: &src, opts: crate::LoadOptions::default(), total: 0, blobs: HashMap::new() };
 +    let mut fetch = LoadFetch { src: &src, opts: crate::LoadOptions::default(), total: 0, blobs: HashMap::new(), defer_tile_hashes: false };
-@@ -1789 +2078,5 @@ fn an_incompressible_blob_at_its_limit_still_loads() {
+     assert_eq!(fetch.blob_bounded(&hash, data.len()).unwrap().as_slice(), data.as_slice());
 -    assert!(LoadFetch { src: &src, opts: crate::LoadOptions::default(), total: 0, blobs: HashMap::new() }.blob_bounded(&hash, data.len() - 1).is_err());
 +    assert!(
 +        LoadFetch { src: &src, opts: crate::LoadOptions::default(), total: 0, blobs: HashMap::new(), defer_tile_hashes: false }
 +            .blob_bounded(&hash, data.len() - 1)
 +            .is_err()
 +    );
-@@ -1792 +2085 @@ fn an_incompressible_blob_at_its_limit_still_loads() {
+     // What the load's total budget has left bounds the decompression too.
+     let opts = crate::LoadOptions { max_total_bytes: 10 * data.len() as u64, ..Default::default() };
 -    let spent = |total: u64| LoadFetch { src: &src, opts, total, blobs: HashMap::new() };
 +    let spent = |total: u64| LoadFetch { src: &src, opts, total, blobs: HashMap::new(), defer_tile_hashes: false };
-@@ -1807,0 +2101,142 @@ fn a_zstd_window_past_the_limit_is_a_limit_not_corruption() {
+     assert!(spent(9 * data.len() as u64).blob_bounded(&hash, usize::MAX).is_ok());
+     let e = spent(9 * data.len() as u64 + 1).blob_bounded(&hash, usize::MAX).unwrap_err();
+     assert!(matches!(e, FormatError::LimitExceeded(ref m) if m.contains(&format!("exceeds {} bytes", data.len() - 1))), "{e}");
+@@ -1805,3 +2098,145 @@ fn a_zstd_window_past_the_limit_is_a_limit_not_corruption() {
+     assert!(matches!(e, FormatError::LimitExceeded(_)), "{e}");
+     assert_eq!(decompress_bounded(&frame(0), 100, None, "tile").unwrap(), Vec::<u8>::new());
+ }
 +
 +#[cfg(test)]
 +#[test]
@@ -8560,10 +9737,13 @@ index c1a353a..3a58391 100644
 +    assert!(error.contains(&path), "{error}");
 +}
 diff --git a/crates/format/src/zip.rs b/crates/format/src/zip.rs
-index 20443a1..1c20442 100644
+index 20443a1cbf1ca689a197e0e02a3499068981e023..1c204427ba16d8a8123e8bbf9bc75cb82f08f9d1 100644
 --- a/crates/format/src/zip.rs
 +++ b/crates/format/src/zip.rs
-@@ -78,0 +79,7 @@ impl ZipWriter {
+@@ -76,6 +76,13 @@ impl ZipWriter {
+         Self::default()
+     }
+ 
 +    /// Reserves space for an estimated size of a stored archive.
 +    pub(crate) fn with_capacity(bytes: usize) -> Result<Self, FormatError> {
 +        let mut buffer = Vec::new();
@@ -8571,15 +9751,27 @@ index 20443a1..1c20442 100644
 +        Ok(Self { archive: craft_zip::Writer::to_writer(std::io::Cursor::new(buffer)) })
 +    }
 +
+     /// Adds a stored entry.
+     pub fn add(&mut self, name: &str, data: &[u8]) -> Result<(), FormatError> {
+         self.archive.add(name, data, craft_zip::Compression::Stored).map_err(|error| FormatError::Unsupported(format!("zip: {error}")))
 diff --git a/crates/io/src/linked.rs b/crates/io/src/linked.rs
-index 40136e3..90259d6 100644
+index 40136e30adf9788d917a4df51d9db4a244af33ef..90259d666ab90a1f0561613df748f3c16c736317 100644
 --- a/crates/io/src/linked.rs
 +++ b/crates/io/src/linked.rs
-@@ -12 +12,2 @@
+@@ -9,7 +9,8 @@
+ //! Pascal uuid, Unicode file name, file type, creator, `u64` data length, open-descriptor flag (+
+ //! versioned descriptor), then for `liFD` the raw file bytes.
+ 
 -use photocraft_doc::Metadata;
 +use photocraft_doc::{Document, LayerContent, Metadata, SmartSource};
 +use std::{borrow::Cow, collections::HashSet, sync::Arc};
-@@ -227,0 +229,53 @@ pub(crate) fn copy_item(data: &[u8], uuid: &str, new_uuid: &str) -> Option<Vec<u
+ 
+ /// An embedded file found in a linked-layer block.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -225,6 +226,59 @@ pub(crate) fn copy_item(data: &[u8], uuid: &str, new_uuid: &str) -> Option<Vec<u
+     craft_psd::smart::iter_linked_records(data).find(|record| record.uuid.is_some_and(|id| String::from_utf8_lossy(id) == uuid))?.copy_with_uuid(new_uuid)
+ }
+ 
 +/// The global blocks that hold placed layers' files, keyed by each file's unique id.
 +const LINK_KEYS: [&[u8; 4]; 4] = [b"lnk2", b"lnk3", b"lnkD", b"lnkE"];
 +
@@ -8633,26 +9825,47 @@ index 40136e3..90259d6 100644
 +    Cow::Owned(pruned)
 +}
 +
+ #[cfg(test)]
+ #[path = "linked_legacy_tests.rs"]
+ mod legacy;
 diff --git a/crates/io/src/pixels.rs b/crates/io/src/pixels.rs
-index 5a3a5c4..619919f 100644
+index 5a3a5c46e2e5420a0c79b2a4edef24626014f98c..619919f2567279554bd7067869a604782ffbc552 100644
 --- a/crates/io/src/pixels.rs
 +++ b/crates/io/src/pixels.rs
-@@ -78 +78,2 @@ pub fn try_interleave(planes: &[Option<&[u8]>], fill: &[Vec<u8>], n: usize, s: S
+@@ -75,7 +75,8 @@ pub fn try_interleave(planes: &[Option<&[u8]>], fill: &[Vec<u8>], n: usize, s: S
+     Ok(out)
+ }
+ 
 -fn interleave_into(planes: &[Option<&[u8]>], fill: &[Vec<u8>], n: usize, s: SampleType, invert: &[bool], out: &mut [u8]) {
 +/// Writes into a caller-owned slice of `n * planes.len() * s.bytes()` bytes.
 +pub(crate) fn interleave_into(planes: &[Option<&[u8]>], fill: &[Vec<u8>], n: usize, s: SampleType, invert: &[bool], out: &mut [u8]) {
+     if out.is_empty() {
+         return;
+     }
 diff --git a/crates/io/src/psd_budget.rs b/crates/io/src/psd_budget.rs
-index 8414501..07de2c6 100644
+index 841450116a26d4495391bfa313d5db5414da43b7..07de2c679caf2b14938a4194f03738e182e7aa72 100644
 --- a/crates/io/src/psd_budget.rs
 +++ b/crates/io/src/psd_budget.rs
-@@ -8,2 +8,2 @@ use craft_psd::{
+@@ -5,12 +5,13 @@
+ //! for pruning or tile sharing. Reserving before any worker starts makes scheduling irrelevant.
+ 
+ use craft_psd::{
 -    PsdFile,
 -    layer::{CHANNEL_REAL_USER_MASK, CHANNEL_USER_MASK, Rect},
 +    Compression, PsdFile, Version,
 +    layer::{CHANNEL_REAL_USER_MASK, CHANNEL_TRANSPARENCY, CHANNEL_USER_MASK, ChannelData, Rect},
-@@ -13,0 +14 @@ use crate::IoError;
+ };
+ use photocraft_geom::TILE_SIZE;
+ 
+ use crate::IoError;
 +use crate::psd_import::layer_band_height;
-@@ -129,0 +131,44 @@ fn mul(a: u64, b: u64) -> Result<u64, IoError> {
+ 
+ /// Default allowance for PSD layer, mask and merged-image pixels, including conversion
+ /// workspace and tile padding. Other format/parser limits still apply. Callers may lower it.
+@@ -127,6 +128,50 @@ fn mul(a: u64, b: u64) -> Result<u64, IoError> {
+     a.checked_mul(b).ok_or_else(overflow)
+ }
+ 
 +/// Workspace for the decoders of one layer or mask. The decoders open in parallel, then
 +/// remain live through the band reads and native-sample writes into tiles.
 +#[derive(Default)]
@@ -8697,15 +9910,27 @@ index 8414501..07de2c6 100644
 +    }
 +}
 +
-@@ -167,3 +212,2 @@ impl ImportBudget {
+ impl ImportBudget {
+     fn retain(&mut self, bytes: u64) -> Result<(), IoError> {
+         self.retained = self.retained.checked_add(bytes).ok_or_else(overflow)?;
+@@ -164,9 +209,8 @@ impl ImportBudget {
+ 
+ /// Computes the conservative preflight pixel memory and workspace estimate for `file`.
+ ///
 -/// No decoding here: even a compact ZIP stream must be refused before inflation. The sum
 -/// deliberately counts full decoded planes for every compression method, plus their row
 -/// buffers, interleave output and float conversion workspace.
 +/// No decoding here: even a compact ZIP stream must be refused before inflation. Layers and
 +/// masks use the same band heights as the importer and reserve whole planes only for ZIP.
-@@ -184 +227,0 @@ pub fn estimate(file: &PsdFile) -> Result<PsdMemoryEstimate, IoError> {
+ pub fn estimate(file: &PsdFile) -> Result<PsdMemoryEstimate, IoError> {
+     let mut budget = ImportBudget::default();
+     let h = &file.header;
+@@ -181,24 +225,30 @@ pub fn estimate(file: &PsdFile) -> Result<PsdMemoryEstimate, IoError> {
+         for rec in file.layers() {
+             if !rec.rect.is_empty() && rec.channels.iter().any(|c| c.id >= 0 || c.id == -1) {
+                 let (w, hh) = rec.rect.size()?;
 -                let pixels = mul(w as u64, hh as u64)?;
-@@ -186,5 +229,10 @@ pub fn estimate(file: &PsdFile) -> Result<PsdMemoryEstimate, IoError> {
+                 budget.surface(rec.rect, cc + 1, sample)?;
 -                // Whole ZIP planes + band planes + interleave + temporary float pixels.
 -                // Counting a full layer for each band buffer also covers a single very wide row.
 -                let workspace = mul(pixels, mul(cc + 1, sample * 3 + 4)?)?.checked_add(inflate_scratch(mul(pixels, sample)?, cc + 1)?).ok_or_else(overflow)?;
@@ -8721,21 +9946,33 @@ index 8414501..07de2c6 100644
 +                    }
 +                }
 +                budget.scratch(workspace.peak(mul(packed_row, rows)?)?);
-@@ -194 +242,2 @@ pub fn estimate(file: &PsdFile) -> Result<PsdMemoryEstimate, IoError> {
+             }
+             if let Some(mask) = rec.layer_mask() {
+                 for (id, rect) in [(CHANNEL_USER_MASK, mask.rect), (CHANNEL_REAL_USER_MASK, mask.real.map_or(mask.rect, |m| m.rect))] {
 -                    if rec.channel(id).is_none() || rect.is_empty() {
 +                    let Some(channel) = rec.channel(id) else { continue };
 +                    if rect.is_empty() {
-@@ -200,2 +249,3 @@ pub fn estimate(file: &PsdFile) -> Result<PsdMemoryEstimate, IoError> {
+                         continue;
+                     }
+                     let (w, hh) = rect.size()?;
+                     budget.surface(rect, 1, sample)?;
+                     // The layer's ZIP decoders have been dropped before record_mask runs.
 -                    let pixels = mul(w as u64, hh as u64)?;
 -                    budget.scratch(mul(pixels, sample * 3 + 4)?.checked_add(inflate_scratch(mul(pixels, sample)?, 1)?).ok_or_else(overflow)?);
 +                    let mut workspace = RowWorkspace::default();
 +                    workspace.add_channel(channel, mul(w as u64, sample)?, hh as u64, hh.min(TILE_SIZE as usize) as u64, h.version)?;
 +                    budget.scratch(workspace.peak(0)?);
+                 }
+             }
+         }
 diff --git a/crates/io/src/psd_budget/tests.rs b/crates/io/src/psd_budget/tests.rs
-index 9767440..2659d04 100644
+index 9767440ccb54a1c0dc63684431ee6a60766a3e26..2659d040bd7058f740c674d3a7f249d54bf86257 100644
 --- a/crates/io/src/psd_budget/tests.rs
 +++ b/crates/io/src/psd_budget/tests.rs
-@@ -82,0 +83,98 @@ fn user_mask_bounds_count_even_when_the_layer_is_small() {
+@@ -80,6 +80,104 @@ fn user_mask_bounds_count_even_when_the_layer_is_small() {
+     assert!(matches!(check(&file, before), Err(IoError::PsdImportBudget { .. })));
+ }
+ 
 +#[test]
 +fn layer_workspace_counts_lazy_reads_and_only_zip_keeps_whole_planes() {
 +    use craft_psd::Source;
@@ -8834,7 +10071,13 @@ index 9767440..2659d04 100644
 +    });
 +}
 +
-@@ -334,7 +432,9 @@ fn preflight_rejection_and_approval_files_release_gate() {
+ #[test]
+ fn merged_bitmap_and_multichannel_expansion_are_budgeted() {
+     for (mode, depth) in [(ColorMode::Bitmap, 1), (ColorMode::Multichannel, 8), (ColorMode::Rgb, 32)] {
+@@ -331,13 +429,15 @@ fn preflight_rejection_and_approval_files_release_gate() {
+ 
+     // Set RAM such that file falls in confirmation range
+     let est = estimate(&file);
 -    let snap_mid = crate::memory::MemorySnapshot { available_ram: Some(est * 2), swap_free: None, commit_headroom: None };
 -    crate::memory::with_mock_memory(snap_mid, || {
 -        assert!(!crate::psd_gate::is_holding_admission());
@@ -8851,38 +10094,63 @@ index 9767440..2659d04 100644
 +            // Gate must not be held when requiring approval
 +            assert!(!crate::psd_gate::is_holding_admission());
 +        });
+     });
+ }
+ 
 diff --git a/crates/io/src/psd_import.rs b/crates/io/src/psd_import.rs
-index 7f6fb61..3369263 100644
+index 7f6fb61522bd15a2448139ac7bd5c1a5d6f9e012..33692639a302d3173494142803c9fdffb020b8be 100644
 --- a/crates/io/src/psd_import.rs
 +++ b/crates/io/src/psd_import.rs
-@@ -19 +19 @@ use crate::blocks;
+@@ -16,7 +16,7 @@ use photocraft_raster::Surface;
+ 
+ use crate::adjust_map::{self, ADJUSTMENT_KEYS};
+ use crate::blocks;
 -use crate::pixels::{max_sample, sample_for_depth, try_interleave, zero_sample};
 +use crate::pixels::{interleave_into, max_sample, sample_for_depth, zero_sample};
-@@ -93,4 +93,2 @@ const BAND_BYTES: usize = 32 << 20;
+ 
+ /// Resources that are mapped to document fields or regenerated on export.
+ pub(crate) const MAPPED_RESOURCES: [u16; 19] = [
+@@ -90,19 +90,16 @@ pub(crate) struct Ctx<'a> {
+ /// size decode in one band, larger ones in bands of whole tile rows.
+ const BAND_BYTES: usize = 32 << 20;
+ 
 -/// Row ranges (`0..h`, relative to a layer whose first row is at document row `top`) to decode a
 -/// layer in: each ends on a tile row boundary, so no tile is written by two bands, and holds
 -/// about [`BAND_BYTES`] of `row_bytes`-byte rows.
 -fn band_rows(top: i32, h: usize, row_bytes: usize) -> Vec<(usize, usize)> {
 +/// Maximum rows per layer band, rounded to a whole tile row.
 +pub(crate) fn layer_band_height(row_bytes: usize) -> usize {
-@@ -98,2 +96 @@ fn band_rows(top: i32, h: usize, row_bytes: usize) -> Vec<(usize, usize)> {
+     let tile = TILE_SIZE as usize;
 -    let rows = (BAND_BYTES / row_bytes.max(1)).max(tile) / tile * tile;
 -    row_bands(top, h, rows)
 +    (BAND_BYTES / row_bytes.max(1)).max(tile) / tile * tile
-@@ -102,2 +99,2 @@ fn band_rows(top: i32, h: usize, row_bytes: usize) -> Vec<(usize, usize)> {
+ }
+ 
 -// `rows` is a positive multiple of TILE_SIZE. Mask decoding uses one tile row at a
 -// time so a narrow but tall mask never needs a whole-plane conversion buffer.
 +/// Row ranges relative to the layer top. Interior bands end on a tile row boundary so no
 +/// tile is written by two bands. `rows` is a positive multiple of `TILE_SIZE`.
-@@ -105 +102 @@ fn row_bands(top: i32, h: usize, rows: usize) -> Vec<(usize, usize)> {
+ fn row_bands(top: i32, h: usize, rows: usize) -> Vec<(usize, usize)> {
 -    // The first band ends at the first tile boundary at least `rows` rows in.
 +    // Shorten the first band to reach the tile boundary within `rows`.
-@@ -274,2 +271,2 @@ impl Ctx<'_> {
+     let into_tile = usize::try_from(top.rem_euclid(TILE_SIZE)).unwrap_or(0);
+     let mut out = Vec::new();
+     let mut r0 = 0;
+@@ -271,8 +268,8 @@ impl Ctx<'_> {
+         let (depth, version) = (self.file.header.depth, self.file.header.version);
+         let ids: Vec<i16> = (0..self.cc as i16).chain([CHANNEL_TRANSPARENCY]).collect();
+         // A decoder per channel present (a ZIP channel is inflated here, the channels side by
 -        // side); the rows are then decoded and interleaved a band at a time straight into the
 -        // tiles, so no buffer of the whole layer (planes or interleaved) is ever held.
 +        // side); rows from those decoders are interleaved one band at a time straight into the
 +        // tiles, without a second copy of the whole layer.
-@@ -303 +300,9 @@ impl Ctx<'_> {
+         // par_map reuses the crate's worker pool (one OS thread per channel per layer would
+         // spawn thousands on a file with many layers).
+         let decoders: Vec<Option<craft_psd::Result<craft_psd::RowDecoder<'_>>>> =
+@@ -300,7 +297,15 @@ impl Ctx<'_> {
+         let mut invert = vec![self.cmyk; self.cc];
+         invert.push(false);
+         let mut surf = Surface::new(self.fmt);
 -        for (b0, b1) in band_rows(r.top, h, w * (self.cc + 1) * s.bytes()) {
 +        let row_bytes = w * (self.cc + 1) * s.bytes();
 +        let band_height = layer_band_height(row_bytes);
@@ -8893,7 +10161,13 @@ index 7f6fb61..3369263 100644
 +            return surf;
 +        };
 +        for (b0, b1) in row_bands(r.top, h, band_height) {
-@@ -317,7 +322,2 @@ impl Ctx<'_> {
+             let planes: Vec<Option<craft_psd::Result<Vec<u8>>>> =
+                 crate::pixels::par_map(decoders.iter().collect(), |d| d.as_ref().and_then(|d| d.as_ref().ok()).map(|d| d.rows(b0, b1)));
+             let mut refs: Vec<Option<&[u8]>> = Vec::with_capacity(planes.len());
+@@ -314,26 +319,15 @@ impl Ctx<'_> {
+                     None => refs.push(None),
+                 }
+             }
 -            let mut bytes = match try_interleave(&refs, &fill, w * (b1 - b0), s, &invert) {
 -                Ok(bytes) => bytes,
 -                Err(error) => {
@@ -8903,53 +10177,125 @@ index 7f6fb61..3369263 100644
 -            };
 +            let bytes = &mut interleaved[..row_bytes * (b1 - b0)];
 +            interleave_into(&refs, &fill, w * (b1 - b0), s, &invert, bytes);
-@@ -325 +325 @@ impl Ctx<'_> {
+             if self.fmt.mode == ColorMode::Lab && s == SampleType::U16 {
 -                crate::pixels::lab16_chroma(&mut bytes, self.cc + 1, true);
 +                crate::pixels::lab16_chroma(bytes, self.cc + 1, true);
-@@ -327 +327 @@ impl Ctx<'_> {
+             }
 -            if let Err(error) = surf.try_write_interleaved(Rect::new(r.left, r.top + b0 as i32, r.right, r.top + b1 as i32), &bytes) {
 +            if let Err(error) = surf.try_write_interleaved(Rect::new(r.left, r.top + b0 as i32, r.right, r.top + b1 as i32), bytes) {
-@@ -331,6 +330,0 @@ impl Ctx<'_> {
+                 self.allocation_failed(format!("layer \"{name}\": {error}"));
+                 return Surface::new(self.fmt);
+             }
 -            // The interleaved band goes back to the scratch pool for the next band (and the next
 -            // import): it is a fresh page-faulted mmap otherwise. The decoded planes don't: the
 -            // decoder allocates its own, so pooled ones would only sit there.
 -            drop(refs);
 -            photocraft_raster::scratch::give(bytes);
 -            drop(planes);
+         }
+         surf.prune();
+         // A white background, a solid fill's cache: one tile per value, shared across layers.
 diff --git a/crates/io/src/psd_import/tests.rs b/crates/io/src/psd_import/tests.rs
-index 10e52ff..2fb30d0 100644
+index 10e52ffc32e985e38c4f0d958f62999f2d4aab45..2fb30d02caf19c1c346076e9143501cc1504b1ff 100644
 --- a/crates/io/src/psd_import/tests.rs
 +++ b/crates/io/src/psd_import/tests.rs
-@@ -375 +375 @@ fn layer_bands_end_on_tile_rows_and_cover_the_layer() {
+@@ -372,7 +372,7 @@ fn a_complete_alpha_identifiers_resource_keeps_photoshop_polarity() {
+ fn layer_bands_end_on_tile_rows_and_cover_the_layer() {
+     let t = TILE_SIZE as usize;
+     for (top, h, row_bytes) in [(0, 2000, 8000), (-37, 15000, 80_000), (100, 5, 4), (255, 1, 4), (-256, 40_000, 1 << 20), (7, 0, 4)] {
 -        let bands = band_rows(top, h, row_bytes);
 +        let bands = row_bands(top, h, layer_band_height(row_bytes));
-@@ -389 +389 @@ fn layer_bands_end_on_tile_rows_and_cover_the_layer() {
+         let mut next = 0;
+         for &(a, b) in &bands {
+             assert_eq!(a, next);
+@@ -386,7 +386,7 @@ fn layer_bands_end_on_tile_rows_and_cover_the_layer() {
+         assert_eq!(next, h);
+     }
+     // A small layer is one band.
 -    assert_eq!(band_rows(0, 2000, 8000), vec![(0, 2000)]);
 +    assert_eq!(row_bands(0, 2000, layer_band_height(8000)), vec![(0, 2000)]);
+ }
+ 
+ // Tall, narrow masks cross tile bands while keeping these cases only a few KiB.
+diff --git a/crates/ops/src/lib.rs b/crates/ops/src/lib.rs
+index 97ab5889b52467f33d3161d2e0e1f321e82d18da..82c1f63232ff27191f7e2837cf1da170af954c61 100644
+--- a/crates/ops/src/lib.rs
++++ b/crates/ops/src/lib.rs
+@@ -711,6 +711,14 @@ impl History {
+         undo.iter().chain(redo.iter())
+     }
+ 
++    /// Bytes of the tiles of `current` and of every state this history holds that `seen` doesn't
++    /// hold yet, adding them to `seen`: the unique pixel memory of several documents and
++    /// histories that may share tiles (workspace checkpoints, for example).
++    pub fn pixel_bytes_unseen(&self, current: &Document, seen: &mut HashSet<usize>) -> usize {
++        let own = tile_bytes(current, seen);
++        self.held_states().fold(own, |n, s| n.saturating_add(tile_bytes(&s.doc, seen)))
++    }
++
+     /// Approximate unique pixel bytes held by history (tiles not shared with `current`).
+     pub fn unique_bytes(&self, current: &Document) -> usize {
+         let mut seen = HashSet::new();
+@@ -859,6 +867,12 @@ fn merge_ids(into: &mut Vec<LayerId>, from: &[LayerId]) {
+     }
+ }
+ 
++/// [`tile_bytes`] for callers that count several documents together: the bytes of `doc`'s tiles
++/// not already in `seen`, which collects them.
++pub fn document_bytes_unseen(doc: &Document, seen: &mut HashSet<usize>) -> usize {
++    tile_bytes(doc, seen)
++}
++
+ /// Bytes of the pixel tiles of `doc` (layers, masks, fill caches, smart filter masks, alpha channels, selection) and the
+ /// embedded contents of its smart objects not already in `seen`.
+ fn tile_bytes(doc: &Document, seen: &mut HashSet<usize>) -> usize {
 diff --git a/crates/ui-egui/Cargo.toml b/crates/ui-egui/Cargo.toml
-index 14a0066..594cb17 100644
+index 14a0066dbee6f01cfc202c40e833a924d9db6ac0..594cb172baaaeb2312f4a1e0672c5d820c469abb 100644
 --- a/crates/ui-egui/Cargo.toml
 +++ b/crates/ui-egui/Cargo.toml
-@@ -10,0 +11 @@ workspace = true
+@@ -8,6 +8,7 @@ license.workspace = true
+ workspace = true
+ 
+ [features]
 +plugincraft = []
+ # craft's component derives gate their story-suite registrations on a crate's own `suite` feature
+ # (storytold/craft-libs#2363); without one they need craft's test kit in every build. PhotoCraft runs
+ # no craft story suite, so this stays off.
 diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
-index a5f6d5a..dd0e460 100644
+index a5f6d5ac3f82f77c1b4354238ede6b3c83ef498c..dd0e460b9d00e52dba381500d4ca2de8677265a4 100644
 --- a/crates/ui-egui/src/app.rs
 +++ b/crates/ui-egui/src/app.rs
-@@ -19,0 +20,2 @@ mod gpu;
+@@ -17,6 +17,8 @@ pub(crate) use files::ensure_memory_to_save;
+ mod frame;
+ pub(crate) mod framework;
+ mod gpu;
 +#[cfg(target_os = "macos")]
 +mod plugincraft_dock;
+ mod prefs;
+ mod targets;
+ pub(crate) mod thumbs;
 diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
-index 04166b5..c10a40b 100644
+index 04166b551503b5017e3b8649b5209dc13b1eff43..c10a40bb9e2b53e24b38660f7a74087e2dda51f2 100644
 --- a/crates/ui-egui/src/app/commands.rs
 +++ b/crates/ui-egui/src/app/commands.rs
-@@ -5,0 +6,3 @@ use super::{
+@@ -3,9 +3,13 @@ use super::{
+     state, transform_tool, type_transform, vector_ui,
+ };
+ 
 +#[cfg(all(test, not(target_arch = "wasm32")))]
 +mod history_paint_tests;
 +
-@@ -8,0 +12 @@ impl PhotocraftApp {
+ impl PhotocraftApp {
+     /// Run an engine command, reporting errors in the status bar.
+     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
 +        let history_before = self.session.active().map(|state| (state.doc.id, state.revision));
-@@ -80,0 +85,7 @@ impl PhotocraftApp {
+         let params = if id == "select.findLayers" { crate::layer_filter_ui::find::params_for_run(self, params) } else { params };
+         let library_change = matches!(id, "actions.clearAll" | "actions.reset" | "actions.replace" | "actions.undoLibrary");
+         if library_change && let Err(error) = actions::library::idle(self, id) {
+@@ -78,6 +82,13 @@ impl PhotocraftApp {
+         {
+             crate::dialogs::batch_result(self, reply);
+         }
 +        if matches!(id, "edit.undo" | "edit.redo") && result.is_ok() && history_before != self.session.active().map(|state| (state.doc.id, state.revision)) {
 +            // Native menus and docked panels can deliver history while the covered window
 +            // runs logic without UI passes. A repaint alone can be consumed by another logic
@@ -8957,9 +10303,12 @@ index 04166b5..c10a40b 100644
 +            self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
 +            self.ctx.request_repaint();
 +        }
+         result
+     }
+ 
 diff --git a/crates/ui-egui/src/app/commands/history_paint_tests.rs b/crates/ui-egui/src/app/commands/history_paint_tests.rs
 new file mode 100644
-index 0000000..53e2638
+index 0000000000000000000000000000000000000000..53e2638a6a1965f414a8f57a0d31071b07f627eb
 --- /dev/null
 +++ b/crates/ui-egui/src/app/commands/history_paint_tests.rs
 @@ -0,0 +1,78 @@
@@ -9042,10 +10391,13 @@ index 0000000..53e2638
 +    assert!(!requests_paint(&idle), "the one-shot history wake must not keep a hidden window painting");
 +}
 diff --git a/crates/ui-egui/src/app/frame.rs b/crates/ui-egui/src/app/frame.rs
-index edf219d..fb931de 100644
+index edf219dfeddcd1668239419aaf16a3d438a14770..fb931de0c51cde1b2a4bf81f5b2e0061b6bef362 100644
 --- a/crates/ui-egui/src/app/frame.rs
 +++ b/crates/ui-egui/src/app/frame.rs
-@@ -253,0 +254,8 @@ impl PhotocraftApp {
+@@ -251,11 +251,17 @@ impl PhotocraftApp {
+             .body(|ui, cx, app| {
+                 // The body runs every pass; the dock's columns and the document area replay while their versions hold.
+                 canvas::document_area::each_pass(app, ui.ctx());
 +                // Shift+Tab hides the panels and keeps the tools: the toolbar is a panel of the dock.
 +                let panels_hidden = cx.shell().is_some_and(|shell| shell.panels_hidden());
 +                #[cfg(target_os = "macos")]
@@ -9054,12 +10406,17 @@ index edf219d..fb931de 100644
 +                    let visible = cx.shell().is_none_or(|shell| shell.dock_visible(PaneEdge::End));
 +                    super::plugincraft_dock::show(app, ui, !home && visible);
 +                }
-@@ -257,2 +264,0 @@ impl PhotocraftApp {
+                 if home {
+                     canvas::document_area(app, ui);
+                 } else {
 -                    // Shift+Tab hides the panels and keeps the tools: the toolbar is a panel of the dock.
 -                    let panels_hidden = cx.shell().is_some_and(|shell| shell.panels_hidden());
+                     crate::panel_docking::show(app, ui, panels_hidden);
+                 }
+                 notices::show(app, ui);
 diff --git a/crates/ui-egui/src/app/plugincraft_dock.rs b/crates/ui-egui/src/app/plugincraft_dock.rs
 new file mode 100644
-index 0000000..1121792
+index 0000000000000000000000000000000000000000..1121792cab300fb100793f8dffc0e15e9f16f5a5
 --- /dev/null
 +++ b/crates/ui-egui/src/app/plugincraft_dock.rs
 @@ -0,0 +1,180 @@
@@ -9244,25 +10601,46 @@ index 0000000..1121792
 +    }
 +}
 diff --git a/crates/ui-egui/src/control.rs b/crates/ui-egui/src/control.rs
-index 94ac600..df4b0bb 100644
+index 94ac60012b4724e287a07bc280c232bfc8358b98..df4b0bbceea69ec605e121ed21d26aa72442e4ad 100644
 --- a/crates/ui-egui/src/control.rs
 +++ b/crates/ui-egui/src/control.rs
-@@ -56,0 +57 @@ mod params;
+@@ -54,6 +54,7 @@ pub(crate) mod dialogs;
+ mod dispatch;
+ mod inspect;
+ mod params;
 +mod plugincraft;
+ 
+ pub use craft::automation::synthetic::{MAX_CLICKS, MAX_SCREEN_POINT};
+ use dispatch::dispatch;
 diff --git a/crates/ui-egui/src/control/dispatch.rs b/crates/ui-egui/src/control/dispatch.rs
-index e9eca82..1ea6df5 100644
+index e9eca8246cd3ed46cffd04451822bbae2ecb7396..1ea6df5d1c4a8876d3c82fe2b0d657bf8feb949f 100644
 --- a/crates/ui-egui/src/control/dispatch.rs
 +++ b/crates/ui-egui/src/control/dispatch.rs
-@@ -6,0 +7 @@ use super::params::{
+@@ -4,6 +4,7 @@ use super::params::{
+     BUTTONS, POINTER_MODIFIERS, UI_SET_FIELDS, bool_field, err, f32_field, f32_range, input_choice, input_modifiers, input_number, input_object, merged_object,
+     modifiers_from, num_field, ok, uint_field,
+ };
 +use super::plugincraft::{self, Guard};
-@@ -166 +166,0 @@ fn execute_command(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRe
+ use super::{ControlRequest, PhotocraftApp, Reply, Tool, Value, json, run_waiting};
+ use craft::behavior::dock::Action;
+ use craft::behavior::geometry::CropGuide;
+@@ -163,8 +164,11 @@ fn execute_command(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRe
+     if req.method == "engine.execute" && METHODS.contains(&id) && photocraft_engine::commands::find(id).is_none() {
+         return err(photocraft_engine::command_hints::protocol_method_as_command(id));
+     }
 -    let params = p.get("params").cloned().unwrap_or(json!({}));
-@@ -167,0 +168,4 @@ fn execute_command(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRe
+     let wait = wait_param(p);
 +    let mut params = p.get("params").cloned().unwrap_or(json!({}));
 +    if let Some(outcome) = plugincraft::execute(app, ctx, req, id, &mut params, wait) {
 +        return outcome;
 +    }
-@@ -182,0 +187,11 @@ fn execute_command(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRe
+     // A control-channel menu click must respect the same modal gate as the native menu.
+     // The documented `ui` requests of Camera Raw and the full-window workspaces operate
+     // the already-open one rather than click a menu. Only that continuation may pass its
+@@ -180,6 +184,17 @@ fn execute_command(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRe
+     if req.method == "ui.menu.invoke" && id == "view.zoomOut" && crate::menus::zoom_out_at_minimum(app) {
+         return err("Zoom Out is unavailable at the document's minimum zoom");
+     }
 +    if id == "file.export.social" {
 +        if req.method == "engine.execute" {
 +            return export_social(app, &params);
@@ -9274,7 +10652,13 @@ index e9eca82..1ea6df5 100644
 +            return run_waiting(app, wait, |app| crate::menus::invoke(app, ctx, id, params));
 +        }
 +    }
-@@ -209,0 +225,41 @@ fn execute_command(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRe
+     if let Some(authorize) = app.services.automation_command.as_ref()
+         && let Err(error) = authorize(id, &params)
+     {
+@@ -207,6 +222,47 @@ fn execute_command(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRe
+     run_waiting(app, wait, |app| crate::menus::invoke(app, ctx, id, params))
+ }
+ 
 +fn export_social(app: &mut PhotocraftApp, params: &Value) -> Reply {
 +    if app.ui.transform.is_some() {
 +        return err(tl!("Apply or cancel the current transform before exporting."));
@@ -9316,7 +10700,13 @@ index e9eca82..1ea6df5 100644
 +    }
 +}
 +
-@@ -1557,8 +1613,22 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+ fn jobs_cancel(app: &mut PhotocraftApp, p: &Value) -> Reply {
+     let all = p.get("job").is_none_or(Value::is_null);
+     match p.get("job").and_then(Value::as_u64) {
+@@ -1554,20 +1610,43 @@ fn parse_pointer_event(i: usize, e: &Value) -> std::result::Result<PointerStep,
+ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlRequest) -> Option<Reply> {
+     let p = &req.params;
+     Some(match req.method.as_str() {
 -        "app.open" => match str_param(p, "path") {
 -            Some(path) => match p.get("approveHighMemory") {
 -                None | Some(Value::Null) => app_open(app, path, false),
@@ -9347,12 +10737,14 @@ index e9eca82..1ea6df5 100644
 +            };
 +            if guard.is_some() { plugincraft::reply_state(app, ctx, outcome) } else { outcome }
 +        }
-@@ -1566,0 +1637,4 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+         "app.save" => match crate::FormatChoices::from_params(p, "app.save") {
+             Ok(choices) => {
 +                let guard = match Guard::read(ctx, p) {
 +                    Ok(guard) => guard,
 +                    Err(error) => return Some(err(error)),
 +                };
-@@ -1569,2 +1643,7 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+                 let path = str_param(p, "path").map(str::to_string);
+                 run_waiting(app, wait_param(p), move |app| {
 -                    // Saving bypasses `menus::invoke`: a Type box drag in progress applies its box first.
 -                    crate::type_box_preview::end_drag(app);
 +                    if let Some(guard) = guard {
@@ -9362,12 +10754,24 @@ index e9eca82..1ea6df5 100644
 +                        // Direct saves bypass `menus::invoke`, where the box would be applied first.
 +                        crate::type_box_preview::end_drag(app);
 +                    }
-@@ -1587,2 +1666,2 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+                     app.save_automation_with(path, choices)
+                 })
+             }
+@@ -1584,8 +1663,8 @@ fn app_methods(app: &mut PhotocraftApp, ctx: &egui::Context, req: &ControlReques
+ 
+ /// The `app.open` control method: opens a path through the configured automation read
+ /// capability, with optional high-memory approval.
 -fn app_open(app: &mut PhotocraftApp, path: &str, approved: bool) -> Reply {
 -    if let Some(outcome) = open_pcraft_directory(app, path) {
 +fn app_open(app: &mut PhotocraftApp, path: &str, approved: bool, record_recent: bool) -> Reply {
 +    if let Some(outcome) = open_pcraft_directory(app, path, record_recent) {
-@@ -1600,6 +1679,8 @@ fn app_open(app: &mut PhotocraftApp, path: &str, approved: bool) -> Reply {
+         return outcome;
+     }
+     let opened = match app.services.automation_read.as_mut() {
+@@ -1597,12 +1676,14 @@ fn app_open(app: &mut PhotocraftApp, path: &str, approved: bool) -> Reply {
+         let warnings = app.open_automation_bytes_with_approval(&name, &bytes, approved)?;
+         // Brushes/gradients go to the preset libraries: no document, no Open Recent entry.
+         if !crate::preset_files_ui::is_preset_file(&name) {
 -            let recent = automation_location(app, path);
 -            app.opened_from_listed(path, recent.as_deref());
 -            if let Some(state) = app.session.active_mut()
@@ -9382,25 +10786,50 @@ index e9eca82..1ea6df5 100644
 +                if state.path.is_some() {
 +                    state.path = save_path;
 +                }
-@@ -1622 +1703 @@ fn automation_location(app: &PhotocraftApp, path: &str) -> Option<String> {
+             }
+         }
+         Ok(json!({"path": path, "name": name, "warnings": warnings}))
+@@ -1619,7 +1700,7 @@ fn automation_location(app: &PhotocraftApp, path: &str) -> Option<String> {
+ /// Directory .pcraft (the native on-disk form) loads through a capability-scoped
+ /// source; the single-file (zip) form falls back to the bytes path, as do all
+ /// other formats. `None` means "not a directory .pcraft".
 -fn open_pcraft_directory(app: &mut PhotocraftApp, path: &str) -> Option<Reply> {
 +fn open_pcraft_directory(app: &mut PhotocraftApp, path: &str, record_recent: bool) -> Option<Reply> {
-@@ -1629,0 +1711,4 @@ fn open_pcraft_directory(app: &mut PhotocraftApp, path: &str) -> Option<Reply> {
+     if !path.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(photocraft_format::EXTENSION)) {
+         return None;
+     }
+@@ -1627,9 +1708,13 @@ fn open_pcraft_directory(app: &mut PhotocraftApp, path: &str) -> Option<Reply> {
+     match open(path) {
+         Ok(Some((name, doc))) => {
+             app.session.add_document(doc, None);
 +            let origin = automation_location(app, path);
 +            if let Some(state) = app.session.active_mut() {
 +                state.source_path = origin.clone();
 +            }
-@@ -1632 +1717 @@ fn open_pcraft_directory(app: &mut PhotocraftApp, path: &str) -> Option<Reply> {
+             // Recent files, but no save-back target: the capability writer
+             // replaces files, never directories.
 -            if let Some(recent) = automation_location(app, path) {
 +            if record_recent && let Some(recent) = origin {
+                 app.push_recent(&recent);
+             }
+             app.sync_views();
 diff --git a/crates/ui-egui/src/control/inspect.rs b/crates/ui-egui/src/control/inspect.rs
-index a33b1bf..eb2c90b 100644
+index a33b1bfdd8949957fc41b995e3af38eec7cd0867..eb2c90ba1188eb397354e82b15cb8ce418e8f0f1 100644
 --- a/crates/ui-egui/src/control/inspect.rs
 +++ b/crates/ui-egui/src/control/inspect.rs
-@@ -128 +128 @@ pub fn inspect(app: &PhotocraftApp, ctx: &egui::Context) -> Value {
+@@ -125,7 +125,7 @@ pub fn inspect(app: &PhotocraftApp, ctx: &egui::Context) -> Value {
+     // Preserve the tool option in the control response after moving its value to Preferences.
+     let mut tool_options = (*app.ui.tool_options).clone();
+     tool_options.transform.show_reference_point = app.session.prefs().tools.show_reference_point;
 -    json!({
 +    let mut inspection = json!({
-@@ -228,0 +229,57 @@ pub fn inspect(app: &PhotocraftApp, ctx: &egui::Context) -> Value {
+         "window": {"width": screen.width(), "height": screen.height(), "pixelsPerPoint": ctx.pixels_per_point()},
+         "scratch": photocraft_raster::spill::stats(),
+         "memory": photocraft_raster::memory::stats(),
+@@ -226,6 +226,63 @@ pub fn inspect(app: &PhotocraftApp, ctx: &egui::Context) -> Value {
+         "agentLink": agent_link_json(app),
+         "histogram": crate::histogram_panel::inspect(app),
+         "cameraRaw": crate::camera_raw_ui::describe(app),
 +    });
 +    if super::plugincraft::enabled(ctx) {
 +        inspection["pluginCraftGuardVersion"] = json!(1);
@@ -9458,9 +10887,12 @@ index a33b1bf..eb2c90b 100644
 +                stamp
 +            })
 +            .collect()
+     })
+ }
+ 
 diff --git a/crates/ui-egui/src/control/plugincraft.rs b/crates/ui-egui/src/control/plugincraft.rs
 new file mode 100644
-index 0000000..616ebbd
+index 0000000000000000000000000000000000000000..616ebbdcabbcf07582c733b4df416e071034ae57
 --- /dev/null
 +++ b/crates/ui-egui/src/control/plugincraft.rs
 @@ -0,0 +1,394 @@
@@ -9860,7 +11292,7 @@ index 0000000..616ebbd
 +mod paint_tests;
 diff --git a/crates/ui-egui/src/control/plugincraft_paint_tests.rs b/crates/ui-egui/src/control/plugincraft_paint_tests.rs
 new file mode 100644
-index 0000000..42a3d38
+index 0000000000000000000000000000000000000000..42a3d385d1c42557de398ce611f3a3cab9389ed1
 --- /dev/null
 +++ b/crates/ui-egui/src/control/plugincraft_paint_tests.rs
 @@ -0,0 +1,169 @@
@@ -10034,10 +11466,13 @@ index 0000000..42a3d38
 +    assert!(!requests_paint(&output), "the new physical-paint request is limited to verified PluginCraft handoffs");
 +}
 diff --git a/crates/ui-egui/src/control/tests.rs b/crates/ui-egui/src/control/tests.rs
-index 3c0a0a9..cf700ac 100644
+index 3c0a0a9cd1ba2b06c5fcb34fff5a06f5e796e146..cf700ac34e8a64cbae3268b93f1092bd5f3fe165 100644
 --- a/crates/ui-egui/src/control/tests.rs
 +++ b/crates/ui-egui/src/control/tests.rs
-@@ -53,0 +54,434 @@ fn top_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) -> Value {
+@@ -51,6 +51,440 @@ fn top_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) -> Value {
+     dialogs(app, ctx).last().cloned().unwrap_or(Value::Null)
+ }
+ 
 +fn plugincraft_guard(app: &mut PhotocraftApp, ctx: &egui::Context) -> Value {
 +    let inspected = call(app, ctx, "ui.inspect", json!({}));
 +    let state = &inspected["result"];
@@ -10472,7 +11907,13 @@ index 3c0a0a9..cf700ac 100644
 +    assert_eq!(app.session.documents()[0].revision, source);
 +}
 +
-@@ -589,0 +1024,16 @@ fn engine_execute_runs_with_defaults_but_menu_invoke_opens_the_dialog() {
+ /// #3674: a guessed name gets a pointer to the right one, in both directions; and every
+ /// method listed for those hints is served.
+ #[test]
+@@ -587,6 +1021,22 @@ fn engine_execute_runs_with_defaults_but_menu_invoke_opens_the_dialog() {
+     assert_eq!(app.session.active().unwrap().revision, rev, "opening a dialog must not edit the document");
+ }
+ 
 +#[test]
 +fn social_export_refuses_an_uncommitted_visible_transform() {
 +    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
@@ -10489,7 +11930,13 @@ index 3c0a0a9..cf700ac 100644
 +    assert_eq!(app.session.active().unwrap().revision, before);
 +}
 +
-@@ -2417,0 +2868,54 @@ fn the_unsaved_changes_prompt_is_listed_as_discard_and_answered_by_that_id() {
+ #[test]
+ fn menu_invoke_cannot_edit_document_behind_an_open_dialog() {
+     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+@@ -2415,3 +2865,57 @@ fn the_unsaved_changes_prompt_is_listed_as_discard_and_answered_by_that_id() {
+     crate::canvas::testing::frame(&mut app);
+     assert!(app.session.documents().is_empty(), "Don't Save closed the document");
+ }
 +
 +#[cfg(feature = "plugincraft")]
 +#[test]
@@ -10545,54 +11992,99 @@ index 3c0a0a9..cf700ac 100644
 +    );
 +}
 diff --git a/crates/ui-egui/src/dialogs.rs b/crates/ui-egui/src/dialogs.rs
-index 07c472c..8296e1b 100644
+index 07c472c9c71882d0ba1f8bf419ebdfc7094a1b40..8296e1b73ccf9cb27372b1c4ff9ff608b8631b5f 100644
 --- a/crates/ui-egui/src/dialogs.rs
 +++ b/crates/ui-egui/src/dialogs.rs
-@@ -588,0 +589,2 @@ pub(crate) const TAKERS: &[fn(&mut PhotocraftApp, &egui::Context)] = &[
+@@ -586,6 +586,8 @@ pub(crate) const TAKERS: &[fn(&mut PhotocraftApp, &egui::Context)] = &[
+     guide_layout_ui::take,
+     new_guide_ui::take,
+     export_dialog::take,
 +    #[cfg(all(feature = "plugincraft", not(target_arch = "wasm32")))]
 +    crate::social_export_ui::take,
-@@ -625,0 +628,2 @@ pub fn run(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+     file_ui::take,
+     format_prompts::take,
+     pattern_fill_ui::take,
+@@ -623,6 +625,8 @@ pub(crate) fn take_results(app: &mut PhotocraftApp, ctx: &egui::Context) {
+ /// framework's host runs every open dialog, and the results are taken. A frame that runs a second pass runs this again;
+ /// the host applies only a pass's own input and a result is taken once, so nothing acts twice.
+ pub fn run(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 +    #[cfg(all(feature = "plugincraft", not(target_arch = "wasm32")))]
 +    crate::social_export_ui::feed(app, ui.ctx());
-@@ -728,0 +733,4 @@ pub fn open_command_dialog(app: &mut PhotocraftApp, command: &str, label: &str)
+     if crate::guide_edit::sync(app) {
+         ui.ctx().request_repaint();
+     }
+@@ -726,6 +730,10 @@ pub(crate) fn cancel_for_closed(app: &mut PhotocraftApp, ctx: &egui::Context, cl
+ /// Slice options and Divide, the adjustment editor for `image.adjustments.*`, the schema dialog for filters, otherwise a
+ /// bare command form. The error is an opener's refusal text.
+ pub fn open_command_dialog(app: &mut PhotocraftApp, command: &str, label: &str) -> Result<DialogId, String> {
 +    #[cfg(all(feature = "plugincraft", not(target_arch = "wasm32")))]
 +    if command == crate::social_export_ui::COMMAND {
 +        return crate::social_export_ui::open(app);
 +    }
+     if command == crate::import_data_set_dialog::COMMAND {
+         return crate::import_data_set_dialog::open(app);
+     }
 diff --git a/crates/ui-egui/src/dialogs/export_dialog.rs b/crates/ui-egui/src/dialogs/export_dialog.rs
-index a778e6b..1c71f90 100644
+index a778e6b139449d89f63eaa59691ad4d9a41200bd..1c71f90c24460db35d430335d2428cc063778515 100644
 --- a/crates/ui-egui/src/dialogs/export_dialog.rs
 +++ b/crates/ui-egui/src/dialogs/export_dialog.rs
-@@ -541 +541 @@ fn source_document(app: &PhotocraftApp, f: &Map<String, Value>) -> Result<Arc<Do
+@@ -538,7 +538,7 @@ fn source_document(app: &PhotocraftApp, f: &Map<String, Value>) -> Result<Arc<Do
+     source_document_from(app.session.active().ok_or("no document")?.doc.clone(), f)
+ }
+ 
 -fn effective_source_profile(app: &PhotocraftApp, doc: &Document) -> Arc<Profile> {
 +pub(crate) fn effective_source_profile(app: &PhotocraftApp, doc: &Document) -> Arc<Profile> {
+     doc.icc_profile
+         .as_ref()
+         .and_then(|bytes| photocraft_engine::color_cmds::profile_from_bytes(bytes).ok())
 diff --git a/crates/ui-egui/src/file_open.rs b/crates/ui-egui/src/file_open.rs
-index c40cb77..95338d0 100644
+index c40cb777e5ea250575a612b73ae3ad9af351d8fd..95338d0a4ac9c3ec819936d320f4c01f722fe20e 100644
 --- a/crates/ui-egui/src/file_open.rs
 +++ b/crates/ui-egui/src/file_open.rs
-@@ -305,0 +306,3 @@ impl PhotocraftApp {
+@@ -303,6 +303,9 @@ impl PhotocraftApp {
+     /// An automation open is requested by a root-relative path, which names nothing outside
+     /// automation, so it lists where the file is on disk instead.
+     pub(crate) fn opened_from_listed(&mut self, path: &str, recent: Option<&str>) {
 +        if let Some(st) = self.session.active_mut() {
 +            st.source_path = Some(path.to_owned());
 +        }
+         if !is_template(path)
+             && let Some(st) = self.session.active_mut()
+             && !st.source_read_only
 diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
-index fecf446..cf1e3f8 100644
+index fecf446c5ea4031c6192fa8e2ce413d04c2a44ed..cf1e3f8b3c4c406e8164343a2da2fcf7c8bb1088 100644
 --- a/crates/ui-egui/src/lib.rs
 +++ b/crates/ui-egui/src/lib.rs
-@@ -36,0 +37,2 @@ mod file_info_ui;
+@@ -34,6 +34,8 @@ pub mod dock;
+ pub(crate) mod edit_session;
+ pub mod file_dialog;
+ mod file_info_ui;
 +#[cfg(all(feature = "plugincraft", not(target_arch = "wasm32")))]
 +mod social_export_ui;
+ pub mod file_open;
+ pub mod frame_stages;
+ pub mod gpu_memo;
 diff --git a/crates/ui-egui/src/menu_catalog.rs b/crates/ui-egui/src/menu_catalog.rs
-index 179332f..1d5dcd3 100644
+index 179332f5abdad7393be1480eb13737109ab004c0..1d5dcd3d0accf79f4cee0ea46ecdbc81de80e8cc 100644
 --- a/crates/ui-egui/src/menu_catalog.rs
 +++ b/crates/ui-egui/src/menu_catalog.rs
-@@ -23,0 +24,2 @@ pub static CATALOG: &[(&[&str], &str, Option<&str>, &str)] = &[
+@@ -21,6 +21,8 @@ pub static CATALOG: &[(&[&str], &str, Option<&str>, &str)] = &[
+     (&["File"], "---", None, "---"),
+     (&["File", "Export"], "Quick Export as PNG", None, "file.export.quickExportAsPng"),
+     (&["File", "Export"], "Export As…", Some("Cmd+Alt+Shift+W"), "file.export.exportAs"),
 +    #[cfg(all(feature = "plugincraft", not(target_arch = "wasm32")))]
 +    (&["File", "Export"], "Export for Social & Web…", None, "file.export.social"),
+     (&["File", "Export"], "---", None, "---"),
+     (&["File", "Export"], "Export Preferences…", None, "file.export.exportPreferences"),
+     (&["File", "Export"], "---", None, "---"),
 diff --git a/crates/ui-egui/src/menus/export_submenu_separator_tests.rs b/crates/ui-egui/src/menus/export_submenu_separator_tests.rs
-index 235f00e..1480920 100644
+index 235f00e8d5ded828f88e293a8ad7e74ee5053196..1480920b23d86e6581f6256ceb32b8246cc35106 100644
 --- a/crates/ui-egui/src/menus/export_submenu_separator_tests.rs
 +++ b/crates/ui-egui/src/menus/export_submenu_separator_tests.rs
-@@ -18 +18,7 @@ fn export_preferences_is_alone_between_separators() {
+@@ -15,5 +15,11 @@ fn export_preferences_is_alone_between_separators() {
+     assert!(at >= 2, "{ids:?}");
+     assert_eq!(ids[at - 1], "---", "a separator above Export Preferences: {ids:?}");
+     assert_eq!(ids.get(at + 1).map(String::as_str), Some("---"), "the separator below Export Preferences stays: {ids:?}");
 -    assert_eq!(ids[..at - 1], ["file.export.quickExportAsPng", "file.export.exportAs"], "the first group keeps Quick Export and Export As: {ids:?}");
 +    let expected = [
 +        "file.export.quickExportAsPng",
@@ -10601,25 +12093,41 @@ index 235f00e..1480920 100644
 +        "file.export.social",
 +    ];
 +    assert_eq!(ids[..at - 1], expected, "the first group keeps the export actions in order: {ids:?}");
+ }
 diff --git a/crates/ui-egui/src/menus/invoke.rs b/crates/ui-egui/src/menus/invoke.rs
-index ecf1cb0..57e94cb 100644
+index ecf1cb0ada2b7daf01279e98f3dc6d60282db8ae..57e94cb61edc678f1e9cddb6b66f09e7d82f4f2b 100644
 --- a/crates/ui-egui/src/menus/invoke.rs
 +++ b/crates/ui-egui/src/menus/invoke.rs
-@@ -707,0 +708,4 @@ fn invoke_export_command(app: &mut PhotocraftApp, id: &str, params: &Value) -> R
+@@ -705,6 +705,10 @@ fn open_path(app: &mut PhotocraftApp, path: &str) -> Result<Value, String> {
+ 
+ fn invoke_export_command(app: &mut PhotocraftApp, id: &str, params: &Value) -> Result<Option<Result<Value, String>>, String> {
+     let result = match id {
 +        #[cfg(all(feature = "plugincraft", not(target_arch = "wasm32")))]
 +        "file.export.social" if params.is_null() || params.as_object().is_some_and(|p| p.is_empty()) => {
 +            Some(Ok(dialog_reply(crate::social_export_ui::open(app)?)))
 +        }
+         "file.export.exportAs" => Some(Ok(json!({"dialog": crate::export_dialog::open(app)?.value()}))),
+         "file.export.quickExportAsPng" => Some(crate::export_dialog::quick_export_png(app)),
+         "file.export.shareJpg" => Some(crate::export_dialog::share(app)),
 diff --git a/crates/ui-egui/src/menus/native_menu.rs b/crates/ui-egui/src/menus/native_menu.rs
-index fa2cadc..8e8a6e6 100644
+index fa2cadca3fc4a6c14328c70bdd8246621fd88f77..8e8a6e6e2372c75ad99b002fc6bd47b86028d310 100644
 --- a/crates/ui-egui/src/menus/native_menu.rs
 +++ b/crates/ui-egui/src/menus/native_menu.rs
-@@ -10,2 +10,2 @@
+@@ -7,8 +7,8 @@
+ //! the menus and the gate and modal rules ([`crate::menus::menu_gate`]). The menus are laid out again
+ //! only when the model's bar or the keymap changed.
+ //!
 -//! A menu click is a fired command ([`poll`] fires it with `FireSource::Menu`); the runtime's
 -//! drain runs it like any other fired command, so the menu has no command path of its own.
 +//! [`poll`] fires app commands with `FireSource::Menu` and hands the embedded host's menu click
 +//! to AppKit through its request marker.
-@@ -22,0 +23,33 @@ pub const APP_NAME: &str = "PhotoCraft";
+ 
+ use craft::menu::{Layout, LayoutOptions, NativeMenu, mac_layout};
+ use craft::ui::runtime::commands::{FireSource, fire, holder};
+@@ -20,17 +20,58 @@ use crate::menus::items;
+ /// The name the app menu, About, Hide and Quit show.
+ pub const APP_NAME: &str = "PhotoCraft";
+ 
 +const PLUGINCRAFT_OPEN_CCX: &str = "org.plugincraft.openCCX";
 +
 +fn plugincraft_request_path() -> Option<std::path::PathBuf> {
@@ -10653,24 +12161,40 @@ index fa2cadc..8e8a6e6 100644
 +    }
 +}
 +
-@@ -27,0 +61,4 @@ pub(crate) fn laid_out(app: &mut PhotocraftApp, ctx: &egui::Context) -> Layout {
+ /// [`items::model`]'s menus laid out as a Mac menu bar, in the UI language.
+ ///
+ /// The one place that lays the model out for macOS: the first install, every re-sync and the tests
+ /// use it. The model itself is the one menu definition both bars read.
+ pub(crate) fn laid_out(app: &mut PhotocraftApp, ctx: &egui::Context) -> Layout {
 +    laid_out_with_plugincraft(app, ctx, plugincraft_request_path().is_some())
 +}
 +
 +fn laid_out_with_plugincraft(app: &mut PhotocraftApp, ctx: &egui::Context, plugincraft: bool) -> Layout {
-@@ -33 +70,5 @@ pub(crate) fn laid_out(app: &mut PhotocraftApp, ctx: &egui::Context) -> Layout {
+     let lang = crate::i18n::current();
+     let label = |english: &'static str| crate::i18n::tr(lang, english).to_string();
+     // The system items give way to the command the keymap gives a key to, in a menu or not (tool keys, canvas keys).
+     let keys = |chord: &craft::keymap::Chord| holder(ctx, chord);
+     let options = LayoutOptions::new(APP_NAME).label(&label).keys(&keys);
 -    mac_layout(items::model(app, ctx).source(), &options)
 +    let mut layout = mac_layout(items::model(app, ctx).source(), &options);
 +    if plugincraft {
 +        add_plugincraft_item(&mut layout.bar);
 +    }
 +    layout
-@@ -51,0 +93,4 @@ pub fn poll(app: &mut PhotocraftApp, ctx: &egui::Context) {
+ }
+ 
+ /// Installs the macOS menu bar; `None` where there is none (every other platform).
+@@ -49,9 +90,23 @@ pub fn install(_ctx: &egui::Context, _app: &mut PhotocraftApp) -> Option<NativeM
+ /// Before the frame: reads the menu's events and fires the clicks the gate allows into the runtime.
+ /// Key equivalents reach egui as key presses inside craft-menu's driver.
+ pub fn poll(app: &mut PhotocraftApp, ctx: &egui::Context) {
 +    poll_with_plugin_request(app, ctx, plugincraft_request_path);
 +}
 +
 +fn poll_with_plugin_request(app: &mut PhotocraftApp, ctx: &egui::Context, request_path: impl Fn() -> Option<std::path::PathBuf>) {
-@@ -54,0 +100,10 @@ pub fn poll(app: &mut PhotocraftApp, ctx: &egui::Context) {
+     let Some(native) = app.services.native_menu.as_mut() else { return };
+     native.poll(ctx);
+     for command in native.take_clicks(ctx) {
 +        if command.id == PLUGINCRAFT_OPEN_CCX {
 +            // The AppKit host consumes this marker. Create it without overwriting or following a symlink.
 +            if let Some(path) = request_path()
@@ -10681,11 +12205,17 @@ index fa2cadc..8e8a6e6 100644
 +            }
 +            continue;
 +        }
+         fire(ctx, command, FireSource::Menu);
+     }
+ }
 diff --git a/crates/ui-egui/src/menus/native_menu/tests.rs b/crates/ui-egui/src/menus/native_menu/tests.rs
-index 3efd60f..81cad9a 100644
+index 3efd60f79997049faa5f4fb3c97285959687d5d0..81cad9a76df109c72ddc2886b56e368906f4f9f7 100644
 --- a/crates/ui-egui/src/menus/native_menu/tests.rs
 +++ b/crates/ui-egui/src/menus/native_menu/tests.rs
-@@ -67,0 +68,35 @@ fn laid(app: &mut PhotocraftApp) -> Layout {
+@@ -65,6 +65,41 @@ fn laid(app: &mut PhotocraftApp) -> Layout {
+     laid_out(app, &ctx)
+ }
+ 
 +#[test]
 +fn plugincraft_menu_click_reaches_the_native_host_only_when_allowed() {
 +    let mut app = app(true);
@@ -10721,20 +12251,32 @@ index 3efd60f..81cad9a 100644
 +    assert!(!marker.exists());
 +}
 +
+ /// The ThemeMenu submenu lands in the app menu's Appearance, the current theme checked.
+ #[test]
+ fn themes_move_to_the_app_menus_appearance() {
 diff --git a/crates/ui-egui/src/menus/state.rs b/crates/ui-egui/src/menus/state.rs
-index b1ce295..1c11fb1 100644
+index b1ce2951d3044938e6f87bdd8a4ae37d6b45c761..1c11fb1264a819c44aa4c09498069b332514e048 100644
 --- a/crates/ui-egui/src/menus/state.rs
 +++ b/crates/ui-egui/src/menus/state.rs
-@@ -49,0 +50,4 @@ pub fn is_enabled(app: &PhotocraftApp, id: &str) -> bool {
+@@ -47,6 +47,10 @@ pub fn is_enabled(app: &PhotocraftApp, id: &str) -> bool {
+     if crate::perspective_crop_ui::blocks_menu(app, id) {
+         return false;
+     }
 +    #[cfg(all(feature = "plugincraft", not(target_arch = "wasm32")))]
 +    if id == crate::social_export_ui::COMMAND {
 +        return app.session.active().is_some() && app.ui.transform.is_none();
 +    }
+     // Shortcut-only: the tool host owns presses during a gesture.
+     if id == "layer.selectUnderCursor" {
+         return app.session.active().is_some() && !app.brush_resize.active();
 diff --git a/crates/ui-egui/src/panels/panel_docking.rs b/crates/ui-egui/src/panels/panel_docking.rs
-index c6a0f4a..9a41f55 100644
+index c6a0f4a923965e941acf8ea16a8608e2fcbc41ef..9a41f555ab031d4395ffccd34897251789f7e865 100644
 --- a/crates/ui-egui/src/panels/panel_docking.rs
 +++ b/crates/ui-egui/src/panels/panel_docking.rs
-@@ -447,0 +448,23 @@ pub(crate) fn width_actions(app: &PhotocraftApp, ctx: &egui::Context, total: f32
+@@ -445,6 +445,29 @@ pub(crate) fn width_actions(app: &PhotocraftApp, ctx: &egui::Context, total: f32
+     DockSizes::of(ctx).resize_side(app.ui.docking.layout(), DockEdge::End, &|panel: &String| spec(&specs, panel), total)
+ }
+ 
 +/// The two dock trees' preferred widths, including the toolbar and icon columns.
 +#[cfg(target_os = "macos")]
 +pub(crate) fn docked_chrome_width(app: &PhotocraftApp, ctx: &egui::Context) -> f32 {
@@ -10758,24 +12300,45 @@ index c6a0f4a..9a41f55 100644
 +        .sum()
 +}
 +
+ // ---------------------------------------------------------------------------------------------------------------
+ // The control protocol's panel ids (`docs/control-protocol.md:770-800`).
+ // ---------------------------------------------------------------------------------------------------------------
 diff --git a/crates/ui-egui/src/services.rs b/crates/ui-egui/src/services.rs
-index e3d0c8b..2e9e021 100644
+index e3d0c8bda5a9653753826d016cc023eb18fbfe28..2e9e021dcfd43dc21459a1dfd02ae6dc64c1aecf 100644
 --- a/crates/ui-egui/src/services.rs
 +++ b/crates/ui-egui/src/services.rs
-@@ -357,0 +358,3 @@ pub struct AutomationServices {
+@@ -355,6 +355,9 @@ pub type AutomationAuthorizeFn = fn(&str, &Value) -> photocraft_engine::Result<(
+ pub struct AutomationServices {
+     pub read: Option<AutomationReadFn>,
+     pub write: Option<AutomationWriteFn>,
 +    pub write_new: Option<AutomationWriteFn>,
 +    /// Identity-check base only; writes must still use the capability-scoped callbacks.
 +    pub write_root: Option<std::path::PathBuf>,
-@@ -569,0 +573,3 @@ pub struct Services {
+     pub open_pcraft: Option<AutomationOpenPcraftFn>,
+     pub locate: Option<AutomationLocateFn>,
+     pub save: Option<SaveFileFn>,
+@@ -567,6 +570,9 @@ pub struct Services {
+     /// using `file_dialog` and `write` with the user's authority.
+     pub automation_read: Option<AutomationReadFn>,
+     pub automation_write: Option<AutomationWriteFn>,
 +    /// Publish an export beneath the granted write root without replacing an occupied path.
 +    pub automation_write_new: Option<AutomationWriteFn>,
 +    pub automation_write_root: Option<std::path::PathBuf>,
-@@ -693,0 +700,2 @@ impl Services {
+     pub automation_open_pcraft: Option<AutomationOpenPcraftFn>,
+     /// Where an automation open's file is on disk, for Open Recent. Without it an automation
+     /// open is not listed there.
+@@ -691,6 +697,8 @@ impl Services {
+     pub fn set_automation(&mut self, a: AutomationServices) {
+         self.automation_read = a.read;
+         self.automation_write = a.write;
 +        self.automation_write_new = a.write_new;
 +        self.automation_write_root = a.write_root;
+         self.automation_open_pcraft = a.open_pcraft;
+         self.automation_locate = a.locate;
+         self.automation_save = a.save;
 diff --git a/crates/ui-egui/src/social_export_ui.rs b/crates/ui-egui/src/social_export_ui.rs
 new file mode 100644
-index 0000000..e18d59f
+index 0000000000000000000000000000000000000000..e18d59fed95c0faa007c150d8f2968875098a528
 --- /dev/null
 +++ b/crates/ui-egui/src/social_export_ui.rs
 @@ -0,0 +1,1150 @@
@@ -11930,9 +13493,14 @@ index 0000000..e18d59f
 +    }
 +}
 diff --git a/docs/feature-names.md b/docs/feature-names.md
-index e44515c..74003fb 100644
+index e44515c0f86c4290330cc692fcff9016cb12d361..74003fbddb3b959bac733d232ff6bdf2603ced42 100644
 --- a/docs/feature-names.md
 +++ b/docs/feature-names.md
-@@ -2,0 +3,2 @@
+@@ -1,5 +1,7 @@
+ # Feature naming
+ 
 +The PluginCraft patch names its built-in image exporter **Export for Social & Web**. This describes its purpose and is available under **File → Export**. Platform names identify destinations in independently authored export presets; they do not imply endorsement or a guarantee that an upload service will preserve the exported bytes. The automation commands are `file.export.social` and `file.export.socialPresets`.
 +
+ PhotoCraft names its own raw-processing workspace **RAW Develop**, the adjustment **RAW Develop Filter**, and its raw preferences **RAW Defaults**. All 34 shipped non-English catalogs use the new keys and localized labels.
+ 
+ ## Compatibility boundary

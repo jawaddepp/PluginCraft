@@ -171,6 +171,17 @@ async function main() {
     assert.equal(notices.length, 1);
     assert.equal(commits.length, 1);
     assert.deepEqual(Array.from(commits[0].subarray(0, 4)), resultPixel);
+    // A discarded virtual preview also ends its preview-only delivery flag. The later real
+    // write in the same modal is delivered once; the temporary preview never reaches the host.
+    await core.executeAsModal(async ({hostControl}) => {
+        const suspension = await hostControl.suspendHistory({documentID: document.id, name: 'Preview'});
+        await writePixel();
+        await hostControl.resumeHistory(suspension, false);
+        assert.equal(commits.length, 1);
+        await writePixel();
+    });
+    assert.equal(commits.length, 2);
+    assert.deepEqual(Array.from(commits[1].subarray(0, 4)), resultPixel);
     console.log('Photoshop action metadata, batch error handling, and rollback passed.');
 }
 
