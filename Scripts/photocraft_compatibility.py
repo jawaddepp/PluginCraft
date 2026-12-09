@@ -41,7 +41,7 @@ API_LIMIT = 8 << 20
 ASSET_LIMIT = 768 << 20
 REQUIRED_GATES = {
     "reviewed-patch-apply", "reviewed-patch-reverse-check", "parity-forward", "parity-reverse",
-    "helper-tests", "resolver-tests", "swift-host-typecheck", "editor-dock-key-tests", "history-sync-smoke", "history-version-tests", "history-version-test-count", "worker-tests", "worker-test-count",
+    "helper-tests", "resolver-tests", "swift-host-typecheck", "editor-dock-key-tests", "editor-dock-layout-tests", "history-sync-smoke", "history-version-tests", "history-version-test-count", "worker-tests", "worker-test-count",
     "panelactions", "panelnativeactions", "panelactionordering", "paneldownloadbridge", "panelstorageurl", "panelkeyboardshortcuts",
     "panelcolorpicker", "panelcolorpickerintegration", "panelnativehistory", "panel-feedback-logic",
     "ccx-smoke", "uxp-smoke", "panel-smoke", "native-release-build", "native-cli-build",
@@ -307,11 +307,33 @@ class Gates:
 
     def run(self, name: str, args, *, cwd=None, env=None, timeout=7200, capture=False) -> bytes | None:
         require(re.fullmatch(r"[a-z0-9-]+", name) is not None, "Invalid gate name.")
-        with (self.logs / f"{name}.log").open("wb") as log:
-            result = subprocess.run([str(arg) for arg in args], cwd=cwd, env=env, stdout=subprocess.PIPE if capture else log,
-                                    stderr=log, timeout=timeout, check=True)
-            if capture:
-                log.write(result.stdout)
+        command = [str(arg) for arg in args]
+        try:
+            with (self.logs / f"{name}.log").open("wb") as log:
+                result = subprocess.run(command, cwd=cwd, env=env, stdout=subprocess.PIPE if capture else log,
+                                        stderr=log, timeout=timeout, check=False)
+                if capture:
+                    log.write(result.stdout)
+            if result.returncode:
+                raise subprocess.CalledProcessError(result.returncode, command)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
+            if capture and isinstance(error, subprocess.TimeoutExpired) and error.stdout:
+                with (self.logs / f"{name}.log").open("ab") as log:
+                    log.write(error.stdout)
+            # Keep a machine-readable failure and a visible Actions summary even
+            # when no qualified output exists. Never include commands or log
+            # contents: either may contain paths or data from the build input.
+            failure = {"gate": name, "log": f"{name}.log", "passedGates": self.passed.copy(),
+                       "returncode": getattr(error, "returncode", None),
+                       "timedOut": isinstance(error, subprocess.TimeoutExpired)}
+            (self.logs / "qualification-failure.json").write_text(json.dumps(failure, indent=2) + "\n")
+            if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+                with open(summary, "a") as handle:
+                    handle.write(f"\n### Compatibility qualification stopped\n\nFailed gate: `{name}`. "
+                                 f"See `{name}.log` in the `qualification-logs` artifact. "
+                                 "No payload was qualified or published.\n")
+            print(f"FAIL {name}; see qualification-logs/{name}.log", file=sys.stderr, flush=True)
+            raise
         self.passed.append(name)
         print(f"PASS {name}", flush=True)
         return result.stdout if capture else None
@@ -341,7 +363,23 @@ def source_patch(root: Path, engine: Path, candidate: dict, gates: Gates, env: d
         contextual.write_bytes(context)
         gates.run("checkout-new-upstream", ["git", "checkout", "--quiet", "--detach", candidate["upstreamCommit"]], cwd=engine)
         # A conflict is a failure. No reject files, whitespace overrides or automatic resolution.
-        gates.run("forward-port-three-way", ["git", "apply", "--3way", contextual], cwd=engine)
+        try:
+            gates.run("forward-port-three-way", ["git", "apply", "--3way", contextual], cwd=engine)
+        except subprocess.CalledProcessError as error:
+            conflicts = command_output(["git", "diff", "--name-only", "--diff-filter=U"], engine).splitlines()
+            if conflicts:
+                # File paths originate in upstream Git. Bound and quote them for
+                # diagnostics; never resolve a semantic conflict automatically.
+                names = json.dumps(conflicts[:16], ensure_ascii=True)[:2048]
+                diff = subprocess.check_output(["git", "diff", "--no-ext-diff", "--cc", "--", *conflicts], cwd=engine)
+                (gates.logs / "forward-port-conflicts.diff").write_bytes(diff[:2 << 20])
+                if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+                    with open(summary, "a") as handle:
+                        handle.write("\nConflicted source paths: `" + names.replace("`", "\\u0060")
+                                     + "`. The conflict diff is in `qualification-logs`.\n")
+                raise QualificationError(f"PhotoCraft {candidate['version']} source conflicts: {names}. "
+                                         "Review these changes before publishing support; no payload was generated.") from error
+            raise
         gates.run("ported-source-stage", ["git", "add", "--all"], cwd=engine)
         gates.run("ported-source-commit", ["git", "commit", "--quiet", "--no-gpg-sign", "-m", f"PluginCraft for PhotoCraft {candidate['version']} from {candidate['pluginCommit']}"], cwd=engine, env=env)
     gates.run("source-whitespace", ["git", "diff", "--check", candidate["upstreamCommit"], "HEAD"], cwd=engine)
@@ -595,7 +633,7 @@ def source_bundle(root: Path, destination: Path, candidate: dict, patch: Path, w
 
 
 def qualify(root: Path, candidate_path: Path, work: Path, output: Path) -> dict:
-    require(platform.system() == "Darwin" and platform.machine() == "arm64", "Qualification requires the standard macOS ARM64 runner.")
+    require(platform.system() == "Darwin" and platform.machine() == "arm64", "Qualification requires a macOS ARM64 host.")
     candidate = json.loads(candidate_path.read_text())
     validate_candidate(candidate)
     require(command_output(["git", "rev-parse", "HEAD"], root) == candidate["pluginCommit"], "Qualification source differs from discovery.")
@@ -617,7 +655,7 @@ def qualify(root: Path, candidate_path: Path, work: Path, output: Path) -> dict:
                GIT_COMMITTER_NAME="PluginCraft compatibility", GIT_COMMITTER_EMAIL="compatibility@users.noreply.github.com",
                GIT_AUTHOR_DATE=candidate["publishedAt"], GIT_COMMITTER_DATE=candidate["publishedAt"],
                CARGO_TARGET_DIR=str(work / "target"), CARGO_BUILD_JOBS="2", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16",
-               CARGO_PROFILE_RELEASE_LTO="false", RUSTUP_TOOLCHAIN="stable",
+               CARGO_PROFILE_RELEASE_LTO="false", RUSTUP_TOOLCHAIN=os.environ.get("RUSTUP_TOOLCHAIN", "stable"),
                CARGO_ENCODED_RUSTFLAGS=f"--remap-path-prefix={Path.home()}=/build\x1f--remap-path-prefix={work}=/build",
                GIT_TERMINAL_PROMPT="0")
     engine = work / "engine"
@@ -634,6 +672,7 @@ def qualify(root: Path, candidate_path: Path, work: Path, output: Path) -> dict:
     gates.run("panel-feedback-logic", [root / "Tests/PanelFeedbackLogic.sh"], cwd=root)
     gates.run("swift-host-typecheck", ["/usr/bin/xcrun", "swiftc", "-typecheck", "-warnings-as-errors", "-swift-version", "6", "Shared/UXPWire.swift", *sorted(root.glob("Sources/*.swift"))], cwd=root)
     gates.run("editor-dock-key-tests", [root / "Tests/EditorPanelDockKeys.sh"], cwd=root, env=env)
+    gates.run("editor-dock-layout-tests", [root / "Tests/EditorPanelDockLayout.sh"], cwd=root, env=env)
     gates.run("resolver-tests", [root / "Tests/PatchResolverSmoke.sh"], cwd=root, env=env)
     gates.run("history-sync-smoke", [root / "Tests/PhotoCraftHistorySync.sh"], cwd=root, env=env)
     gates.run("history-version-tests", ["cargo", "test", "--locked", "--release", "-p", "photocraft-ui-egui", "--features", "plugincraft", "--lib", "plugincraft_", "--", "--test-threads=4"], cwd=engine, env=env)
@@ -699,7 +738,7 @@ def qualify(root: Path, candidate_path: Path, work: Path, output: Path) -> dict:
     verification = output / "VERIFICATION.md"
     verification.write_text(f"# PhotoCraft {candidate['version']} compatibility qualification\n\n"
         f"PluginCraft source: `{candidate['pluginCommit']}`. Official source: `{candidate['upstreamCommit']}`.\n\n"
-        "All listed gates completed on a standard macOS ARM64 runner. A missing native UI, conflict, failed test, signature mismatch or archive mismatch fails qualification.\n\n"
+        "All listed gates completed on a macOS ARM64 host. A missing native UI, conflict, failed test, signature mismatch or archive mismatch fails qualification.\n\n"
         + "\n".join(f"- {name}" for name in gates.passed) + "\n\n"
         "The stock app passed the official Developer ID requirement. The patcher and modified app use local signatures. The generated source patch was checked forward and backward against exact Git trees.\n\n"
         "Native and worker fixtures use original synthetic pixels. No licensed third-party panel was opened; this does not establish Photoshop pixel parity or universal plug-in compatibility.\n")

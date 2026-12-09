@@ -90,6 +90,11 @@ class CompatibilityTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
+        # Deliberately failed fixture gates must never mark the real CI job's
+        # summary as failed. Each test owns its own diagnostics destination.
+        summary = patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.root / "fixture-summary.md")})
+        summary.start()
+        self.addCleanup(summary.stop)
         self.env = {**os.environ, "GIT_AUTHOR_NAME": "Own fixture", "GIT_COMMITTER_NAME": "Own fixture",
                     "GIT_AUTHOR_EMAIL": "fixture@example.invalid", "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
                     "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z"}
@@ -118,7 +123,7 @@ class CompatibilityTests(unittest.TestCase):
         with self.assertRaisesRegex(compatibility.QualificationError, "fingerprint differs"):
             compatibility.registry(registry)
 
-    def source_fixture(self, *, conflict=False):
+    def source_fixture(self, *, conflict=False, upstreamed=False):
         origin = self.root / "official-source"
         origin.mkdir()
         self.git(origin, "init", "--quiet")
@@ -128,6 +133,8 @@ class CompatibilityTests(unittest.TestCase):
         self.git(origin, "commit", "--quiet", "-m", "Own official base")
         base = self.git(origin, "rev-parse", "HEAD")
         text[5] = "Own PluginCraft feature\n"
+        if upstreamed:
+            text[12] = "Own remaining PluginCraft feature\n"
         (origin / "engine.txt").write_text("".join(text))
         delta = subprocess.check_output(["git", "diff", "--no-ext-diff", "-U0"], cwd=origin)
         native = self.root / "project/NativeHost"
@@ -137,6 +144,8 @@ class CompatibilityTests(unittest.TestCase):
         self.git(origin, "restore", "engine.txt")
         upstream = (origin / "engine.txt").read_text().splitlines(keepends=True)
         upstream[5 if conflict else 18] = "Own new official behavior\n"
+        if upstreamed:
+            upstream[5] = "Own PluginCraft feature\n"
         (origin / "engine.txt").write_text("".join(upstream))
         self.git(origin, "add", ".")
         self.git(origin, "commit", "--quiet", "-m", "Own official update")
@@ -163,10 +172,51 @@ class CompatibilityTests(unittest.TestCase):
     def test_conflicting_official_update_stops_before_generating_a_qualified_patch(self):
         project, work, gates, candidate = self.source_fixture(conflict=True)
         with patch.object(compatibility, "api", return_value={"merge_base_commit": {"sha": candidate["baseline"]["commit"]}}):
-            with self.assertRaises(subprocess.CalledProcessError):
+            with self.assertRaisesRegex(compatibility.QualificationError, 'source conflicts:.*engine.txt'):
                 compatibility.source_patch(project, work / "engine", candidate, gates, self.env)
         self.assertNotIn("forward-port-three-way", gates.passed)
         self.assertFalse((work / "PhotoCraft-v0.24.2.patch").exists())
+        failure = json.loads((gates.logs / "qualification-failure.json").read_text())
+        self.assertEqual(failure["gate"], "forward-port-three-way")
+        self.assertEqual(failure["returncode"], 1)
+        conflict_diff = (gates.logs / "forward-port-conflicts.diff").read_text()
+        self.assertIn("Own new official behavior", conflict_diff)
+        self.assertIn("Own PluginCraft feature", conflict_diff)
+        self.assertIn("engine.txt", (self.root / "fixture-summary.md").read_text())
+
+    def test_forward_port_keeps_an_upstreamed_fix_without_losing_remaining_features(self):
+        project, work, gates, candidate = self.source_fixture(upstreamed=True)
+        with patch.object(compatibility, "api", return_value={"merge_base_commit": {"sha": candidate["baseline"]["commit"]}}):
+            generated, _ = compatibility.source_patch(project, work / "engine", candidate, gates, self.env)
+        result = (work / "engine/engine.txt").read_text()
+        self.assertEqual(result.count("Own PluginCraft feature"), 1)
+        self.assertIn("Own remaining PluginCraft feature", result)
+        self.assertIn("Own new official behavior", result)
+        self.assertNotIn("+Own PluginCraft feature", generated.read_text())
+        self.assertIn("parity-reverse", gates.passed)
+
+    def test_gate_failure_keeps_captured_output_and_reports_the_exact_gate_without_command_data(self):
+        logs = self.root / "logs"
+        summary = self.root / "summary.md"
+        gates = compatibility.Gates(logs)
+        with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}):
+            with self.assertRaises(subprocess.CalledProcessError):
+                gates.run("own-failing-gate", [sys.executable, "-c", "print('private fixture output'); raise SystemExit(7)"], capture=True)
+        self.assertIn("private fixture output", (logs / "own-failing-gate.log").read_text())
+        failure = (logs / "qualification-failure.json").read_text()
+        self.assertEqual(json.loads(failure)["returncode"], 7)
+        self.assertNotIn("private fixture output", failure + summary.read_text())
+        self.assertIn("`own-failing-gate`", summary.read_text())
+        self.assertEqual(gates.passed, [])
+
+    def test_timed_out_gate_is_reported_and_never_passes(self):
+        gates = compatibility.Gates(self.root / "logs")
+        with patch.object(compatibility.subprocess, "run", side_effect=subprocess.TimeoutExpired(["fixture"], 1, output=b"own partial output\n")):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                gates.run("own-timeout", ["fixture"], capture=True)
+        self.assertTrue(json.loads((gates.logs / "qualification-failure.json").read_text())["timedOut"])
+        self.assertEqual((gates.logs / "own-timeout.log").read_bytes(), b"own partial output\n")
+        self.assertEqual(gates.passed, [])
 
     def test_worker_gate_refuses_empty_or_ignored_test_runs(self):
         log = self.root / "worker.log"

@@ -2,9 +2,24 @@ name: Qualify PhotoCraft compatibility
 
 on:
   push:
-    branches: ['universal-patcher-qualification']
+    branches: ['main', 'universal-patcher-qualification']
+    paths:
+      - '.github/workflows/photocraft-compatibility.yml'
+      - 'Scripts/**'
+      - 'NativeHost/**'
+      - 'Sources/**'
+      - 'PanelRuntime/**'
+      - 'Shared/**'
+      - 'UXPWorker/**'
+      - 'Examples/**'
+      - 'Tests/**'
+      - 'Info.plist'
+      - '*.sh'
+      - 'LICENSE'
   schedule:
-    - cron: '17 */2 * * *'
+    # GitHub may delay schedules. A reviewed integration repair also runs on
+    # main immediately, so fixing a conflict doesn't wait for the next poll.
+    - cron: '17,47 * * * *'
   workflow_dispatch:
     inputs:
       version:
@@ -119,7 +134,7 @@ jobs:
       github.repository == 'jawaddepp/PluginCraft' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main' &&
       vars.PLUGINCRAFT_AUTO_PUBLISH == 'true' &&
       needs.qualify.result == 'success' &&
-      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))
+      (github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))
     runs-on: macos-15
     timeout-minutes: 15
     permissions:
