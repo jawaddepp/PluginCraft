@@ -282,18 +282,18 @@ class CompatibilityTests(unittest.TestCase):
         log.write_text(passing)
         self.assertEqual(compatibility.history_version_test_count(log), 14)
 
-    def publication_fixture(self, version="0.24.2"):
+    def publication_fixture(self, version="0.24.2", plugin_version="0.4.18"):
         output = self.root / "qualified"
         output.mkdir()
         commit = "a" * 40
         candidate = {"schema": 1, "shouldRun": True, "version": version, "upstreamTag": f"v{version}",
-                     "pluginVersion": "0.4.18", "pluginCommit": commit, "upstreamCommit": "b" * 40,
+                     "pluginVersion": plugin_version, "pluginCommit": commit, "upstreamCommit": "b" * 40,
                      "publishedAt": "2026-01-01T00:00:00Z",
-                     "assetName": f"PluginCraft-v0.4.18-PhotoCraft-{version}-Patch-arm64.zip",
+                     "assetName": f"PluginCraft-v{plugin_version}-PhotoCraft-{version}-Patch-arm64.zip",
                      "stock": {"name": f"photocraft-{version}-macos-universal.dmg", "size": 99, "sha256": "c" * 64,
                          "url": f"https://github.com/storytold/photocraft/releases/download/v{version}/photocraft-{version}-macos-universal.dmg"}}
         candidate["releaseTag"] = compatibility.compatibility_tag(candidate)
-        names = [candidate["assetName"], f"PhotoCraft-v{version}.patch", "VERIFICATION.md", f"PluginCraft-v0.4.18-PhotoCraft-{version}-source.zip"]
+        names = [candidate["assetName"], f"PhotoCraft-v{version}.patch", "VERIFICATION.md", f"PluginCraft-v{plugin_version}-PhotoCraft-{version}-source.zip"]
         for name in names:
             (output / name).write_bytes(b"Own publication inventory fixture: " + name.encode())
         report = {"schema": 1, "status": "qualified", "candidate": candidate, "passedGates": sorted(compatibility.REQUIRED_GATES),
@@ -353,6 +353,37 @@ class CompatibilityTests(unittest.TestCase):
             self.write_report(output, report)
             with self.assertRaisesRegex(compatibility.QualificationError, "gates did not all"):
                 compatibility.publication_files(output, commit)
+
+    def test_tilt_distortion_gate_rejects_empty_ignored_or_missing_behavior_tests(self):
+        log = self.root / "tilt.log"
+        for group, (minimum, names) in compatibility.TILT_DISTORTION_TESTS.items():
+            passing = "".join(f"test {name} ... ok\n" for name in names)
+            passing += f"test result: ok. {minimum} passed; 0 failed; 0 ignored;\n"
+            log.write_text(passing)
+            self.assertEqual(compatibility.tilt_distortion_test_count(log, group), minimum)
+            for bad in ("test result: ok. 0 passed; 0 failed; 0 ignored;\n",
+                        passing.replace("0 ignored", "1 ignored"),
+                        passing.replace(f"test {names[0]} ... ok\n", "")):
+                log.write_text(bad)
+                with self.assertRaises(compatibility.QualificationError):
+                    compatibility.tilt_distortion_test_count(log, group)
+
+    def test_new_tilt_payload_requires_all_rendering_history_and_ui_gates(self):
+        output, report, commit = self.publication_fixture("0.24.5", "0.4.22")
+        required = set(compatibility.TILT_DISTORTION_TESTS) | {"tilt-distortion-test-count"}
+        report["tiltDistortionTestCounts"] = {group: minimum for group, (minimum, _) in compatibility.TILT_DISTORTION_TESTS.items()}
+        for missing in required:
+            report["passedGates"] = sorted(compatibility.REQUIRED_GATES | (required - {missing}))
+            self.write_report(output, report)
+            with self.assertRaisesRegex(compatibility.QualificationError, "Tilt-Shift distortion gates"):
+                compatibility.publication_files(output, commit)
+        report["passedGates"] = sorted(compatibility.REQUIRED_GATES | required)
+        self.write_report(output, report)
+        compatibility.publication_files(output, commit)
+        report["tiltDistortionTestCounts"]["tilt-distortion-algo"] = 0
+        self.write_report(output, report)
+        with self.assertRaisesRegex(compatibility.QualificationError, "Tilt-Shift distortion gates"):
+            compatibility.publication_files(output, commit)
 
     def publication_context(self, service, commit):
         from contextlib import ExitStack

@@ -50,6 +50,47 @@ REQUIRED_GATES = {
     "unpacked-patcher-signature", "source-archive-parity",
 }
 
+# Newer payloads must preserve the real renderer and its native dialog, not only
+# compile the new parameter keys. Older reviewed baselines retain their gates.
+TILT_DISTORTION_TESTS = {
+    "tilt-distortion-algo": (17, (
+        "gallery::tilt_shift_tests::tilt_shift_matches_frozen_kernel_at_band_boundaries_and_edges",
+        "gallery::tilt_distortion_tests::positive_streaks_along_rays_and_negative_along_circles_about_the_centre",
+        "gallery::tilt_distortion_tests::distortion_acts_below_the_band_by_default_and_on_both_sides_when_symmetric_turning_with_it",
+        "gallery::tilt_distortion_tests::production_output_keeps_the_sharp_band_and_undistorted_side_exactly",
+        "gallery::tilt_distortion_tests::declared_halo_covers_every_streak_tap",
+        "gallery::tilt_distortion_tests::distortion_tiles_seamlessly_in_every_model_with_selections",
+        "gallery::tilt_distortion_tests::streaks_conserve_energy_keep_hdr_and_premultiply_alpha_in_every_layout",
+        "gallery::tilt_distortion_tests::admission_charges_distorted_windows_and_keeps_plain_estimates",
+    )),
+    "tilt-distortion-engine": (3, (
+        "filters_ext::tilt_distortion_tests::tilt_distortion_zero_and_legacy_records_keep_the_same_pixels_and_history",
+        "filters_ext::tilt_distortion_tests::tilt_distortion_commands_change_pixels_and_undo_without_touching_unselected_pixels",
+        "filters_ext::tilt_distortion_tests::tilt_distortion_smart_filter_survives_save_reopen_reedit_and_undo",
+    )),
+    "tilt-distortion-ui": (3, (
+        "dialogs::filter_dialog::tilt_distortion_tests::tilt_distortion_keyboard_controls_cancel_without_editing_the_document",
+        "dialogs::filter_dialog::tilt_distortion_tests::tilt_distortion_native_preview_matches_ok_and_undo_restores_the_source",
+        "dialogs::filter_dialog::tilt_distortion_tests::tilt_distortion_controls_fit_laptop_and_desktop_in_both_themes",
+    )),
+}
+
+
+def requires_tilt_distortion(candidate: dict) -> bool:
+    return version_key(candidate["version"]) >= (0, 24, 5) and version_key(candidate["pluginVersion"]) >= (0, 4, 22)
+
+
+def tilt_distortion_test_count(log: Path, group: str) -> int:
+    minimum, names = TILT_DISTORTION_TESTS[group]
+    text = log.read_text()
+    results = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", text)
+    require(len(results) == 1 and int(results[0][0]) >= minimum and results[0][1:] == ("0", "0"),
+            "The Tilt-Shift distortion tests must run with no failures or ignored tests.")
+    for name in names:
+        require(re.search(r"^test " + re.escape(name) + r" \.\.\. ok$", text, re.MULTILINE) is not None,
+                "A required Tilt-Shift distortion regression did not run and pass.")
+    return int(results[0][0])
+
 
 class QualificationError(RuntimeError):
     pass
@@ -678,6 +719,17 @@ def qualify(root: Path, candidate_path: Path, work: Path, output: Path) -> dict:
     gates.run("history-version-tests", ["cargo", "test", "--locked", "--release", "-p", "photocraft-ui-egui", "--features", "plugincraft", "--lib", "plugincraft_", "--", "--test-threads=4"], cwd=engine, env=env)
     history_version_count = history_version_test_count(gates.logs / "history-version-tests.log")
     gates.passed.append("history-version-test-count")
+    tilt_counts = {}
+    if requires_tilt_distortion(candidate):
+        for name, package, features, test_filter in (
+            ("tilt-distortion-algo", "photocraft-algo", [], "tilt"),
+            ("tilt-distortion-engine", "photocraft-engine-core", [], "tilt_distortion"),
+            ("tilt-distortion-ui", "photocraft-ui-egui", ["--features", "plugincraft"], "tilt_distortion"),
+        ):
+            gates.run(name, ["cargo", "test", "--locked", "--release", "-p", package, *features,
+                             "--lib", test_filter, "--", "--test-threads=1"], cwd=engine, env=env)
+            tilt_counts[name] = tilt_distortion_test_count(gates.logs / (name + ".log"), name)
+        gates.passed.append("tilt-distortion-test-count")
     gates.run("ccx-smoke", [root / "Tests/CCXSmoke.sh"], cwd=root, env=env)
     gates.run("uxp-smoke", [root / "Tests/UXPSmoke.sh"], cwd=root, env=env)
     gates.run("panel-smoke", [root / "Tests/PanelSmoke.sh"], cwd=root, env=env)
@@ -734,6 +786,7 @@ def qualify(root: Path, candidate_path: Path, work: Path, output: Path) -> dict:
               "stockExecutableSHA256": sha256(stock / "Contents/MacOS/PhotoCraft"), "patchedExecutableSHA256": sha256(executable),
               "hostSHA256": sha256(app / "Contents/Frameworks/libPluginCraftHost.dylib"), "sourcePatchSHA256": sha256(patch),
               "nativeCliPresent": True, "workerTestCount": worker_count, "historyVersionTestCount": history_version_count, "licensedPluginGuiTested": False,
+              "tiltDistortionTestCounts": tilt_counts,
               "toolchains": {"rust": command_output(["rustc", "--version"], env=env), "swift": command_output(["/usr/bin/xcrun", "swiftc", "--version"]), "python": platform.python_version()}}
     verification = output / "VERIFICATION.md"
     verification.write_text(f"# PhotoCraft {candidate['version']} compatibility qualification\n\n"
@@ -759,6 +812,13 @@ def publication_files(output: Path, expected_commit: str) -> tuple[dict, list[Pa
     require(REQUIRED_GATES.issubset(report.get("passedGates", [])) and report.get("workerTestCount", 0) >= minimum_worker_tests
             and report.get("historyVersionTestCount", 0) >= 14
             and report.get("nativeCliPresent") is True, "The required compatibility gates did not all complete.")
+    if requires_tilt_distortion(candidate):
+        required = set(TILT_DISTORTION_TESTS) | {"tilt-distortion-test-count"}
+        counts = report.get("tiltDistortionTestCounts", {})
+        require(isinstance(counts, dict) and required.issubset(report.get("passedGates", []))
+                and all(type(counts.get(group)) is int and counts[group] >= minimum
+                        for group, (minimum, _) in TILT_DISTORTION_TESTS.items()),
+                "The required Tilt-Shift distortion gates did not all complete.")
     names = set()
     for artifact in report["artifacts"]:
         name = artifact["name"]
