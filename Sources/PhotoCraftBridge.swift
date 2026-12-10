@@ -725,7 +725,12 @@ struct PhotoCraftBridge {
             .appendingPathExtension(Self.snapshotExtension(editorRow: editorRow, copyRow: copyRow))
         var confirmed = false
         defer { if !confirmed { try? FileManager.default.removeItem(at: file) } }
-        _ = try control.guardedCall("app.save", ["path": file.path, "wait": true], active: scratch, layer: id)
+        do {
+            _ = try control.guardedCall("app.save", ["path": file.path, "wait": true], active: scratch, layer: id)
+        } catch {
+            disposable = control.savedScratch(scratch) ?? scratch
+            throw error
+        }
         let refreshed = try control.snapshot()
         let path = file.resolvingSymlinksInPath().path
         guard let saved = refreshed.tabs.first(where: {
@@ -810,6 +815,8 @@ struct PhotoCraftBridge {
             disposableDraft = working
             duplicatedLayer = converted.activeLayer
         }
+        // Cleanup follows the version the save leaves, which can differ from `working` (`savedScratch`).
+        defer { disposableDraft = control.savedScratch(working) ?? working }
         _ = try control.guardedCall("app.save", ["path": file.path], active: working, layer: duplicatedLayer)
         try validatePNG(file, size: size)
     }
@@ -1428,6 +1435,20 @@ private final class PhotoCraftControl {
             if let name, tab.name == name, tab.path == nil { return true }
             return resolved != nil && tab.path.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path } == resolved
         }
+    }
+
+    /// The temporary document as PluginCraft's own save of it left it. Before writing the file,
+    /// PhotoCraft 0.24.5 stores the document's Layer Mask Display Options in it: a new content
+    /// version that is not a history step, so its revision and unsaved state stay. The tab must
+    /// still be the same open document with the same name, location, size, revision and unsaved
+    /// state; anything else is not this save's result, and the caller keeps its earlier tab.
+    func savedScratch(_ scratch: PhotoCraftTab) -> PhotoCraftTab? {
+        guard let stamp = scratch.openStamp, let control = cleanupConnection(),
+              let current = try? control.snapshot() else { return nil }
+        let matches = current.tabs.filter {
+            $0.openStamp == stamp && $0.matchesLocation(of: scratch) && $0.revision == scratch.revision && $0.dirty == scratch.dirty
+        }
+        return matches.count == 1 ? matches.first : nil
     }
 
     private func cleanupConnection() -> PhotoCraftControl? {

@@ -185,6 +185,7 @@ class Doc:
         self.name, self.path, self.size = name, path, size
         self.revision, self.dirty = 1, path is None
         self.state = State(layers)
+        self.mask_overlay_own = False
         self.active_layer, self.selected = active, [active] if active is not None else []
         self.undo, self.redo = [], []
 
@@ -340,6 +341,12 @@ class Model:
                 result = {"path": path, "document": self.active}
             elif method == "app.save":
                 d = self.docs[self.active]
+                if not d.mask_overlay_own:
+                    # As PhotoCraft 0.24.5, a document's first save writes its Layer Mask Display
+                    # Options into it: a new content version that is not a history step, so the
+                    # revision and unsaved state stay as they were.
+                    d.mask_overlay_own = True
+                    d.state = State(d.state.layers)
                 path = Path(p["path"])
                 if path.suffix == ".png":
                     path.write_bytes(png(*d.size))
@@ -561,6 +568,11 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-history-") as directory:
         assert undo_steps == history, f"{name}: history depth {undo_steps}, expected {history}"
         results[name] = "ok"
         return model
+
+    # The temporary input document gets a new content version from PluginCraft's own save of it,
+    # with the same revision and unsaved state; it must still be closed (`run` counts documents).
+    case("saved-input-closed", [{"id": 1, "name": "Photo", "kind": "Pixel"}], ["apply Midcentury"], undo,
+         ["applied Midcentury"], 1)
 
     if STAMP_MODE == "fresh":
         # Without stable history versions, the bridge must keep refusing exactly as before.
