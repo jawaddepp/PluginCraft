@@ -17,8 +17,8 @@ on:
       - '*.sh'
       - 'LICENSE'
   schedule:
-    # GitHub may delay schedules. A reviewed integration repair also runs on
-    # main immediately, so fixing a conflict doesn't wait for the next poll.
+    # GitHub may delay or skip schedules. Reviewed integration repairs also
+    # trigger on main; workflow_dispatch is the fallback for a missing run.
     - cron: '17,47 * * * *'
   workflow_dispatch:
     inputs:
@@ -47,7 +47,7 @@ concurrency:
 jobs:
   discover:
     if: github.repository == 'jawaddepp/PluginCraft' && github.event.repository.visibility == 'public'
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       should_run: ${{ steps.discover.outputs.should_run }}
@@ -135,7 +135,7 @@ jobs:
       vars.PLUGINCRAFT_AUTO_PUBLISH == 'true' &&
       needs.qualify.result == 'success' &&
       (github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
