@@ -1112,6 +1112,105 @@ with tempfile.TemporaryDirectory(prefix="plugincraft-bridge-") as directory:
             command("file.close", {"document": index, "save": "discard"})
         print("Placement returned from the composite result to the original, and stale Apply or misplaced placement changed no tab.")
 
+        # A flat PNG export is not an edit. Before it saves, PhotoCraft 0.24.5 writes the Layer Mask
+        # Display Options into the result: a new content version without a history step. The next
+        # Apply still updates that untouched result, here from a reduced capture whose delivery was
+        # resized. An edit, a Save As, or Undo and Redo after an export keep the result as it is.
+        command("file.new", {"name": "Export Session", "width": 96, "height": 80, "background": "white"})
+        command("layer.new.layer", {"name": "Paint"})
+        fill(blue, (24, 20, 48, 40))
+        command("layer.layerMask.revealAll")
+        export_name = "Export Session — Composite Test (reduced resolution)"
+
+        def near(sample, expected):
+            # The reduced delivery is resized back to the canvas; the centre is inside one colour.
+            pairs = list(zip(map(int, sample.split(",")), map(int, expected.split(",")), strict=True))
+            return all(abs(a - b) <= 1 for a, b in pairs)
+
+        def export_results():
+            state = control(port, token, "ui.inspect")
+            return [(row["index"], row["path"], row["revision"], row["dirty"], opened, content)
+                    for row, opened, content in zip(state["session"]["documents"], state["pluginCraftOpenStamps"],
+                                                    state["pluginCraftContentStamps"], strict=True)
+                    if row["name"] == export_name or row["path"] == "Export Result.psd"]
+
+        def active_result():
+            state = control(port, token, "ui.inspect")
+            active = state["session"]["active"]
+            row = state["session"]["documents"][active]
+            assert row["name"] == export_name and row["path"] is None, row
+            return (active, row["path"], row["revision"], row["dirty"], state["pluginCraftOpenStamps"][active],
+                    state["pluginCraftContentStamps"][active])
+
+        def flat_export(label):
+            before, version = document(), active_result()
+            control(port, token, "app.save", {"path": "Export-" + label + ".png"})
+            assert document() == before, "A flat PNG export changed the result document."
+            after = active_result()
+            assert after[:5] == version[:5], (version, after)
+            return version, after, subprocess.check_output(
+                [runner, "--sample-center", exchange / ("Export-" + label + ".png")], text=True).strip()
+
+        with subprocess.Popen([runner, str(port), token_file, exchange, "--composite-session", sys.argv[1], "1920"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
+            try:
+                assert select.select([run.stdout], [], [], 60)[0], run.stderr.read()
+                export_capture = run.stdout.readline().strip()
+                export_label = run.stdout.readline()
+                assert export_label.startswith("Visible composite|"), (export_label, run.stderr.read())
+                export_inverse = ",".join(str(255 - int(value)) if index < 3 else value
+                                          for index, value in enumerate(export_capture.split(",")))
+                step("apply-invert")
+                applied, exported, sample = flat_export("first")
+                assert near(sample, export_inverse), (sample, export_inverse)
+                # The case this covers: the export made a new content version at the same revision.
+                assert exported[5] != applied[5], (applied, exported)
+                result_layer = document()["activeLayer"]
+                # The panel's workspace continues from its last result, so a second invert restores the capture.
+                step("apply-invert")
+                assert len(export_results()) == 1, export_results()
+                updated = active_result()
+                assert updated[4] == applied[4] and updated[2] > applied[2], (applied, updated)
+                assert document()["activeLayer"] == result_layer, (document(), result_layer)
+                second = flat_export("second")[2]
+                assert near(second, export_capture) and document()["canUndo"], (second, export_capture)
+                command("edit.undo")
+                undone = flat_export("undone")[2]
+                assert near(undone, export_inverse), (undone, export_inverse)
+
+                # An edit after an export: the next Apply creates a new result beside it.
+                command("edit.redo")
+                command("image.adjustments.invert")
+                edited = active_result()
+                step("apply-invert")
+                assert len(export_results()) == 2 and edited in export_results(), export_results()
+
+                # A Save As after an export: the saved result stays as saved.
+                flat_export("before-save-as")
+                control(port, token, "app.save", {"path": "Export Result.psd"})
+                saved = [entry for entry in export_results() if entry[1] == "Export Result.psd"]
+                assert len(saved) == 1 and not saved[0][3], export_results()
+                step("apply-invert")
+                assert len(export_results()) == 3 and saved[0] in export_results(), export_results()
+
+                # Undo and Redo after an export return the same pixels at a later revision.
+                flat_export("before-undo-redo")
+                command("edit.undo")
+                command("edit.redo")
+                redone = active_result()
+                step("apply-invert")
+                assert len(export_results()) == 4 and redone in export_results(), export_results()
+                assert edited in export_results() and saved[0] in export_results(), export_results()
+                run.communicate("quit\n", timeout=30)
+            finally:
+                if run.poll() is None:
+                    run.kill()
+        for index in sorted((entry[0] for entry in export_results()), reverse=True):
+            command("file.close", {"document": index, "save": "discard"})
+        export_original = next(i for i, row in enumerate(session_rows()) if row["name"] == "Export Session")
+        command("file.close", {"document": export_original, "save": "discard"})
+        print("A flat PNG export left the composite result reusable, also from a reduced capture, while an edit, a Save As, or Undo and Redo after an export kept it open beside a new result.")
+
         # Three nested Smart Objects of 4096×4096 noise would need a PSD above the 384 MiB transfer
         # limit. The render-only finish delivers the exact pixels without writing one.
         noise = exchange / "Noise 4096.png"

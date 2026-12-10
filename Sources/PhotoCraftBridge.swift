@@ -161,6 +161,10 @@ struct PhotoCraftBridge {
         // The separate RGB document from the latest composite Apply, as PluginCraft left it.
         private var compositeResult: PhotoCraftTab?
         private var compositeResultLayer: UInt64?
+        // The result's inspected document and a private copy of the pixels delivered into it,
+        // with which `reconfirmedCompositeResult` recognizes a version that only a save created.
+        private var compositeResultDocument: [String: Any]?
+        private var compositeDelivered: URL?
 
         fileprivate init(bridge: PhotoCraftBridge, folder: URL, original: PhotoCraftTab, layerID: UInt64?,
                          processingSize: [Int], region: FilterRegion?, format: FilterDocumentFormat, exactSource: Bool,
@@ -650,7 +654,8 @@ struct PhotoCraftBridge {
                 control.closeScratch(uncommittedResult)
             }
             if let previous = compositeResult, let layer = compositeResultLayer,
-               let reusable = ready.tabs.first(where: { $0.identifiesOriginalVersion(as: previous) && $0.revision == previous.revision && $0.dirty == previous.dirty }) {
+               let reusable = try reconfirmedCompositeResult(previous, layer: layer, keeping: [target],
+                                                             returningTo: workingResult, using: control) {
                 resultTarget = reusable
                 resultTargetLayer = layer
             } else {
@@ -695,7 +700,84 @@ struct PhotoCraftBridge {
             }
             compositeResult = created
             compositeResultLayer = copied
+            compositeResultDocument = after.document
+            let delivered = folder.appendingPathComponent("delivered-result.png")
+            try? FileManager.default.removeItem(at: delivered)
+            compositeDelivered = (try? FileManager.default.copyItem(at: output, to: delivered)) == nil ? nil : delivered
             uncommittedResult = nil
+        }
+
+        /// The previous composite result, when the next Apply may replace its layer: the tab is
+        /// still exactly as PluginCraft left it. Before a save, PhotoCraft 0.24.5 writes the Layer
+        /// Mask Display Options into the document (also for a flat PNG copy): a new content version
+        /// that is not a history step, so its revision and unsaved state stay. Such a version is
+        /// accepted only when no history step, Undo, Redo, selection change or Save As followed
+        /// (same open document, location, revision and unsaved state), PhotoCraft still reports the
+        /// document exactly as it confirmed it after the delivery, and its visible composite equals
+        /// pixel for pixel a PhotoCraft rendering of the pixels delivered into it. Otherwise the
+        /// tab counts as edited and stays open beside a new result. Leaves `working` active again
+        /// whenever it checked a new version. Called with applyLock held.
+        private func reconfirmedCompositeResult(_ previous: PhotoCraftTab, layer: UInt64,
+                                                keeping documents: [PhotoCraftTab], returningTo working: PhotoCraftTab,
+                                                using control: PhotoCraftControl) throws -> PhotoCraftTab? {
+            let current = try control.snapshot()
+            let versions = current.tabs.filter {
+                $0.identifiesSameDocument(as: previous) && $0.revision == previous.revision && $0.dirty == previous.dirty
+            }
+            guard versions.count == 1, let candidate = versions.first else { return nil }
+            if candidate.identifiesOriginalVersion(as: previous) { return candidate }
+            guard previous.openStamp != nil, previous.contentStamp != nil, candidate.contentStamp != nil,
+                  let delivered = compositeDelivered, let confirmedDocument = compositeResultDocument else { return nil }
+            let kept = documents + [working]
+            let changed = BridgeFailure("A PhotoCraft document changed while PluginCraft checked the previous result. Run the filter again.")
+            defer {
+                if let now = try? control.snapshot(), let shown = now.active, shown != working, !now.hasDialog {
+                    _ = try? control.guardedCommand("document.activate", ["document": working.index],
+                                                    documents: kept, active: shown)
+                }
+            }
+            let shown = try current.requireActive()
+            let viewing = shown == candidate ? current :
+                try control.state(after: control.guardedCommand("document.activate", ["document": candidate.index],
+                                                                documents: kept + [candidate], active: shown))
+            guard viewing.active == candidate, viewing.activeLayer == layer, !viewing.hasDialog,
+                  NSDictionary(dictionary: viewing.document).isEqual(to: confirmedDocument) else {
+                return nil
+            }
+            let check = UUID().uuidString
+            let shownFile = folder.appendingPathComponent("result-check-\(check).png")
+            let referenceFile = folder.appendingPathComponent("result-reference-\(check).png")
+            defer {
+                try? FileManager.default.removeItem(at: shownFile)
+                try? FileManager.default.removeItem(at: referenceFile)
+            }
+            try bridge.exportLayer(nil, from: candidate, selected: layer, format: viewing.filterFormat(), size: candidate.size,
+                                   region: nil, to: shownFile, using: control, usesComposite: true)
+            // The reference takes the path the delivery took: the delivered file opened in
+            // PhotoCraft and, for a reduced capture, resized the same way to the result's size.
+            let before = try control.snapshot()
+            let opened = try control.openScratch(delivered, documents: kept + [candidate],
+                                                 active: before.requireActive(), layer: before.activeLayer)
+            let referencePath = opened["path"] as? String ?? delivered.resolvingSymlinksInPath().path
+            var reference: PhotoCraftTab?
+            defer { control.closeScratch(reference) }
+            let state = try control.state(after: opened)
+            if state.active?.path == referencePath { reference = state.active }
+            guard let unsized = reference, unsized.size == processingSize, let referenceLayer = state.activeLayer else {
+                throw BridgeFailure("PhotoCraft could not open the delivered result for comparison.")
+            }
+            let sized = processingSize == candidate.size ? unsized :
+                try control.resizeScratch(unsized, layer: referenceLayer, to: candidate.size)
+            reference = sized
+            try bridge.exportLayer(nil, from: sized, selected: referenceLayer, format: state.filterFormat(), size: candidate.size,
+                                   region: nil, to: referenceFile, using: control, usesComposite: true)
+            let after = try control.snapshot()
+            let checked = after.tabs.filter {
+                $0.identifiesOriginalVersion(as: candidate) && $0.revision == candidate.revision && $0.dirty == candidate.dirty
+            }
+            guard checked.count == 1, kept.allSatisfy(after.tabs.contains) else { throw changed }
+            guard try UXPPixels(input: shownFile).rgba == UXPPixels(input: referenceFile).rgba else { return nil }
+            return checked[0]
         }
     }
 
