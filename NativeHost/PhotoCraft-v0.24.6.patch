@@ -13482,10 +13482,10 @@ index a0e4af0cb4a010b8308e4068f889a4c014c0dd3c..60332a7c997c943e42ba0484d40e0920
  mod multi_channel_dialog_tests {
 diff --git a/crates/ui-egui/src/dialogs/filter_dialog/tilt_controls.rs b/crates/ui-egui/src/dialogs/filter_dialog/tilt_controls.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..133a90c2598a7b7b05a195e2b9d563c9abf65606
+index 0000000000000000000000000000000000000000..3968561f0b238fd25149417e546f102b4ccc8052
 --- /dev/null
 +++ b/crates/ui-egui/src/dialogs/filter_dialog/tilt_controls.rs
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,76 @@
 +//! Canvas-first Tilt-Shift controls, using the app's native form widgets and theme.
 +//!
 +//! The public Blur Gallery guide describes controls beside a live image preview:
@@ -13552,19 +13552,22 @@ index 0000000000000000000000000000000000000000..133a90c2598a7b7b05a195e2b9d563c9
 +    let room = egui::Rect::from_min_max(egui::pos2(screen.left() + inset, top), screen.max - egui::vec2(inset, inset));
 +    // The dialog minimum is the body width. Include the frame's padding when placing it.
 +    let width = (tokens.size.dialog.least + 2.0 * tokens.space.pad.dialog).min(room.width().max(1.0));
++    // ContentCapped measures against the whole viewport, before the placed layer is bounded.
++    // Give it only the height below the canvas header so the body scrolls above a visible footer.
++    let height_share = (room.height() / screen.height().max(1.0)).clamp(0.0, 1.0);
 +    dialog.backdrop(Backdrop::None).overlay(move |overlay| {
 +        let mut overlay =
-+            overlay.fit(OverlayFit::ContentCapped(ViewportShare::new(1.0, 1.0))).placed_at(egui::pos2(room.right() - width, room.top())).bounds(room);
++            overlay.fit(OverlayFit::ContentCapped(ViewportShare::new(1.0, height_share))).placed_at(egui::pos2(room.right() - width, room.top())).bounds(room);
 +        overlay.movable = false;
 +        overlay
 +    })
 +}
 diff --git a/crates/ui-egui/src/dialogs/filter_dialog/tilt_distortion_tests.rs b/crates/ui-egui/src/dialogs/filter_dialog/tilt_distortion_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ce0324b14d7135a2bfc17f2b6a6c99eaf7f72a85
+index 0000000000000000000000000000000000000000..d789bd69b840960af2fecfb613053244be720ab5
 --- /dev/null
 +++ b/crates/ui-egui/src/dialogs/filter_dialog/tilt_distortion_tests.rs
-@@ -0,0 +1,314 @@
+@@ -0,0 +1,333 @@
 +//! Native control input, preview isolation and commit/cancel of our Tilt-Shift extension.
 +//! All pixels come from this original procedural highlight grid.
 +
@@ -13712,29 +13715,48 @@ index 0000000000000000000000000000000000000000..ce0324b14d7135a2bfc17f2b6a6c99ea
 +#[test]
 +fn tilt_distortion_controls_fit_laptop_and_desktop_in_both_themes() {
 +    for (name, size, light, scale) in [
-+        ("small-dark", egui::vec2(1024.0, 640.0), false, 1.0),
-+        ("laptop-dark", egui::vec2(1280.0, 720.0), false, 1.0),
-+        ("laptop-light", egui::vec2(1280.0, 720.0), true, 1.0),
-+        ("laptop-125", egui::vec2(1280.0, 720.0), false, 1.25),
-+        ("laptop-200", egui::vec2(1280.0, 720.0), false, 2.0),
-+        ("desktop-dark", egui::vec2(1920.0, 1080.0), false, 1.0),
++        ("small-dark", egui::vec2(1024.0, 640.0), false, "100"),
++        ("laptop-dark", egui::vec2(1280.0, 720.0), false, "100"),
++        ("laptop-light", egui::vec2(1280.0, 720.0), true, "100"),
++        ("laptop-125", egui::vec2(1280.0, 720.0), false, "125"),
++        ("laptop-200", egui::vec2(1280.0, 720.0), false, "200"),
++        ("desktop-dark", egui::vec2(1920.0, 1080.0), false, "100"),
 +    ] {
 +        let (mut h, _) = open_document(size, light, 640, 400);
-+        h.ctx.set_zoom_factor(scale);
++        h.state_mut().run("prefs.set", json!({"path": "interface.uiScale", "value": scale})).unwrap();
++        let expected_zoom = scale.parse::<f32>().unwrap() / 100.0;
++        // Harness sizes are logical points; keep the same physical laptop window as its UI grows.
++        h.set_size(size / expected_zoom);
 +        h.run_steps(5);
++        assert!((h.ctx.zoom_factor() - expected_zoom).abs() < 0.001, "{name}: the app applies its interface scale");
 +        let viewport = h.ctx.content_rect();
-+        let mut tree = Vec::new();
-+        for (role, label) in [(Role::Slider, "Distortion"), (Role::SpinButton, "Distortion"), (Role::CheckBox, "Symmetric Distortion"), (Role::Button, "OK")] {
-+            let node = h.query_all_by_role(role).find(|node| node.accesskit_node().label().is_some_and(|s| s.starts_with(label))).expect(label);
-+            let bounds = node.rect();
-+            assert!(viewport.contains_rect(bounds), "{name}: {label} is in the window: {bounds:?}");
-+            tree.push(format!("{role:?} {label} {bounds:?}"));
-+        }
++        assert!(
++            (viewport.width() * expected_zoom - size.x).abs() < 1.0 && (viewport.height() * expected_zoom - size.y).abs() < 1.0,
++            "{name}: the physical window size stays fixed while the interface scales"
++        );
++        let footer = h.get_by_role_and_label(Role::Button, "OK").rect();
++        let controls = [(Role::Slider, "Distortion"), (Role::SpinButton, "Distortion"), (Role::CheckBox, "Symmetric Distortion"), (Role::Button, "OK")].map(
++            |(role, label)| {
++                let node = h.query_all_by_role(role).find(|node| node.accesskit_node().label().is_some_and(|s| s.starts_with(label))).expect(label);
++                (role, label, node.rect())
++            },
++        );
 +        if let Some(folder) = std::env::var_os("PHOTOCRAFT_TILT_DISTORTION_SNAPSHOTS") {
 +            let folder = std::path::Path::new(&folder);
 +            std::fs::create_dir_all(folder).unwrap();
-+            h.render().unwrap().save(folder.join(format!("{name}.png"))).unwrap();
++            let image = h.render().unwrap();
++            image.save(folder.join(format!("{name}.png"))).unwrap();
++            let tree = std::iter::once(format!("zoom={} viewport={viewport:?}", h.ctx.zoom_factor()))
++                .chain(controls.iter().map(|(role, label, bounds)| format!("{role:?} {label} {bounds:?}")))
++                .collect::<Vec<_>>();
 +            std::fs::write(folder.join(format!("{name}-accessibility.txt")), tree.join("\n")).unwrap();
++            assert_eq!([image.width(), image.height()], [size.x as u32, size.y as u32], "{name}: rendered at the same physical laptop size");
++        }
++        for (role, label, bounds) in controls {
++            assert!(viewport.contains_rect(bounds), "{name}: {label} is in the window: {bounds:?}");
++            if role != Role::Button {
++                assert!(bounds.bottom() < footer.top(), "{name}: {label} is visible above the footer, not clipped beneath it: {bounds:?}, footer {footer:?}");
++            }
 +        }
 +    }
 +}
