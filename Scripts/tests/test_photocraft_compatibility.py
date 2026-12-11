@@ -385,6 +385,37 @@ class CompatibilityTests(unittest.TestCase):
         with self.assertRaisesRegex(compatibility.QualificationError, "Tilt-Shift distortion gates"):
             compatibility.publication_files(output, commit)
 
+    def test_compact_tilt_controls_require_the_canvas_keyboard_and_native_dock_cases(self):
+        log = self.root / "compact-tilt.log"
+        _, old_names = compatibility.TILT_DISTORTION_TESTS["tilt-distortion-ui"]
+        old = "".join(f"test {name} ... ok\n" for name in old_names)
+        log.write_text(old + "test result: ok. 3 passed; 0 failed; 0 ignored;\n")
+        self.assertEqual(compatibility.tilt_distortion_test_count(log, "tilt-distortion-ui"), 3)
+        with self.assertRaises(compatibility.QualificationError):
+            compatibility.tilt_distortion_test_count(log, "tilt-distortion-ui", compact_controls=True)
+        passing = old + "".join(f"test {name} ... ok\n" for name in compatibility.TILT_CONTROL_UI_TESTS)
+        passing += "test result: ok. 6 passed; 0 failed; 0 ignored;\n"
+        log.write_text(passing)
+        self.assertEqual(compatibility.tilt_distortion_test_count(log, "tilt-distortion-ui", compact_controls=True), 6)
+        for name in compatibility.TILT_CONTROL_UI_TESTS:
+            log.write_text(passing.replace(f"test {name} ... ok\n", ""))
+            with self.assertRaises(compatibility.QualificationError):
+                compatibility.tilt_distortion_test_count(log, "tilt-distortion-ui", compact_controls=True)
+
+    def test_compact_controls_publication_keeps_the_older_payload_contract(self):
+        self.assertFalse(compatibility.requires_tilt_controls({"version": "0.24.5", "pluginVersion": "0.4.23"}))
+        self.assertFalse(compatibility.requires_tilt_controls({"version": "0.24.6", "pluginVersion": "0.4.22"}))
+        self.assertTrue(compatibility.requires_tilt_controls({"version": "0.24.6", "pluginVersion": "0.4.23"}))
+        output, report, commit = self.publication_fixture("0.24.6", "0.4.23")
+        report["passedGates"] = sorted(compatibility.REQUIRED_GATES | set(compatibility.TILT_DISTORTION_TESTS) | {"tilt-distortion-test-count"})
+        report["tiltDistortionTestCounts"] = {group: minimum for group, (minimum, _) in compatibility.TILT_DISTORTION_TESTS.items()}
+        self.write_report(output, report)
+        with self.assertRaisesRegex(compatibility.QualificationError, "compact Tilt-Shift controls"):
+            compatibility.publication_files(output, commit)
+        report["tiltDistortionTestCounts"]["tilt-distortion-ui"] = 6
+        self.write_report(output, report)
+        compatibility.publication_files(output, commit)
+
     def publication_context(self, service, commit):
         from contextlib import ExitStack
         stack = ExitStack()

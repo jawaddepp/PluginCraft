@@ -4,7 +4,7 @@ PluginCraft runs supported Photoshop UXP commands and HTML panels directly from 
 
 ## Quick start on macOS
 
-1. Download `PluginCraft-v0.4.22-Patcher-arm64.zip` from the [latest PluginCraft release](https://github.com/jawaddepp/PluginCraft/releases/latest). Unzip it on an Apple silicon Mac with macOS 13 or newer. Keep this patcher: it can find compatible support for other official PhotoCraft versions automatically.
+1. Download `PluginCraft-v0.4.23-Patcher-arm64.zip` from the [latest PluginCraft release](https://github.com/jawaddepp/PluginCraft/releases/latest). Unzip it on an Apple silicon Mac with macOS 13 or newer. Keep this patcher: it can find compatible support for other official PhotoCraft versions automatically.
 2. Save your work and quit **PhotoCraft**. Open **PhotoCraft PluginCraft Patcher** and click **Apply Patch**. It detects the exact installed build and uses its bundled support or downloads a matching verified package from PluginCraft's GitHub releases. You can cancel preparation before patching begins. The default target is `/Applications/PhotoCraft.app`; use **Choose App…** for another copy in a folder you can write to.
 3. Open **PhotoCraft** at its usual location. Its icon, bundle ID, and settings are preserved. If **Allow Agent Control** is disabled in PhotoCraft under **Preferences → Integrations**, enable it and relaunch PhotoCraft to use PluginCraft.
 
@@ -16,7 +16,7 @@ To update PluginCraft on the same PhotoCraft version, quit PhotoCraft and open t
 
 If you've already updated PhotoCraft itself, quit it and open the same patcher. It looks for support matching the new version and executable fingerprint. Each PhotoCraft version has its own backup folder, preserving earlier backups. If support has not passed qualification yet, the patcher explains this and leaves the app unchanged. The small universal download retrieves support online. Larger version-labelled downloads bundle one payload for offline installation and can fetch support for other versions through the same interface.
 
-The v0.4.22 offline package adds Tilt-Shift distortion and includes laptop panel expansion and native color-preview rollback for PhotoCraft **0.24.5**. On earlier PhotoCraft versions, the universal patcher retrieves their latest separately qualified package, which may have an earlier PluginCraft version. See the release's `VERIFICATION.md` for the completed checks and remaining limits.
+The v0.4.23 offline package adds compact Tilt-Shift controls beside the live canvas and includes distortion, laptop panel expansion and native color-preview rollback for PhotoCraft **0.24.6**. On earlier PhotoCraft versions, the universal patcher retrieves their latest separately qualified package, which may have an earlier PluginCraft version. See the release's `VERIFICATION.md` for the completed checks and remaining limits.
 
 Compatibility releases are prepared automatically. The workflow is scheduled to check for a new stable PhotoCraft release every half hour, but GitHub can delay or skip runs for hours. A reviewed integration repair on `main` also triggers qualification; a manual dispatch can start it if GitHub misses the trigger. Discovery and publication use Linux runners, while the native qualification runs on a Mac. The workflow ports the reviewed integration onto the new official source, builds it, and requires automated worker, bridge, dock-layout, installer recovery, signature, and package checks before publication. Source conflicts require a reviewed port; conflicts or failed checks stop publication. Failed build gates are named in the run summary, with conflict paths and a diff in the diagnostics artifact; other validation failures appear in the job log. A qualified payload is still required for each exact build; the universal interface does not guarantee compatibility with an unreleased version.
 
@@ -24,9 +24,9 @@ Terminal, Xcode, and Rust are unnecessary for the graphical patcher. The patcher
 
 ### Tilt-Shift distortion
 
-In PhotoCraft 0.24.5, choose **Filter → Blur Gallery → Tilt-Shift**. **Distortion** ranges from −100% to +100%: positive values add radial zoom streaks around the pin, and negative values add curved streaks. Zero preserves the original blur. **Symmetric Distortion** applies the effect on both sides of the focus band. When it is off, the lower side is affected; at +90° it is the right side and at −90° it is the left. PhotoCraft wraps the band angle at vertical, which switches that one-sided zone.
+In PhotoCraft 0.24.6, choose **Filter → Blur Gallery → Tilt-Shift**. **Distortion** ranges from −100% to +100%: positive values add radial zoom streaks around the pin, and negative values add curved streaks. Zero preserves the original blur. **Symmetric Distortion** applies the effect on both sides of the focus band. When it is off, the lower side is affected; at +90° it is the right side and at −90° it is the left. PhotoCraft wraps the band angle at vertical, which switches that one-sided zone.
 
-Both controls work with Preview, Cancel, Undo/Redo and Smart Filters saved in native `.pcraft` projects. On a short window, scroll the dialog body to reach its lower controls; Preview, Cancel and OK stay in the footer. This is PhotoCraft's independently designed distortion renderer, following the signed zoom/spin control convention. It does not claim Photoshop pixel parity.
+The compact control panel stays at the right edge, leaving the live canvas and band handles visible. Blur appears once; **Band position** expands the precise geometry fields when needed. Preview, Cancel and OK stay in the footer. An open native plug-in panel temporarily yields its space while Tilt-Shift is open and returns afterwards without reloading its page. Both distortion controls work with Preview, Cancel, Undo/Redo and Smart Filters saved in native `.pcraft` projects. On very short windows the body scrolls while the footer stays available. The separately qualified PhotoCraft 0.24.5 package retains the earlier control layout. This is PhotoCraft's independently designed distortion renderer, following the signed zoom/spin control convention. It does not claim Photoshop pixel parity.
 
 ### Export for social media and the web
 
@@ -58,7 +58,7 @@ The exporter uses PhotoCraft's native PNG, JPEG and WebP encoders. It does not r
 3. Build and launch. The first build needs internet access and can take several minutes.
 
    ```sh
-   ./install-native.sh --version 0.24.5
+   ./install-native.sh --version 0.24.6
    open "$HOME/Applications/PhotoCraft with PluginCraft.app"
    ```
 
@@ -77,9 +77,9 @@ For automatic subject selection on an opaque image, Rim Light uses Apple Vision 
 
 ### Check source-build compatibility
 
-Run `./install-native.sh --check` to compare your official PhotoCraft version with the bundled source patches. Pass `--app "/path/to/PhotoCraft.app"` to check a different official copy. The source registry pins PhotoCraft 0.23.1, 0.24.1, 0.24.2, 0.24.3, 0.24.4, and 0.24.5 to immutable upstream commits and patch hashes. The graphical patcher also searches published compatibility releases.
+Run `./install-native.sh --check` to compare your official PhotoCraft version with the bundled source patches. Pass `--app "/path/to/PhotoCraft.app"` to check a different official copy. The source registry pins PhotoCraft 0.23.1, 0.24.1, 0.24.2, 0.24.3, 0.24.4, 0.24.5, and 0.24.6 to immutable upstream commits and patch hashes. The graphical patcher also searches published compatibility releases.
 
-Native workspace checkpoints are included in the 0.24.3, 0.24.4, and 0.24.5 source integrations. The older source baselines retain the conservative refusal when a discarded preview contains native edits.
+Native workspace checkpoints are included in the 0.24.3, 0.24.4, 0.24.5, and 0.24.6 source integrations. The older source baselines retain the conservative refusal when a discarded preview contains native edits.
 
 The 0.24.3 source integration also restores the canvas pins for Field, Iris, Spin and Tilt-Shift Blur. Enable **View → Show → Edit Pins** to show them; dragging a pin or its handles updates the dialog's geometry fields. Pins belong to the active document's primary canvas. This backports [PhotoCraft's upstream repair #21940](https://github.com/storytold/photocraft/pull/21940) by Dan (Bobderto) and David Mann. Path Blur controls are outside this repair. PhotoCraft 0.24.4 and later include the repair upstream; their PluginCraft patches preserve the official canvas-pin implementation.
 
@@ -88,10 +88,10 @@ To update a separate source-built app, save your work, quit **PhotoCraft with Pl
 ### Build from a local PhotoCraft checkout
 
 ```sh
-git clone --depth 1 --branch v0.24.5 https://github.com/storytold/photocraft.git ../PhotoCraft-PluginCraft &&
-test "$(git -C ../PhotoCraft-PluginCraft rev-parse HEAD)" = 3100335c5cfefc2d65fec2e79287c6502938aef9 &&
-git -C ../PhotoCraft-PluginCraft apply --check --unidiff-zero "$PWD/NativeHost/PhotoCraft-v0.24.5.patch" &&
-git -C ../PhotoCraft-PluginCraft apply --unidiff-zero "$PWD/NativeHost/PhotoCraft-v0.24.5.patch" &&
+git clone --depth 1 --branch v0.24.6 https://github.com/storytold/photocraft.git ../PhotoCraft-PluginCraft &&
+test "$(git -C ../PhotoCraft-PluginCraft rev-parse HEAD)" = 3d66f4ef4448acd3ff969884df052d4b8cacf2f7 &&
+git -C ../PhotoCraft-PluginCraft apply --check --unidiff-zero "$PWD/NativeHost/PhotoCraft-v0.24.6.patch" &&
+git -C ../PhotoCraft-PluginCraft apply --unidiff-zero "$PWD/NativeHost/PhotoCraft-v0.24.6.patch" &&
 ./build-native.sh ../PhotoCraft-PluginCraft &&
 open '.build/PhotoCraft with PluginCraft.app'
 ```

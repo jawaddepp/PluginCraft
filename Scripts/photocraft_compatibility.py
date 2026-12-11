@@ -75,13 +75,25 @@ TILT_DISTORTION_TESTS = {
     )),
 }
 
+TILT_CONTROL_UI_TESTS = (
+    "dialogs::filter_dialog::tilt_distortion_tests::tilt_distortion_side_panel_leaves_the_canvas_clear_and_band_fields_folded",
+    "dialogs::filter_dialog::tilt_distortion_tests::tilt_distortion_band_position_is_keyboard_reachable_and_keeps_its_edits",
+    "dialogs::filter_dialog::tilt_distortion_tests::tilt_distortion_native_panel_yields_to_the_workspace_and_returns_after_cancel",
+)
+
 
 def requires_tilt_distortion(candidate: dict) -> bool:
     return version_key(candidate["version"]) >= (0, 24, 5) and version_key(candidate["pluginVersion"]) >= (0, 4, 22)
 
 
-def tilt_distortion_test_count(log: Path, group: str) -> int:
+def requires_tilt_controls(candidate: dict) -> bool:
+    return version_key(candidate["version"]) >= (0, 24, 6) and version_key(candidate["pluginVersion"]) >= (0, 4, 23)
+
+
+def tilt_distortion_test_count(log: Path, group: str, *, compact_controls: bool = False) -> int:
     minimum, names = TILT_DISTORTION_TESTS[group]
+    if compact_controls and group == "tilt-distortion-ui":
+        minimum, names = max(minimum, 6), names + TILT_CONTROL_UI_TESTS
     text = log.read_text()
     results = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", text)
     require(len(results) == 1 and int(results[0][0]) >= minimum and results[0][1:] == ("0", "0"),
@@ -728,7 +740,8 @@ def qualify(root: Path, candidate_path: Path, work: Path, output: Path) -> dict:
         ):
             gates.run(name, ["cargo", "test", "--locked", "--release", "-p", package, *features,
                              "--lib", test_filter, "--", "--test-threads=1"], cwd=engine, env=env)
-            tilt_counts[name] = tilt_distortion_test_count(gates.logs / (name + ".log"), name)
+            tilt_counts[name] = tilt_distortion_test_count(gates.logs / (name + ".log"), name,
+                                                          compact_controls=requires_tilt_controls(candidate))
         gates.passed.append("tilt-distortion-test-count")
     gates.run("ccx-smoke", [root / "Tests/CCXSmoke.sh"], cwd=root, env=env)
     gates.run("uxp-smoke", [root / "Tests/UXPSmoke.sh"], cwd=root, env=env)
@@ -819,6 +832,8 @@ def publication_files(output: Path, expected_commit: str) -> tuple[dict, list[Pa
                 and all(type(counts.get(group)) is int and counts[group] >= minimum
                         for group, (minimum, _) in TILT_DISTORTION_TESTS.items()),
                 "The required Tilt-Shift distortion gates did not all complete.")
+        if requires_tilt_controls(candidate):
+            require(counts["tilt-distortion-ui"] >= 6, "The compact Tilt-Shift controls were not qualified.")
     names = set()
     for artifact in report["artifacts"]:
         name = artifact["name"]

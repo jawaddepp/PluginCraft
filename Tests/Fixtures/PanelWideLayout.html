@@ -1,7 +1,8 @@
 <!doctype html>
 <!-- Original PluginCraft test fixture for Tests/EditorPanelDockLayout.sh, written for this repository.
      It contains no third-party panel source, styles or assets. Like a filter panel that needs its wide
-     layout, it shows a preview beside its controls only when its CSS viewport is at least 720px wide. -->
+     layout, it shows a preview beside its controls only when its CSS viewport is at least 720px wide.
+     Its preset name field holds an unsaved draft that a reload or a new page would lose. -->
 <meta charset="utf-8">
 <title>Wide panel layout fixture</title>
 <style>
@@ -28,6 +29,7 @@
         <p id="narrow">Use the wide layout to see the preview.</p>
         <label>Strength <input id="strength" type="range" min="0" max="100" value="40"></label>
         <label>Radius <input id="radius" type="range" min="1" max="64" value="8"></label>
+        <label>Preset name <input id="draft" type="text" autocomplete="off" spellcheck="false"></label>
         <label><span><input id="mono" type="checkbox"> Monochrome</span></label>
         <button id="apply">Apply</button>
     </section>
@@ -35,6 +37,14 @@
 <script>
     globalThis.fixtureLoads = (globalThis.fixtureLoads || 0) + 1;
     globalThis.pointerTargets = [];
+    // A token for this one document: a reload or a new page gets another.
+    globalThis.pageToken = `${Date.now()}-${Math.random()}`;
+    globalThis.draftKeys = [];
+    globalThis.draftFocus = [];
+    const draft = document.getElementById("draft");
+    draft.addEventListener("keydown", event => draftKeys.push(event.key));
+    draft.addEventListener("focus", () => draftFocus.push("focus"));
+    draft.addEventListener("blur", () => draftFocus.push("blur"));
     document.addEventListener("pointerdown", event => pointerTargets.push(event.target.id || event.target.tagName));
     document.getElementById("apply").addEventListener("click", () => pointerTargets.push("apply-click"));
     function shown(element) {
@@ -44,7 +54,7 @@
         return hit === element || element.contains(hit);
     }
     function reach() {
-        const ids = ["strength", "radius", "mono", "apply"];
+        const ids = ["strength", "radius", "draft", "mono", "apply"];
         const apply = document.getElementById("apply").getBoundingClientRect();
         return JSON.stringify({
             innerWidth, innerHeight, loads: fixtureLoads, pointerTargets,
@@ -52,6 +62,8 @@
             controls: ids.every(id => shown(document.getElementById(id))),
             strength: document.getElementById("strength").value,
             mono: document.getElementById("mono").checked,
+            token: pageToken, draft: draft.value, draftKeys, draftFocus,
+            active: document.activeElement ? document.activeElement.id || document.activeElement.tagName : null,
             apply: [apply.left + apply.width / 2, apply.top + apply.height / 2],
         });
     }

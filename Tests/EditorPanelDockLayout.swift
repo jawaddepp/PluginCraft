@@ -15,10 +15,11 @@ import WebKit
 
 func near(_ a: CGFloat, _ b: CGFloat, _ tolerance: CGFloat = 1) -> Bool { abs(a - b) <= tolerance }
 
-/// The editor: chrome on the left, a canvas, and room on the right. It counts the mouse presses it gets.
+/// The editor: chrome on the left, a canvas, and room on the right. It counts the mouse presses and key presses it gets.
 @MainActor final class EditorView: NSView {
     let flippedView: Bool
     var presses: [CGPoint] = []
+    var keys: [UInt16] = []
     init(size: CGSize, flipped: Bool) {
         flippedView = flipped
         super.init(frame: CGRect(origin: .zero, size: size))
@@ -29,6 +30,7 @@ func near(_ a: CGFloat, _ b: CGFloat, _ tolerance: CGFloat = 1) -> Bool { abs(a 
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) { presses.append(convert(event.locationInWindow, from: nil)) }
+    override func keyDown(with event: NSEvent) { keys.append(event.keyCode) }
     override func draw(_ dirtyRect: NSRect) {
         NSColor(white: 0.16, alpha: 1).setFill()
         bounds.fill()
@@ -53,7 +55,9 @@ final class KeyWindow: NSWindow {
 /// against the values of the editor's own tests: it keeps 40% of the window (at least 420 points) for
 /// the canvas beside the editor's chrome, and gives a wide request the compact width while the wide
 /// layout does not fit beside the canvas. It publishes the dock's rectangle in the editor's interface
-/// points, top-left origin, below a 30 point bar and above a 22 point status bar.
+/// points, top-left origin, below a 30 point bar and above a 22 point status bar. Like the editor's frame
+/// (crates/ui-egui/src/app/frame.rs), it shows the dock only while `visible`: it is false while the editor's
+/// own Tilt-Shift controls are open, and the editor then removes the rectangle file and keeps the request.
 @MainActor final class FakeEditorDock {
     let request: URL
     let rect: URL
@@ -62,6 +66,7 @@ final class KeyWindow: NSWindow {
     var zoom: CGFloat
     /// Interface points between the dock's right edge and the editor's right edge.
     var rightInset: CGFloat
+    var visible = true
     private(set) var published: (x: CGFloat, width: CGFloat, limit: CGFloat)?
 
     init(request: URL, rect: URL, editor: NSView, chrome: CGFloat, zoom: CGFloat, rightInset: CGFloat) {
@@ -94,7 +99,7 @@ final class KeyWindow: NSWindow {
     func step() {
         let viewport = CGSize(width: editor.bounds.width / zoom, height: editor.bounds.height / zoom)
         let usable = viewport.width - rightInset
-        guard requested > 0, let (width, limit) = Self.allocation(available: usable, chrome: chrome, requested: requested, zoom: zoom) else {
+        guard visible, requested > 0, let (width, limit) = Self.allocation(available: usable, chrome: chrome, requested: requested, zoom: zoom) else {
             published = nil
             try? FileManager.default.removeItem(at: rect)
             return
@@ -252,6 +257,19 @@ struct Scenario {
         pump()
     }
 
+    /// A real key press and release, typed into the window as AppKit delivers it to the window's first responder.
+    func press(_ characters: String, _ code: UInt16) {
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+            let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                         windowNumber: window.windowNumber, context: nil, characters: characters,
+                                         charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)!
+            window.sendEvent(event)
+        }
+        pump()
+    }
+
+    var webHasKeys: Bool { (window.firstResponder as? NSView).map { $0 === web || $0.isDescendant(of: web) } == true }
+
     func resizeWindow(_ size: CGSize) {
         window.setContentSize(size)
         check(editor.bounds.size == size, "the editor view did not follow the window to \(size)")
@@ -284,7 +302,7 @@ struct Scenario {
         guard let rep = editor.bitmapImageRepForCachingDisplay(in: editor.bounds) else { fail("no capture bitmap") }
         editor.cacheDisplay(in: editor.bounds, to: rep)
         let box = Box<NSImage>()
-        if !web.isHidden {
+        if !web.isHiddenOrHasHiddenAncestor {
             web.takeSnapshot(with: nil) { image, _ in
                 box.value = image
                 box.done = true
@@ -543,6 +561,109 @@ struct Scenario {
     h.window.close()
 }
 
+/// The editor's own Tilt-Shift controls: while they are open the editor withdraws the dock's rectangle
+/// (crates/ui-egui/src/app/frame.rs shows the dock only while `!tilt_controls_open`) and publishes the same
+/// one again when Cancel or OK closes them. The panel's page has an unsaved draft and the keys: once the
+/// dock's own frame timer finds no rectangle, the dock must hide and give the keys to the editor's view (the
+/// modal's Escape or Return goes there, not into the hidden page), and once the rectangle is back it must show
+/// the same page with its draft, without a reload, a new page or a close, and leave the keys out of the page.
+@MainActor func tiltShiftHandoff(_ h: Harness, _ s: Scenario, wide: Bool) throws {
+    try h.open(s)
+    let name = "\(s.name)-\(wide ? "wide" : "compact")"
+    if wide {
+        guard let button = h.button("Use wide panel layout"), button.isEnabled else { fail("\(name): the wide layout button is disabled") }
+        button.performClick(nil)
+        h.settle()
+        guard let reserved = h.engine.nativeDock else { fail("\(name): the editor shows no dock") }
+        check(h.dock.frame.width >= 744 && h.dock.frame.width > reserved.width + 300 && h.editor.bounds.contains(h.dock.frame),
+              "\(name): the wide layout does not lie over the editor: \(h.dock.frame), reserved \(reserved)")
+        h.checkWidePage(name)
+    } else {
+        guard let reserved = h.engine.nativeDock else { fail("\(name): the editor shows no dock") }
+        check(near(h.dock.frame.minX, reserved.minX) && near(h.dock.frame.width, reserved.width) && reserved.width < 744,
+              "\(name): the compact dock \(h.dock.frame) is not the editor's \(reserved)")
+    }
+    let rectFile = h.engine.rect
+    let request = h.engine.requested
+    check(request == (wide ? 960 : 360), "\(name): the dock requested \(request)")
+    h.runJS("document.getElementById('strength').value = 61; 0")
+    let first = h.page()
+    guard let token = first["token"] as? String, !token.isEmpty else { fail("\(name): the page has no document token: \(first)") }
+    var draft = ""
+    for (cycle, (label, modalKey, modalCode, typed, typedCode)) in [("Cancel", "\u{1b}", UInt16(53), "a", UInt16(0)),
+                                                                     ("OK", "\r", UInt16(36), "b", UInt16(11))].enumerated() {
+        let step = "\(name) \(label)"
+        // The user is typing an unsaved draft into the page's field: real key presses through the window.
+        h.window.makeFirstResponder(h.web)
+        h.runJS("document.getElementById('draft').focus(); 0")
+        check(h.webHasKeys, "\(step): the page did not take the keys: \(String(describing: h.window.firstResponder))")
+        h.press(typed, typedCode)
+        draft += typed
+        h.wait("\(step): the typed draft \(draft) to reach the page's field", limit: 5) { h.page()["draft"] as? String == draft }
+        let before = h.page()
+        check(before["active"] as? String == "draft" && h.webHasKeys, "\(step): the draft field does not have the keys: \(before)")
+        let frame = h.dock.frame
+        let visibility = h.visibility
+        let editorKeys = h.editor.keys
+        let pageKeys = before["draftKeys"] as? [String] ?? []
+        check(pageKeys.count == cycle + 1, "\(step): the page saw keys \(pageKeys)")
+
+        // The editor opens its Tilt-Shift controls: it removes the rectangle and keeps the dock's request.
+        h.engine.visible = false
+        h.pump()
+        check(!FileManager.default.fileExists(atPath: rectFile.path) && h.engine.requested == request,
+              "\(step): the editor did not withdraw only the rectangle")
+        h.wait("\(step): the dock's frame timer to hide the dock without the editor's rectangle", limit: 2) { h.dock.isHidden }
+        check(h.window.firstResponder === h.editor,
+              "\(step): the hidden dock kept the keys in \(String(describing: h.window.firstResponder)), not the editor's view")
+        check(h.web.isHiddenOrHasHiddenAncestor && h.dock.superview === h.editor && h.closes == 0,
+              "\(step): the hidden dock left the page in sight, detached or closed")
+        check(h.visibility == visibility + [false], "\(step): hiding gave visibility \(h.visibility)")
+        let hidden = h.page()
+        check(hidden["token"] as? String == token && hidden["draft"] as? String == draft && hidden["loads"] as? Int == 1,
+              "\(step): the hidden page lost its draft or was replaced: \(hidden)")
+        // The modal's key goes to the editor's view, and a click where the panel was reaches the canvas.
+        h.press(modalKey, modalCode)
+        check(h.editor.keys == editorKeys + [modalCode], "\(step): the editor got keys \(h.editor.keys), not its \(label) key \(modalCode)")
+        let presses = h.editor.presses.count
+        h.click(editorPoint: CGPoint(x: frame.midX, y: frame.midY))
+        check(h.editor.presses.count == presses + 1, "\(step): a click where the hidden dock was did not reach the editor")
+        let afterKey = h.page()
+        check(afterKey["draft"] as? String == draft && afterKey["draftKeys"] as? [String] ?? [] == pageKeys,
+              "\(step): the editor's \(label) key reached the hidden page: \(afterKey)")
+        h.capture("\(name)-\(cycle + 1)-\(label.lowercased())-tilt-shift-open")
+
+        // Cancel or OK closes the controls: the editor publishes the same rectangle again.
+        h.engine.visible = true
+        h.wait("\(step): the dock to show again with the editor's rectangle", limit: 2) { !h.dock.isHidden }
+        h.settle()
+        check(near(h.dock.frame.minX, frame.minX) && near(h.dock.frame.minY, frame.minY) && near(h.dock.frame.width, frame.width)
+              && near(h.dock.frame.height, frame.height), "\(step): the dock came back at \(h.dock.frame), not \(frame)")
+        check(h.engine.requested == request && h.visibility == visibility + [false, true],
+              "\(step): showing again requested \(h.engine.requested) with visibility \(h.visibility)")
+        let after = h.page()
+        check(after["token"] as? String == token && after["draft"] as? String == draft && after["strength"] as? String == "61"
+              && after["loads"] as? Int == 1 && after["draftKeys"] as? [String] ?? [] == pageKeys,
+              "\(step): the page came back changed or replaced: \(after)")
+        check(h.navigations.finished == 1 && h.firstLayouts == 1 && h.closes == 0,
+              "\(step): the page navigated \(h.navigations.finished) times, laid out first \(h.firstLayouts) times or closed \(h.closes) times")
+        if wide {
+            // Over the editor, the dock keeps a visible way back to compact focused (as when the overlay first opens), not the page.
+            check(h.window.firstResponder === h.button("Use compact panel layout"),
+                  "\(step): the returning wide overlay left the keys in \(String(describing: h.window.firstResponder))")
+            h.checkWidePage("\(step) shown again")
+            h.checkInside("\(step) shown again")
+        } else {
+            check(h.window.firstResponder === h.editor,
+                  "\(step): the returning compact dock took the keys from the editor: \(String(describing: h.window.firstResponder))")
+        }
+        h.capture("\(name)-\(cycle + 1)-\(label.lowercased())-shown-again")
+    }
+    h.button("Close PluginCraft panel")?.performClick(nil)
+    check(h.closes == 1 && h.dock.superview == nil, "\(name): closing called the host \(h.closes) times")
+    h.window.close()
+}
+
 /// A desktop window keeps the ordinary docked wide layout: the dock is the editor's rectangle.
 @MainActor func desktop(_ h: Harness, _ s: Scenario) throws {
     try h.open(s)
@@ -604,11 +725,14 @@ struct Scenario {
     try windowResize(h, Scenario(name: "resize-1280x720", size: CGSize(width: 1280, height: 720), zoom: 1, flipped: false))
     try windowResize(h, Scenario(name: "resize-1000x700-no-chrome", size: CGSize(width: 1000, height: 700), zoom: 1, flipped: true,
                                  chrome: 0, smallWidth: 700))
+    try tiltShiftHandoff(h, Scenario(name: "tiltshift-1280x720", size: CGSize(width: 1280, height: 720), zoom: 1, flipped: false), wide: false)
+    try tiltShiftHandoff(h, Scenario(name: "tiltshift-1440x900-flipped-rail", size: CGSize(width: 1440, height: 900), zoom: 1, flipped: true,
+                                     rightInset: 36), wide: true)
     try desktop(h, Scenario(name: "desktop-1920x1080", size: CGSize(width: 1920, height: 1080), zoom: 1, flipped: false))
     try tiny(h, Scenario(name: "tiny-700x600-no-chrome", size: CGSize(width: 700, height: 600), zoom: 1, flipped: false, chrome: 0))
     try tiny(h, Scenario(name: "tiny-zoom150-1024x768", size: CGSize(width: 1024, height: 768), zoom: 1.5, flipped: false))
     for path in h.captures { print("capture: \(path)") }
-    print("On laptop windows (1280x720, 1440x900, 1024x768, 150% interface zoom, flipped and unflipped) the enabled wide layout button opened the panel's real wide viewport over part of the editor, inside the editor's view with its controls reachable; keyboard and pointer resizing stayed in bounds; collapse, compact and window resizing gave the editor's own dock and clicks back without reloading the page; desktop windows kept the docked wide layout and tiny windows kept the honest disabled button.")
+    print("On laptop windows (1280x720, 1440x900, 1024x768, 150% interface zoom, flipped and unflipped) the enabled wide layout button opened the panel's real wide viewport over part of the editor, inside the editor's view with its controls reachable; keyboard and pointer resizing stayed in bounds; collapse, compact and window resizing gave the editor's own dock and clicks back without reloading the page; desktop windows kept the docked wide layout and tiny windows kept the honest disabled button. While the editor withdrew the dock's rectangle for its Tilt-Shift controls (twice, Cancel then OK), the compact and wide docks hid, gave the keys from the page's focused draft to the editor's view, and came back with the same page and draft without a reload or close.")
 }
 
 MainActor.assumeIsolated { do { try run() } catch { fail("\(error)") } }
